@@ -9,14 +9,17 @@ use frcm_core::{
 };
 use frcm_win_backend::{
     collect_probe_targets, copy_text_to_clipboard, detect_windows_dark_theme,
-    detect_windows_prefers_chinese, detect_windows_reduced_motion, is_process_elevated,
-    notify_shell_assoc_changed, open_folder_in_explorer, open_in_regedit,
-    probe_com_titles_in_current_process, restart_explorer, ComTitleProbeTarget, WinRegistryStore,
-    WinRegistryView, WinSystemEnv,
+    detect_windows_prefers_chinese, detect_windows_reduced_motion, extract_icons_for_entries,
+    is_process_elevated, notify_shell_assoc_changed, open_folder_in_explorer, open_in_regedit,
+    probe_com_metadata_in_current_process, restart_explorer, ComProbeResult, ComTitleProbeTarget,
+    IconPayload, WinRegistryStore, WinRegistryView, WinSystemEnv,
 };
-use slint::{Color, ComponentHandle, Model, ModelRc, SharedString, VecModel};
+use slint::{
+    Color, ComponentHandle, Image, Model, ModelRc, Rgba8Pixel, SharedPixelBuffer, SharedString,
+    VecModel,
+};
 use std::cell::RefCell;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
@@ -39,6 +42,8 @@ struct Controller {
     report: ScanReport,
     snapshots_cache: Vec<SnapshotRecord>,
     probed_titles: BTreeMap<String, String>,
+    probed_icons: BTreeMap<String, String>,
+    entry_icons: HashMap<String, Image>,
     nav: NavCategory,
     filter: QuickFilter,
     query: String,
@@ -88,6 +93,8 @@ impl Controller {
             report,
             snapshots_cache,
             probed_titles: BTreeMap::new(),
+            probed_icons: BTreeMap::new(),
+            entry_icons: HashMap::new(),
             nav: NavCategory::All,
             filter: QuickFilter::All,
             query: String::new(),
@@ -160,6 +167,12 @@ impl Controller {
                 entry.protection == ProtectionLevel::SystemCritical,
             )),
             badge_color: Color::from_rgb_u8(r, g, b),
+            has_icon: self.entry_icons.contains_key(&entry.id),
+            icon_image: self
+                .entry_icons
+                .get(&entry.id)
+                .cloned()
+                .unwrap_or_default(),
             can_toggle,
             can_delete,
             extended_shift_only: entry.extended_shift_only,
@@ -217,6 +230,8 @@ impl Controller {
             item_type_filter: SharedString::default(),
             badge_text: SharedString::from(if active { "改" } else { "还" }),
             badge_color: Color::from_rgb_u8(badge_r, badge_g, badge_b),
+            has_icon: false,
+            icon_image: Image::default(),
             can_toggle: active,
             can_delete: false,
             extended_shift_only: false,
@@ -570,7 +585,7 @@ fn spawn_mutation_worker(
     tx
 }
 
-/// Runs the isolated child-process COM title prober without initializing Slint UI.
+/// Runs the isolated child-process COM title & icon prober without initializing Slint UI.
 fn run_internal_title_probe_worker() {
     let mut input = String::new();
     if std::io::stdin().read_to_string(&mut input).is_err() {
@@ -579,7 +594,7 @@ fn run_internal_title_probe_worker() {
     let Ok(targets) = serde_json::from_str::<Vec<ComTitleProbeTarget>>(&input) else {
         return;
     };
-    let probed = probe_com_titles_in_current_process(&targets);
+    let probed = probe_com_metadata_in_current_process(&targets);
     if let Ok(json) = serde_json::to_string(&probed) {
         let _ = std::io::stdout().write_all(json.as_bytes());
     }
@@ -589,7 +604,7 @@ fn run_internal_title_probe_worker() {
 /// background thread so COM DLL bugs can never crash or freeze the main GUI.
 fn spawn_async_title_probe(
     targets: Vec<ComTitleProbeTarget>,
-    slot: Arc<Mutex<Option<BTreeMap<String, String>>>>,
+    slot: Arc<Mutex<Option<BTreeMap<String, ComProbeResult>>>>,
     ui_weak: slint::Weak<AppWindow>,
 ) {
     if targets.is_empty() {
@@ -627,7 +642,8 @@ fn spawn_async_title_probe(
         if !output.status.success() {
             return;
         }
-        let Ok(probed) = serde_json::from_slice::<BTreeMap<String, String>>(&output.stdout) else {
+        let Ok(probed) = serde_json::from_slice::<BTreeMap<String, ComProbeResult>>(&output.stdout)
+        else {
             return;
         };
         if probed.is_empty() {
@@ -641,6 +657,49 @@ fn spawn_async_title_probe(
             ui.invoke_probed_titles_ready();
         });
     });
+}
+
+/// Extracts authentic Win32 & MSIX application icons on a background thread so
+/// the first frame renders instantaneously with zero startup lag.
+fn spawn_async_icon_extraction(
+    entries: Vec<MenuEntry>,
+    probed_icons: BTreeMap<String, String>,
+    slot: Arc<Mutex<Vec<BTreeMap<String, IconPayload>>>>,
+    ui_weak: slint::Weak<AppWindow>,
+) {
+    if entries.is_empty() {
+        return;
+    }
+    std::thread::spawn(move || {
+        let extracted = extract_icons_for_entries(&entries, &probed_icons);
+        if extracted.is_empty() {
+            return;
+        }
+        if let Ok(mut guard) = slot.lock() {
+            guard.push(extracted);
+        }
+        let _ = ui_weak.upgrade_in_event_loop(|ui| {
+            ui.invoke_icons_ready();
+        });
+    });
+}
+
+fn payload_to_slint_image(payload: IconPayload) -> Option<Image> {
+    match payload {
+        IconPayload::ImagePath(path) => Image::load_from_path(&path).ok(),
+        IconPayload::Rgba {
+            width,
+            height,
+            rgba,
+        } => {
+            if rgba.len() == (width as usize) * (height as usize) * 4 {
+                let buf = SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(&rgba, width, height);
+                Some(Image::from_rgba8(buf))
+            } else {
+                None
+            }
+        }
+    }
 }
 
 fn main() {
@@ -663,18 +722,86 @@ fn main() {
         c.sync_ui(&ui);
     }
 
-    let probed_slot: Arc<Mutex<Option<BTreeMap<String, String>>>> = Arc::new(Mutex::new(None));
+    let icon_slot: Arc<Mutex<Vec<BTreeMap<String, IconPayload>>>> =
+        Arc::new(Mutex::new(Vec::new()));
+    {
+        let ctrl = Rc::clone(&ctrl);
+        let slot = Arc::clone(&icon_slot);
+        let ui_weak = ui.as_weak();
+        ui.on_icons_ready(move || {
+            let batches: Vec<BTreeMap<String, IconPayload>> = slot
+                .lock()
+                .map(|mut v| std::mem::take(&mut *v))
+                .unwrap_or_default();
+            if batches.is_empty() {
+                return;
+            }
+            let mut c = ctrl.borrow_mut();
+            let mut added = false;
+            for batch in batches {
+                for (id, payload) in batch {
+                    if let Some(img) = payload_to_slint_image(payload) {
+                        c.entry_icons.insert(id, img);
+                        added = true;
+                    }
+                }
+            }
+            if added {
+                if let Some(ui) = ui_weak.upgrade() {
+                    c.sync_ui(&ui);
+                }
+            }
+        });
+    }
+
+    let probed_slot: Arc<Mutex<Option<BTreeMap<String, ComProbeResult>>>> =
+        Arc::new(Mutex::new(None));
     {
         let ctrl = Rc::clone(&ctrl);
         let slot = Arc::clone(&probed_slot);
+        let icon_slot = Arc::clone(&icon_slot);
         let ui_weak = ui.as_weak();
         ui.on_probed_titles_ready(move || {
             let probed = slot.lock().ok().and_then(|mut g| g.take());
             if let Some(map) = probed {
-                let mut c = ctrl.borrow_mut();
-                c.probed_titles.extend(map);
-                if let Some(ui) = ui_weak.upgrade() {
-                    c.sync_ui(&ui);
+                let mut new_icon_entries = Vec::new();
+                let probed_icons_snapshot = {
+                    let mut c = ctrl.borrow_mut();
+                    let mut got_new_icons = false;
+                    for (clsid, meta) in map {
+                        if let Some(title) = meta.title {
+                            c.probed_titles.insert(clsid.clone(), title);
+                        }
+                        if let Some(icon) = meta.icon {
+                            c.probed_icons.insert(clsid, icon);
+                            got_new_icons = true;
+                        }
+                    }
+                    if got_new_icons {
+                        new_icon_entries = c
+                            .report
+                            .entries
+                            .iter()
+                            .filter(|e| {
+                                e.clsid
+                                    .as_deref()
+                                    .is_some_and(|cl| c.probed_icons.contains_key(cl))
+                            })
+                            .cloned()
+                            .collect();
+                    }
+                    if let Some(ui) = ui_weak.upgrade() {
+                        c.sync_ui(&ui);
+                    }
+                    c.probed_icons.clone()
+                };
+                if !new_icon_entries.is_empty() {
+                    spawn_async_icon_extraction(
+                        new_icon_entries,
+                        probed_icons_snapshot,
+                        Arc::clone(&icon_slot),
+                        ui_weak.clone(),
+                    );
                 }
             }
         });
@@ -772,7 +899,13 @@ fn main() {
         });
     }
 
-    // Kick off non-blocking isolated COM title probing immediately after first paint
+    // Kick off non-blocking authentic icon extraction & isolated COM probing after first paint
+    spawn_async_icon_extraction(
+        ctrl.borrow().report.entries.clone(),
+        BTreeMap::new(),
+        Arc::clone(&icon_slot),
+        ui.as_weak(),
+    );
     spawn_async_title_probe(
         collect_probe_targets(&ctrl.borrow().report.entries),
         Arc::clone(&probed_slot),
@@ -1176,9 +1309,10 @@ fn main() {
     {
         let ctrl = Rc::clone(&ctrl);
         let slot = Arc::clone(&probed_slot);
+        let icon_slot = Arc::clone(&icon_slot);
         let ui_weak = ui.as_weak();
         ui.on_rescan_clicked(move || {
-            let targets = {
+            let (entries, probed_icons, targets) = {
                 let mut c = ctrl.borrow_mut();
                 c.rescan();
                 if let Some(ui) = ui_weak.upgrade() {
@@ -1190,8 +1324,18 @@ fn main() {
                     };
                     c.show_toast(&ui, msg, false, false);
                 }
-                collect_probe_targets(&c.report.entries)
+                (
+                    c.report.entries.clone(),
+                    c.probed_icons.clone(),
+                    collect_probe_targets(&c.report.entries),
+                )
             };
+            spawn_async_icon_extraction(
+                entries,
+                probed_icons,
+                Arc::clone(&icon_slot),
+                ui_weak.clone(),
+            );
             spawn_async_title_probe(targets, Arc::clone(&slot), ui_weak.clone());
         });
     }

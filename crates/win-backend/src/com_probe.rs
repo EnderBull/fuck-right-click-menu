@@ -3,6 +3,13 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::c_void;
 
+/// Metadata returned by the isolated child-process COM prober for a single CLSID.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ComProbeResult {
+    pub title: Option<String>,
+    pub icon: Option<String>,
+}
+
 /// Request item passed to the isolated child-process COM title prober.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ComTitleProbeTarget {
@@ -42,13 +49,13 @@ pub fn collect_probe_targets(entries: &[MenuEntry]) -> Vec<ComTitleProbeTarget> 
     targets
 }
 
-/// Executes live Win32 COM title probing (`IExplorerCommand::GetTitle` and
-/// `IContextMenu::QueryContextMenu`) inside the current process.
-/// IMPORTANT: Call this ONLY from an isolated short-lived child process (`--probe-titles`)
+/// Executes live Win32 COM title & icon probing (`IExplorerCommand::GetTitle` / `GetIcon`
+/// and `IContextMenu::QueryContextMenu`) inside the current process.
+/// IMPORTANT: Call this ONLY from an isolated short-lived child process (`--internal-probe-titles`)
 /// so a misbehaving third-party shell extension DLL can never crash the main GUI.
-pub fn probe_com_titles_in_current_process(
+pub fn probe_com_metadata_in_current_process(
     targets: &[ComTitleProbeTarget],
-) -> BTreeMap<String, String> {
+) -> BTreeMap<String, ComProbeResult> {
     #[cfg(windows)]
     {
         win_impl::probe_all(targets)
@@ -58,6 +65,16 @@ pub fn probe_com_titles_in_current_process(
         let _ = targets;
         BTreeMap::new()
     }
+}
+
+/// Convenience wrapper returning only resolved captions (used by CLI `frcm probe-titles`).
+pub fn probe_com_titles_in_current_process(
+    targets: &[ComTitleProbeTarget],
+) -> BTreeMap<String, String> {
+    probe_com_metadata_in_current_process(targets)
+        .into_iter()
+        .filter_map(|(k, v)| v.title.map(|t| (k, t)))
+        .collect()
 }
 
 #[cfg(windows)]
@@ -138,6 +155,8 @@ mod win_impl {
     struct IExplorerCommandVtbl {
         base: IUnknownVtbl,
         get_title:
+            unsafe extern "system" fn(*mut c_void, *mut c_void, *mut PWSTR) -> HRESULT,
+        get_icon:
             unsafe extern "system" fn(*mut c_void, *mut c_void, *mut PWSTR) -> HRESULT,
     }
 
@@ -250,7 +269,21 @@ mod win_impl {
         }
     }
 
-    fn probe_explorer_command(guid: &GUID, item_array: *mut c_void) -> Option<String> {
+    unsafe fn take_cotask_pwstr(ptr: PWSTR) -> String {
+        let mut len = 0usize;
+        while *ptr.add(len) != 0 && len < 512 {
+            len += 1;
+        }
+        let slice = std::slice::from_raw_parts(ptr as PCWSTR, len);
+        let s = String::from_utf16_lossy(slice);
+        CoTaskMemFree(ptr.cast());
+        s
+    }
+
+    fn probe_explorer_command(
+        guid: &GUID,
+        item_array: *mut c_void,
+    ) -> ComProbeResult {
         let mut cmd_ptr: *mut c_void = std::ptr::null_mut();
         // SAFETY: Querying IExplorerCommand via CoCreateInstance on a valid CLSID.
         let hr = unsafe {
@@ -263,7 +296,7 @@ mod win_impl {
             )
         };
         if hr != 0 || cmd_ptr.is_null() {
-            return None;
+            return ComProbeResult::default();
         }
 
         let mut title_ptr: PWSTR = std::ptr::null_mut();
@@ -279,24 +312,35 @@ mod win_impl {
             };
         }
 
-        let result = if hr_title == 0 && !title_ptr.is_null() {
-            let text = unsafe {
-                let mut len = 0usize;
-                while *title_ptr.add(len) != 0 && len < 256 {
-                    len += 1;
-                }
-                let slice = std::slice::from_raw_parts(title_ptr as PCWSTR, len);
-                let s = String::from_utf16_lossy(slice);
-                CoTaskMemFree(title_ptr.cast());
-                s
-            };
+        let title = if hr_title == 0 && !title_ptr.is_null() {
+            let text = unsafe { take_cotask_pwstr(title_ptr) };
             clean_caption(&text)
         } else {
             None
         };
 
+        // Also query `IExplorerCommand::GetIcon` for the authentic menu icon resource
+        let mut icon_ptr: PWSTR = std::ptr::null_mut();
+        let mut hr_icon = unsafe {
+            let vtbl = *(cmd_ptr as *const *const IExplorerCommandVtbl);
+            ((*vtbl).get_icon)(cmd_ptr, item_array, &mut icon_ptr)
+        };
+        if (hr_icon != 0 || icon_ptr.is_null()) && !item_array.is_null() {
+            hr_icon = unsafe {
+                let vtbl = *(cmd_ptr as *const *const IExplorerCommandVtbl);
+                ((*vtbl).get_icon)(cmd_ptr, std::ptr::null_mut(), &mut icon_ptr)
+            };
+        }
+        let icon = if hr_icon == 0 && !icon_ptr.is_null() {
+            let raw_icon = unsafe { take_cotask_pwstr(icon_ptr) };
+            let trimmed = raw_icon.trim().to_string();
+            (!trimmed.is_empty()).then_some(trimmed)
+        } else {
+            None
+        };
+
         unsafe { release_com(cmd_ptr) };
-        result
+        ComProbeResult { title, icon }
     }
 
     fn probe_context_menu(guid: &GUID, pidl: *const c_void, data_obj: *mut c_void) -> Option<String> {
@@ -376,7 +420,26 @@ mod win_impl {
         }
     }
 
-    pub fn probe_all(targets: &[ComTitleProbeTarget]) -> BTreeMap<String, String> {
+    fn find_readonly_onedrive_sample() -> Option<PathBuf> {
+        for var in ["OneDrive", "OneDriveConsumer", "OneDriveCommercial"] {
+            if let Some(root) = std::env::var_os(var).map(PathBuf::from) {
+                if root.is_dir() {
+                    if let Ok(rd) = std::fs::read_dir(&root) {
+                        for entry in rd.flatten().take(20) {
+                            let p = entry.path();
+                            if p.is_file() {
+                                return Some(p);
+                            }
+                        }
+                    }
+                    return Some(root);
+                }
+            }
+        }
+        None
+    }
+
+    pub fn probe_all(targets: &[ComTitleProbeTarget]) -> BTreeMap<String, ComProbeResult> {
         let mut results = BTreeMap::new();
         let hr_init = unsafe { CoInitializeEx(std::ptr::null(), COINIT_APARTMENTTHREADED as u32) };
         if hr_init < 0 {
@@ -390,6 +453,9 @@ mod win_impl {
 
         let file_array = create_shell_item_array_for_path(&sample_file);
         let dir_array = create_shell_item_array_for_path(&temp_dir);
+        let onedrive_array = find_readonly_onedrive_sample()
+            .map(|p| create_shell_item_array_for_path(&p))
+            .unwrap_or(std::ptr::null_mut());
         let (file_pidl, file_data) = create_data_object_for_path(&sample_file);
         let (dir_pidl, dir_data) = create_data_object_for_path(&temp_dir);
 
@@ -400,7 +466,7 @@ mod win_impl {
                 continue;
             };
 
-            let title = match target.kind {
+            let mut meta = match target.kind {
                 MenuKind::Win11ModernCom => {
                     let arr = if let Some(ref ext) = target.sample_ext {
                         if let Some((_, cached)) = ext_cache.get(ext) {
@@ -420,8 +486,26 @@ mod win_impl {
                     } else {
                         file_array
                     };
-                    probe_explorer_command(&guid, arr)
-                        .or_else(|| probe_explorer_command(&guid, dir_array))
+                    let mut r = probe_explorer_command(&guid, arr);
+                    if r.title.is_none() || r.icon.is_none() {
+                        let r2 = probe_explorer_command(&guid, dir_array);
+                        if r.title.is_none() {
+                            r.title = r2.title;
+                        }
+                        if r.icon.is_none() {
+                            r.icon = r2.icon;
+                        }
+                    }
+                    if (r.title.is_none() || r.icon.is_none()) && !onedrive_array.is_null() {
+                        let r3 = probe_explorer_command(&guid, onedrive_array);
+                        if r.title.is_none() {
+                            r.title = r3.title;
+                        }
+                        if r.icon.is_none() {
+                            r.icon = r3.icon;
+                        }
+                    }
+                    r
                 }
                 MenuKind::ClassicCom => {
                     let (pidl, data) = if matches!(
@@ -435,14 +519,21 @@ mod win_impl {
                     } else {
                         (file_pidl, file_data)
                     };
-                    probe_context_menu(&guid, pidl, data)
-                        .or_else(|| probe_explorer_command(&guid, file_array))
+                    let title = probe_context_menu(&guid, pidl, data);
+                    let ec = probe_explorer_command(&guid, file_array);
+                    ComProbeResult {
+                        title: title.or(ec.title),
+                        icon: ec.icon,
+                    }
                 }
-                _ => None,
+                _ => ComProbeResult::default(),
             };
 
-            if let Some(t) = title {
-                results.insert(target.clsid.clone(), t);
+            if meta.title.is_some() || meta.icon.is_some() {
+                if let Some(ref mut ic) = meta.icon {
+                    *ic = ic.trim().to_string();
+                }
+                results.insert(target.clsid.clone(), meta);
             }
         }
 
@@ -452,6 +543,7 @@ mod win_impl {
             }
             release_com(file_array);
             release_com(dir_array);
+            release_com(onedrive_array);
             release_com(file_data);
             release_com(dir_data);
             if !file_pidl.is_null() {

@@ -51,6 +51,57 @@ pub fn parse_appx_context_menus(xml: &str) -> Vec<ManifestContextVerb> {
     results
 }
 
+/// Extracts the application logo relative path (e.g. `Assets\Square44x44Logo.png`)
+/// from an `AppxManifest.xml` document so Win11 modern menu items can display authentic app icons.
+pub fn parse_appx_logo_path(xml: &str) -> Option<String> {
+    let mut pos = 0usize;
+    let bytes = xml.as_bytes();
+    let mut fallback_logo: Option<String> = None;
+
+    while pos < bytes.len() {
+        let Some(rel_lt) = xml[pos..].find('<') else {
+            break;
+        };
+        let lt = pos + rel_lt;
+        let Some(rel_gt) = xml[lt..].find('>') else {
+            break;
+        };
+        let gt = lt + rel_gt;
+        let tag = xml[lt + 1..gt].trim();
+        pos = gt + 1;
+
+        if tag.is_empty() || tag.starts_with('!') || tag.starts_with('?') || tag.starts_with('/') {
+            continue;
+        }
+        let tag_no_slash = tag.trim_end_matches('/').trim();
+        let (full_name, attr_str) = match tag_no_slash.find(char::is_whitespace) {
+            Some(idx) => (&tag_no_slash[..idx], &tag_no_slash[idx..]),
+            None => (tag_no_slash, ""),
+        };
+        let local_name = full_name.rsplit(':').next().unwrap_or(full_name);
+
+        if local_name.eq_ignore_ascii_case("visualelements") {
+            for attr in ["square44x44logo", "square150x150logo", "logo"] {
+                if let Some(val) = extract_attr(attr_str, attr) {
+                    let trimmed = val.trim();
+                    if !trimmed.is_empty() {
+                        return Some(trimmed.to_string());
+                    }
+                }
+            }
+        } else if local_name.eq_ignore_ascii_case("logo") && fallback_logo.is_none() {
+            if let Some(close_rel) = xml[pos..].find('<') {
+                let text = xml[pos..pos + close_rel].trim();
+                if !text.is_empty() {
+                    fallback_logo = Some(text.to_string());
+                }
+            }
+        }
+    }
+
+    fallback_logo
+}
+
 fn find_closing_tag(lower_xml: &str, start: usize, local_name: &str) -> Option<usize> {
     let mut pos = start;
     while let Some(rel) = lower_xml[pos..].find("</") {
@@ -189,5 +240,20 @@ mod tests {
         assert_eq!(verbs[1].item_type, "Directory\\Background");
         assert_eq!(verbs[1].verb_id, "OpenTerminalHere");
         assert_eq!(verbs[1].clsid, "{9F156763-7844-4DC4-B2B1-901F640F5155}");
+    }
+
+    #[test]
+    fn parses_appx_visual_elements_logo_path() {
+        let xml = r#"
+        <Package xmlns:uap="http://schemas.microsoft.com/appx/manifest/uap/windows10">
+          <Properties><Logo>Assets\StoreLogo.png</Logo></Properties>
+          <Applications>
+            <Application Id="App">
+              <uap:VisualElements DisplayName="Demo" Square44x44Logo="Assets\AppList.png" />
+            </Application>
+          </Applications>
+        </Package>
+        "#;
+        assert_eq!(parse_appx_logo_path(xml).as_deref(), Some(r"Assets\AppList.png"));
     }
 }

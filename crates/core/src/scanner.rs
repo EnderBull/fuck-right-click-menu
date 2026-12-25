@@ -1,4 +1,4 @@
-use crate::manifest::parse_appx_context_menus;
+use crate::manifest::{parse_appx_context_menus, parse_appx_logo_path};
 use crate::model::{
     ItemStatus, MenuEntry, MenuKind, MenuScope, ProtectionLevel, RegistryHive, ScanReport,
     ScanSummary,
@@ -256,6 +256,11 @@ impl<'a, R: RegistryView, E: SystemEnvView> ContextMenuScanner<'a, R, E> {
             let display_name = self.resolve_display_name(Some(raw_label), &subkey);
 
             let target_path = clsid.as_deref().and_then(|c| self.resolve_clsid_binary(c));
+            let icon_location = clsid.as_deref().and_then(|c| {
+                self.reg
+                    .value_string(RegistryHive::Hkcr, &format!(r"CLSID\{c}\DefaultIcon"), "")
+                    .filter(|s| !s.trim().is_empty())
+            });
             let target_exists = target_path.as_deref().map(|p| self.env.path_exists(p));
             let is_dead_entry = matches!(target_exists, Some(false));
 
@@ -299,7 +304,7 @@ impl<'a, R: RegistryView, E: SystemEnvView> ContextMenuScanner<'a, R, E> {
                 registry_hive: Some(RegistryHive::Hkcr),
                 registry_path: format!(r"HKCR\{item_path}"),
                 command: None,
-                icon_location: None,
+                icon_location,
                 clsid,
                 package_full_name: None,
                 item_type_filter: Some(base.to_string()),
@@ -362,6 +367,9 @@ impl<'a, R: RegistryView, E: SystemEnvView> ContextMenuScanner<'a, R, E> {
             };
 
             let dll_base_folder = external_root.as_deref().unwrap_or(&windows_apps_root);
+            let pkg_logo_path = parse_appx_logo_path(&manifest_xml).and_then(|rel| {
+                self.resolve_appx_logo_file(&rel, dll_base_folder, &windows_apps_root)
+            });
 
             let verbs = parse_appx_context_menus(&manifest_xml);
             if verbs.is_empty() {
@@ -477,7 +485,7 @@ impl<'a, R: RegistryView, E: SystemEnvView> ContextMenuScanner<'a, R, E> {
                     registry_hive: Some(RegistryHive::Hkcr),
                     registry_path: format!(r"HKCR\{class_path}"),
                     command: None,
-                    icon_location: None,
+                    icon_location: pkg_logo_path.clone(),
                     clsid: Some(clsid),
                     package_full_name: Some(pkg.clone()),
                     item_type_filter: Some(item_type_summary),
@@ -645,6 +653,47 @@ impl<'a, R: RegistryView, E: SystemEnvView> ContextMenuScanner<'a, R, E> {
         } else {
             None
         }
+    }
+
+    fn resolve_appx_logo_file(
+        &self,
+        rel_logo: &str,
+        primary_root: &str,
+        windows_apps_root: &str,
+    ) -> Option<String> {
+        let rel_clean = rel_logo.trim().replace('/', "\\");
+        let rel_clean = rel_clean.trim_start_matches('\\');
+        if rel_clean.is_empty() {
+            return None;
+        }
+        let (stem, ext) = match rel_clean.rfind('.') {
+            Some(dot) => (&rel_clean[..dot], &rel_clean[dot..]),
+            None => (rel_clean, ".png"),
+        };
+        // Prefer crisp 48/32 targetsize or 200/100 scale variants common in MSIX packages
+        let variants = [
+            rel_clean.to_string(),
+            format!("{stem}.targetsize-48_altform-unplated{ext}"),
+            format!("{stem}.targetsize-32_altform-unplated{ext}"),
+            format!("{stem}.targetsize-48{ext}"),
+            format!("{stem}.targetsize-32{ext}"),
+            format!("{stem}.scale-200{ext}"),
+            format!("{stem}.scale-150{ext}"),
+            format!("{stem}.scale-125{ext}"),
+            format!("{stem}.scale-100{ext}"),
+            format!("{stem}.targetsize-24_altform-unplated{ext}"),
+            format!("{stem}.targetsize-24{ext}"),
+        ];
+        for root in [windows_apps_root, primary_root] {
+            let root_trimmed = root.trim_end_matches('\\');
+            for variant in &variants {
+                let candidate = format!(r"{root_trimmed}\{variant}");
+                if self.env.path_exists(&candidate) {
+                    return Some(candidate);
+                }
+            }
+        }
+        None
     }
 
     fn resolve_appx_display_name(&self, pkg_full_name: &str, raw_display: &str) -> String {

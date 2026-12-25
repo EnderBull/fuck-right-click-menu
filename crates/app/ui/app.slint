@@ -21,6 +21,8 @@ export struct MenuItemData {
     item-type-filter: string,
     badge-text: string,
     badge-color: color,
+    has-icon: bool,
+    icon-image: image,
     can-toggle: bool,
     can-delete: bool,
     extended-shift-only: bool,
@@ -65,15 +67,23 @@ component SmallGridCard inherits Rectangle {
         clicked => { root.clicked(item.id); }
     }
 
-    // Top-left icon badge (fixed position)
+    // Top-left icon badge (authentic app icon when available, fallback to Fluent initials badge)
     Rectangle {
         x: 12px;
         y: 14px;
         width: 30px;
         height: 30px;
         border-radius: 7px;
-        background: item.badge-color;
-        Text {
+        background: item.has-icon ? Theme.bg-subtle : item.badge-color;
+        if item.has-icon : Image {
+            source: item.icon-image;
+            width: 22px;
+            height: 22px;
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            image-fit: contain;
+        }
+        if !item.has-icon : Text {
             text: item.badge-text;
             color: #FFFFFF;
             font-size: 11px;
@@ -218,8 +228,16 @@ component SpaciousCardRow inherits Rectangle {
                 height: 36px;
                 y: (parent.height - self.height) / 2;
                 border-radius: 8px;
-                background: item.badge-color;
-                Text {
+                background: item.has-icon ? Theme.bg-subtle : item.badge-color;
+                if item.has-icon : Image {
+                    source: item.icon-image;
+                    width: 26px;
+                    height: 26px;
+                    x: (parent.width - self.width) / 2;
+                    y: (parent.height - self.height) / 2;
+                    image-fit: contain;
+                }
+                if !item.has-icon : Text {
                     text: item.badge-text;
                     color: #FFFFFF;
                     font-size: 12px;
@@ -350,8 +368,16 @@ component CompactListRow inherits Rectangle {
         width: 22px;
         height: 22px;
         border-radius: 5px;
-        background: item.badge-color;
-        Text {
+        background: item.has-icon ? Theme.bg-subtle : item.badge-color;
+        if item.has-icon : Image {
+            source: item.icon-image;
+            width: 18px;
+            height: 18px;
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            image-fit: contain;
+        }
+        if !item.has-icon : Text {
             text: item.badge-text;
             color: #FFFFFF;
             font-size: 9.5px;
@@ -517,6 +543,7 @@ export component AppWindow inherits Window {
     callback toggle-language-clicked();
     callback dismiss-toast();
     callback probed-titles-ready();
+    callback icons-ready();
     callback worker-result-ready();
 
     VerticalLayout {
@@ -1197,8 +1224,16 @@ export component AppWindow inherits Window {
                                         width: 36px;
                                         height: 36px;
                                         border-radius: 8px;
-                                        background: selected-item.badge-color;
-                                        Text {
+                                        background: selected-item.has-icon ? Theme.bg-subtle : selected-item.badge-color;
+                                        if selected-item.has-icon : Image {
+                                            source: selected-item.icon-image;
+                                            width: 26px;
+                                            height: 26px;
+                                            x: (parent.width - self.width) / 2;
+                                            y: (parent.height - self.height) / 2;
+                                            image-fit: contain;
+                                        }
+                                        if !selected-item.has-icon : Text {
                                             text: selected-item.badge-text;
                                             color: #FFFFFF;
                                             font-size: 12px;
