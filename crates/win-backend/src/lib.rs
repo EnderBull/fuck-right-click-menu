@@ -1,3 +1,9 @@
+pub mod com_probe;
+
+pub use com_probe::{
+    collect_probe_targets, probe_com_titles_in_current_process, ComTitleProbeTarget,
+};
+
 use frcm_core::{
     KeyTreeSnapshot, MutationError, RegistryHive, RegistryStore, RegistryValue, RegistryView,
     SendToEntryInfo, SystemEnvView,
@@ -795,6 +801,9 @@ mod tests {
             id: format!("test-{ts}"),
             created_unix_secs: 0,
             action: "隔离注册表往返测试".to_string(),
+            target_name: "DemoVerb".to_string(),
+            before_summary: "存在".to_string(),
+            after_summary: "已删除".to_string(),
             entry_ids: vec!["isolated_test".to_string()],
             operations: vec![RevertOp::RestoreKeyTree {
                 hive: RegistryHive::Hkcu,

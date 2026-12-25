@@ -6,26 +6,29 @@ export component ToggleSwitch inherits Rectangle {
     in property <bool> compact: false;
     callback toggled();
 
-    width: compact ? 34px : 40px;
+    property <length> thumb-h: compact ? 12px : 15px;
+    property <length> thumb-w: (!disabled && touch.pressed) ? (thumb-h + 3px) : thumb-h;
+
+    width: compact ? 36px : 42px;
     height: compact ? 18px : 21px;
     border-radius: self.height / 2;
     background: disabled ? Theme.toggle-off : (checked ? Theme.accent : Theme.toggle-off);
     opacity: disabled ? 0.45 : (touch.has-hover ? 0.92 : 1.0);
 
-    animate background { duration: Theme.dur-normal; easing: ease-out; }
+    animate background { duration: Theme.reduced-motion ? 0ms : 210ms; easing: ease-out; }
     animate opacity { duration: Theme.dur-fast; easing: ease-out; }
 
     Rectangle {
-        property <length> thumb-size: compact ? 12px : 15px;
-        width: thumb-size;
-        height: thumb-size;
-        border-radius: thumb-size / 2;
+        width: root.thumb-w;
+        height: root.thumb-h;
+        border-radius: root.thumb-h / 2;
         y: (parent.height - self.height) / 2;
         x: checked ? (parent.width - self.width - 3px) : 3px;
         background: (checked && !disabled) ? Theme.accent-fg : Theme.toggle-thumb-off;
 
-        animate x { duration: Theme.dur-normal; easing: cubic-bezier(0.2, 0.85, 0.25, 1.0); }
-        animate background { duration: Theme.dur-normal; easing: ease-out; }
+        animate x { duration: Theme.reduced-motion ? 0ms : 230ms; easing: cubic-bezier(0.22, 1.0, 0.36, 1.0); }
+        animate width { duration: Theme.reduced-motion ? 0ms : 110ms; easing: ease-out; }
+        animate background { duration: Theme.reduced-motion ? 0ms : 200ms; easing: ease-out; }
     }
 
     touch := TouchArea {

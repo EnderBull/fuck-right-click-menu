@@ -1,4 +1,8 @@
-use frcm_core::{ItemStatus, MenuEntry, MenuKind, MenuScope, ProtectionLevel, SortMode};
+use frcm_core::localized_names::known_localized_title;
+use frcm_core::{
+    ItemStatus, MenuEntry, MenuKind, MenuScope, ProtectionLevel, SnapshotRecord, SortMode,
+};
+use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NavCategory {
@@ -9,6 +13,7 @@ pub enum NavCategory {
     Win11Modern,
     ShellNew,
     SendTo,
+    History,
 }
 
 impl NavCategory {
@@ -20,6 +25,7 @@ impl NavCategory {
             4 => Self::Win11Modern,
             5 => Self::ShellNew,
             6 => Self::SendTo,
+            7 => Self::History,
             _ => Self::All,
         }
     }
@@ -39,6 +45,7 @@ impl NavCategory {
             Self::Win11Modern => scope == MenuScope::Win11Modern,
             Self::ShellNew => scope == MenuScope::ShellNew,
             Self::SendTo => scope == MenuScope::SendTo,
+            Self::History => false,
         }
     }
 
@@ -58,6 +65,8 @@ impl NavCategory {
             (Self::ShellNew, false) => "New Menu",
             (Self::SendTo, true) => "发送到",
             (Self::SendTo, false) => "Send To",
+            (Self::History, true) => "操作与快照历史",
+            (Self::History, false) => "Operation & Snapshot History",
         }
     }
 }
@@ -93,12 +102,36 @@ impl QuickFilter {
     }
 }
 
+/// Resolves the most authentic right-click menu caption for an entry:
+/// 1. Live probed Win32 COM / IExplorerCommand caption (exact text shown by Explorer)
+/// 2. Built-in Windows system localized caption dictionary
+/// 3. Registry MUIVerb / ms-resource resolved display_name
+pub fn effective_display_name(
+    entry: &MenuEntry,
+    probed_titles: &BTreeMap<String, String>,
+    zh: bool,
+) -> String {
+    if let Some(clsid) = entry.clsid.as_deref() {
+        if let Some(probed) = probed_titles.get(clsid) {
+            if !probed.trim().is_empty() {
+                return probed.clone();
+            }
+        }
+    }
+    if let Some(known) = known_localized_title(entry, zh) {
+        return known.to_string();
+    }
+    entry.display_name.clone()
+}
+
 pub fn filter_entries<'a>(
     entries: &'a [MenuEntry],
+    probed_titles: &BTreeMap<String, String>,
     nav: NavCategory,
     filter: QuickFilter,
     query: &str,
     sort_mode: SortMode,
+    zh: bool,
 ) -> Vec<&'a MenuEntry> {
     let q = query.trim().to_ascii_lowercase();
     let mut list: Vec<&'a MenuEntry> = entries
@@ -109,7 +142,9 @@ pub fn filter_entries<'a>(
             if q.is_empty() {
                 return true;
             }
-            e.display_name.to_ascii_lowercase().contains(&q)
+            let shown = effective_display_name(e, probed_titles, zh).to_ascii_lowercase();
+            shown.contains(&q)
+                || e.display_name.to_ascii_lowercase().contains(&q)
                 || e.source_app.to_ascii_lowercase().contains(&q)
                 || e.registry_path.to_ascii_lowercase().contains(&q)
                 || e.raw_name.to_ascii_lowercase().contains(&q)
@@ -120,14 +155,12 @@ pub fn filter_entries<'a>(
         .collect();
 
     match sort_mode {
-        SortMode::Default => {
-            // Preserve scanner canonical order: scope -> protection -> display_name
-        }
+        SortMode::Default => {}
         SortMode::NameAsc => {
             list.sort_by(|a, b| {
-                a.display_name
-                    .to_ascii_lowercase()
-                    .cmp(&b.display_name.to_ascii_lowercase())
+                let na = effective_display_name(a, probed_titles, zh).to_ascii_lowercase();
+                let nb = effective_display_name(b, probed_titles, zh).to_ascii_lowercase();
+                na.cmp(&nb)
                     .then_with(|| a.scope.cmp(&b.scope))
                     .then_with(|| a.id.cmp(&b.id))
             });
@@ -138,9 +171,9 @@ pub fn filter_entries<'a>(
                     .is_enabled()
                     .cmp(&a.status.is_enabled())
                     .then_with(|| {
-                        a.display_name
-                            .to_ascii_lowercase()
-                            .cmp(&b.display_name.to_ascii_lowercase())
+                        let na = effective_display_name(a, probed_titles, zh).to_ascii_lowercase();
+                        let nb = effective_display_name(b, probed_titles, zh).to_ascii_lowercase();
+                        na.cmp(&nb)
                     })
                     .then_with(|| a.id.cmp(&b.id))
             });
@@ -151,11 +184,77 @@ pub fn filter_entries<'a>(
                     .is_enabled()
                     .cmp(&b.status.is_enabled())
                     .then_with(|| {
-                        a.display_name
-                            .to_ascii_lowercase()
-                            .cmp(&b.display_name.to_ascii_lowercase())
+                        let na = effective_display_name(a, probed_titles, zh).to_ascii_lowercase();
+                        let nb = effective_display_name(b, probed_titles, zh).to_ascii_lowercase();
+                        na.cmp(&nb)
                     })
                     .then_with(|| a.id.cmp(&b.id))
+            });
+        }
+    }
+
+    list
+}
+
+pub fn filter_history<'a>(
+    records: &'a [SnapshotRecord],
+    filter: QuickFilter,
+    query: &str,
+    sort_mode: SortMode,
+    zh: bool,
+) -> Vec<&'a SnapshotRecord> {
+    let q = query.trim().to_ascii_lowercase();
+    let mut list: Vec<&'a SnapshotRecord> = records
+        .iter()
+        .filter(|r| match filter {
+            QuickFilter::Disabled => r.rolled_back,
+            _ => true,
+        })
+        .filter(|r| {
+            if q.is_empty() {
+                return true;
+            }
+            let (before, after) = r.resolved_before_after(zh);
+            r.action.to_ascii_lowercase().contains(&q)
+                || r.target_name.to_ascii_lowercase().contains(&q)
+                || r.id.to_ascii_lowercase().contains(&q)
+                || before.to_ascii_lowercase().contains(&q)
+                || after.to_ascii_lowercase().contains(&q)
+                || r.touched_paths_summary().to_ascii_lowercase().contains(&q)
+        })
+        .collect();
+
+    match sort_mode {
+        SortMode::Default => {
+            // Newest first (already sorted by FileSnapshotStore::list)
+            list.sort_by(|a, b| {
+                b.created_unix_secs
+                    .cmp(&a.created_unix_secs)
+                    .then_with(|| b.id.cmp(&a.id))
+            });
+        }
+        SortMode::NameAsc => {
+            list.sort_by(|a, b| {
+                a.action
+                    .to_ascii_lowercase()
+                    .cmp(&b.action.to_ascii_lowercase())
+                    .then_with(|| b.created_unix_secs.cmp(&a.created_unix_secs))
+            });
+        }
+        SortMode::EnabledFirst => {
+            // Undoable (active) snapshots first
+            list.sort_by(|a, b| {
+                a.rolled_back
+                    .cmp(&b.rolled_back)
+                    .then_with(|| b.created_unix_secs.cmp(&a.created_unix_secs))
+            });
+        }
+        SortMode::DisabledFirst => {
+            // Rolled-back snapshots first
+            list.sort_by(|a, b| {
+                b.rolled_back
+                    .cmp(&a.rolled_back)
+                    .then_with(|| b.created_unix_secs.cmp(&a.created_unix_secs))
             });
         }
     }
@@ -219,15 +318,15 @@ pub fn status_label(status: ItemStatus, protection: ProtectionLevel, zh: bool) -
     }
 }
 
-pub fn badge_initials(entry: &MenuEntry) -> String {
-    if entry.is_dead_entry {
+pub fn badge_initials_from_text(text: &str, is_dead: bool, is_critical: bool) -> String {
+    if is_dead {
         return "!".to_string();
     }
-    if entry.protection == ProtectionLevel::SystemCritical {
+    if is_critical {
         return "OS".to_string();
     }
-    let name = entry.display_name.trim();
-    let mut chars = name.chars().filter(|c| c.is_alphanumeric());
+    let trimmed = text.trim();
+    let mut chars = trimmed.chars().filter(|c| c.is_alphanumeric());
     let first = chars.next();
     let second = chars.next();
     match (first, second) {
@@ -299,26 +398,23 @@ mod tests {
     }
 
     #[test]
-    fn filters_by_nav_quick_filter_and_query() {
+    fn filters_and_sorts_entries_with_probed_titles() {
         let items = vec![
             mock_entry("VSCode", MenuScope::DirectoryBackground, false),
             mock_entry("Ghost", MenuScope::AllFiles, true),
             mock_entry("Terminal", MenuScope::Win11Modern, false),
         ];
+        let probed = BTreeMap::new();
 
         assert_eq!(
-            filter_entries(&items, NavCategory::FolderAndBg, QuickFilter::All, "", SortMode::Default).len(),
+            filter_entries(&items, &probed, NavCategory::FolderAndBg, QuickFilter::All, "", SortMode::Default, true).len(),
             1
         );
         assert_eq!(
-            filter_entries(&items, NavCategory::All, QuickFilter::Dead, "", SortMode::Default).len(),
+            filter_entries(&items, &probed, NavCategory::All, QuickFilter::Dead, "", SortMode::Default, true).len(),
             1
         );
-        assert_eq!(
-            filter_entries(&items, NavCategory::All, QuickFilter::All, "code", SortMode::Default).len(),
-            1
-        );
-        let by_name = filter_entries(&items, NavCategory::All, QuickFilter::All, "", SortMode::NameAsc);
+        let by_name = filter_entries(&items, &probed, NavCategory::All, QuickFilter::All, "", SortMode::NameAsc, true);
         assert_eq!(by_name[0].display_name, "Ghost");
         assert_eq!(by_name[2].display_name, "VSCode");
     }

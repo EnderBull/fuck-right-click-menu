@@ -13,6 +13,7 @@ export global I18n {
     out property <string> nav-win11: zh ? "Win11 新版扩展" : "Win11 Modern";
     out property <string> nav-new: zh ? "新建菜单" : "New Menu";
     out property <string> nav-sendto: zh ? "发送到" : "Send To";
+    out property <string> nav-history: zh ? "操作历史" : "History";
 
     // Top bar actions
     out property <string> search-placeholder: zh ? "搜索菜单名、软件来源或注册表路径..." : "Search menu name, app source or registry path...";
@@ -46,6 +47,7 @@ export global I18n {
     out property <string> snapshot-title: zh ? "自动快照保护" : "Snapshot Shield";
     out property <string> snapshot-unit: zh ? "份" : "saved";
     out property <string> undo-latest-btn: zh ? "一键撤销上次改动" : "Undo Last Change";
+    out property <string> view-history-btn: zh ? "查看完整操作记录" : "View History";
     out property <string> open-backups-btn: zh ? "打开备份目录" : "Open Backups";
 
     // Dead cleaner & Explorer restart
@@ -72,6 +74,13 @@ export global I18n {
     out property <string> detail-no: zh ? "否" : "No";
     out property <string> detail-reg-path: zh ? "注册表 / 文件路径" : "Registry / File Path";
     out property <string> detail-target: zh ? "命令 / 目标文件" : "Command / Target";
+    out property <string> detail-raw-key: zh ? "原始键名 / 内部标识" : "Raw Registry Key";
+    out property <string> detail-before: zh ? "修改前状态 (Before)" : "Before Change";
+    out property <string> detail-after: zh ? "修改后状态 (After)" : "After Change";
+    out property <string> detail-time: zh ? "操作时间" : "Timestamp";
+    out property <string> detail-reg-backup: zh ? "独立 .reg 兜底备份" : "Standalone .reg Backup";
+    out property <string> btn-rollback-this: zh ? "一键回滚此条修改" : "Rollback This Change";
+    out property <string> btn-already-rolled-back: zh ? "该记录已回滚" : "Already Rolled Back";
     out property <string> btn-copy-path: zh ? "复制路径" : "Copy Path";
     out property <string> btn-open-regedit: zh ? "在注册表编辑器中定位" : "Open in Regedit";
     out property <string> btn-delete-arm: zh ? "备份并物理删除" : "Backup & Delete";

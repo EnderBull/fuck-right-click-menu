@@ -7,5 +7,6 @@ repository.workspace = true
 
 [dependencies]
 frcm-core = { path = "../core" }
+serde.workspace = true
 winreg.workspace = true
 windows-sys.workspace = true

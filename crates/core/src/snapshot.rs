@@ -30,10 +30,144 @@ pub struct SnapshotRecord {
     pub id: String,
     pub created_unix_secs: u64,
     pub action: String,
+    #[serde(default)]
+    pub target_name: String,
+    #[serde(default)]
+    pub before_summary: String,
+    #[serde(default)]
+    pub after_summary: String,
     pub entry_ids: Vec<String>,
     pub operations: Vec<RevertOp>,
     pub reg_backup_file: Option<String>,
     pub rolled_back: bool,
+}
+
+impl SnapshotRecord {
+    /// Returns human-readable `(before, after)` state descriptions, automatically
+    /// synthesizing them from `operations` for older snapshot files created before diff fields existed.
+    pub fn resolved_before_after(&self, zh: bool) -> (String, String) {
+        if !self.before_summary.is_empty() && !self.after_summary.is_empty() {
+            return (self.before_summary.clone(), self.after_summary.clone());
+        }
+        let Some(first) = self.operations.first() else {
+            return if zh {
+                ("无前置变更记录".to_string(), self.action.clone())
+            } else {
+                ("No prior state recorded".to_string(), self.action.clone())
+            };
+        };
+        match first {
+            RevertOp::RestoreValue {
+                name, previous, ..
+            } => {
+                let is_block_or_disable = name.eq_ignore_ascii_case("LegacyDisable")
+                    || name.starts_with('{');
+                match (previous.is_some(), is_block_or_disable, zh) {
+                    (false, true, true) => (
+                        "已启用（未设置禁用/屏蔽标记）".to_string(),
+                        format!("已无损禁用/屏蔽（写入 {name}）"),
+                    ),
+                    (false, true, false) => (
+                        "Enabled (no disable/block flag)".to_string(),
+                        format!("Disabled / Blocked (wrote {name})"),
+                    ),
+                    (true, true, true) => (
+                        format!("已禁用/屏蔽（存在 {name}）"),
+                        "已恢复启用（移除禁用/屏蔽标记）".to_string(),
+                    ),
+                    (true, true, false) => (
+                        format!("Disabled / Blocked ({name} set)"),
+                        "Restored to Enabled (flag removed)".to_string(),
+                    ),
+                    (false, false, true) => (
+                        format!("原无键值 {name}"),
+                        format!("已写入键值 {name}"),
+                    ),
+                    (false, false, false) => (
+                        format!("Value {name} absent"),
+                        format!("Value {name} written"),
+                    ),
+                    (true, false, true) => (
+                        format!("原存在键值 {name}"),
+                        format!("已修改/移除键值 {name}"),
+                    ),
+                    (true, false, false) => (
+                        format!("Value {name} present"),
+                        format!("Value {name} modified/removed"),
+                    ),
+                }
+            }
+            RevertOp::RestoreKeyTree { previous, path, .. } => match (previous.as_ref(), zh) {
+                (Some(tree), true) => (
+                    format!(
+                        "原键树存在（含 {} 个键值、{} 个子键）",
+                        tree.values.len(),
+                        tree.subkeys.len()
+                    ),
+                    format!("已备份并删除键树 ({path})"),
+                ),
+                (Some(tree), false) => (
+                    format!(
+                        "Key tree existed ({} values, {} subkeys)",
+                        tree.values.len(),
+                        tree.subkeys.len()
+                    ),
+                    format!("Backed up & deleted key tree ({path})"),
+                ),
+                (None, true) => ("原键不存在".to_string(), format!("已创建注册表键 ({path})")),
+                (None, false) => ("Key did not exist".to_string(), format!("Created key ({path})")),
+            },
+        }
+    }
+
+    /// Formats `created_unix_secs` as readable `YYYY-MM-DD HH:MM:SS` (UTC+8 friendly fallback
+    /// or UTC when offset unavailable).
+    pub fn format_timestamp(&self, tz_offset_secs: i64) -> String {
+        if self.created_unix_secs == 0 {
+            return "-".to_string();
+        }
+        let adjusted = (self.created_unix_secs as i64).saturating_add(tz_offset_secs);
+        let secs_per_day = 86_400i64;
+        let days = adjusted.div_euclid(secs_per_day);
+        let sod = adjusted.rem_euclid(secs_per_day);
+        let hour = sod / 3600;
+        let min = (sod % 3600) / 60;
+        let sec = sod % 60;
+        let (year, month, day) = civil_from_days(days);
+        format!("{year:04}-{month:02}-{day:02} {hour:02}:{min:02}:{sec:02}")
+    }
+
+    pub fn touched_paths_summary(&self) -> String {
+        let mut lines = Vec::new();
+        for op in &self.operations {
+            match op {
+                RevertOp::RestoreValue {
+                    hive, path, name, ..
+                } => {
+                    lines.push(format!("{}\\{} [{}]", hive.prefix(), path, name));
+                }
+                RevertOp::RestoreKeyTree { hive, path, .. } => {
+                    lines.push(format!("{}\\{}", hive.prefix(), path));
+                }
+            }
+        }
+        lines.join("\n")
+    }
+}
+
+/// Howard Hinnant's civil-from-days algorithm (days since 1970-01-01).
+fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + i64::from(m <= 2);
+    (year, m as u32, d as u32)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

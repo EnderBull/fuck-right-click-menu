@@ -5,30 +5,40 @@ mod ui_state;
 use frcm_core::{
     resolve_portable_data_dir, AppConfig, ContextMenuScanner, DensityMode, FileSnapshotStore,
     LanguagePreference, MenuEntry, MenuKind, MutationEngine, ProtectionLevel, ScanReport,
-    SnapshotStore, SortMode, ThemePreference,
+    SnapshotRecord, SnapshotStore, SortMode, ThemePreference,
 };
 use frcm_win_backend::{
-    copy_text_to_clipboard, detect_windows_dark_theme, detect_windows_prefers_chinese,
-    detect_windows_reduced_motion, is_process_elevated, notify_shell_assoc_changed,
-    open_folder_in_explorer, open_in_regedit, restart_explorer, WinRegistryStore, WinRegistryView,
-    WinSystemEnv,
+    collect_probe_targets, copy_text_to_clipboard, detect_windows_dark_theme,
+    detect_windows_prefers_chinese, detect_windows_reduced_motion, is_process_elevated,
+    notify_shell_assoc_changed, open_folder_in_explorer, open_in_regedit,
+    probe_com_titles_in_current_process, restart_explorer, ComTitleProbeTarget, WinRegistryStore,
+    WinRegistryView, WinSystemEnv,
 };
-use slint::{Color, ComponentHandle, ModelRc, SharedString, VecModel};
+use slint::{Color, ComponentHandle, Model, ModelRc, SharedString, VecModel};
 use std::cell::RefCell;
+use std::collections::BTreeMap;
+use std::io::{Read, Write};
 use std::path::PathBuf;
+use std::process::{Command, Stdio};
 use std::rc::Rc;
+use std::sync::{Arc, Mutex};
 use ui_state::{
-    badge_initials, badge_rgb, filter_entries, kind_label, scope_label, status_label, NavCategory,
-    QuickFilter,
+    badge_initials_from_text, badge_rgb, effective_display_name, filter_entries, filter_history,
+    kind_label, scope_label, status_label, NavCategory, QuickFilter,
 };
 
 slint::include_modules!();
+
+const PROBE_ARG: &str = "--internal-probe-titles";
+const LOCAL_TZ_OFFSET_SECS: i64 = 8 * 3600;
 
 struct Controller {
     data_dir: PathBuf,
     backups_dir: PathBuf,
     config: AppConfig,
     report: ScanReport,
+    snapshots_cache: Vec<SnapshotRecord>,
+    probed_titles: BTreeMap<String, String>,
     nav: NavCategory,
     filter: QuickFilter,
     query: String,
@@ -36,6 +46,9 @@ struct Controller {
     zh: bool,
     dark_mode: bool,
     selected_id: String,
+    // Persistent Slint models so in-place updates preserve ToggleSwitch animations
+    flat_model: Rc<VecModel<MenuItemData>>,
+    grid_model: Rc<VecModel<GridRowData>>,
 }
 
 impl Controller {
@@ -64,12 +77,17 @@ impl Controller {
         let reg = WinRegistryView::new();
         let env = WinSystemEnv::new();
         let report = ContextMenuScanner::new(&reg, &env).scan_all();
+        let snapshots_cache = FileSnapshotStore::new(backups_dir.clone())
+            .list()
+            .unwrap_or_default();
 
         Self {
             data_dir,
             backups_dir,
             config,
             report,
+            snapshots_cache,
+            probed_titles: BTreeMap::new(),
             nav: NavCategory::All,
             filter: QuickFilter::All,
             query: String::new(),
@@ -77,6 +95,8 @@ impl Controller {
             zh,
             dark_mode,
             selected_id: String::new(),
+            flat_model: Rc::new(VecModel::default()),
+            grid_model: Rc::new(VecModel::default()),
         }
     }
 
@@ -84,22 +104,24 @@ impl Controller {
         let reg = WinRegistryView::new();
         let env = WinSystemEnv::new();
         self.report = ContextMenuScanner::new(&reg, &env).scan_all();
+        self.refresh_snapshots_cache();
+    }
+
+    fn refresh_snapshots_cache(&mut self) {
+        self.snapshots_cache = FileSnapshotStore::new(self.backups_dir.clone())
+            .list()
+            .unwrap_or_default();
     }
 
     fn snapshot_stats(&self) -> (i32, bool) {
-        let store = FileSnapshotStore::new(self.backups_dir.clone());
-        match store.list() {
-            Ok(list) => {
-                let total = list.len() as i32;
-                let has_undoable = list.iter().any(|r| !r.rolled_back);
-                (total, has_undoable)
-            }
-            Err(_) => (0, false),
-        }
+        let total = self.snapshots_cache.len() as i32;
+        let has_undoable = self.snapshots_cache.iter().any(|r| !r.rolled_back);
+        (total, has_undoable)
     }
 
     fn to_item_data(&self, entry: &MenuEntry) -> MenuItemData {
         let (r, g, b) = badge_rgb(entry);
+        let shown_name = effective_display_name(entry, &self.probed_titles, self.zh);
         let can_toggle = matches!(
             entry.kind,
             MenuKind::ClassicShell | MenuKind::ClassicCom | MenuKind::Win11ModernCom
@@ -114,7 +136,7 @@ impl Controller {
 
         MenuItemData {
             id: SharedString::from(entry.id.as_str()),
-            display_name: SharedString::from(entry.display_name.as_str()),
+            display_name: SharedString::from(shown_name.as_str()),
             source_app: SharedString::from(entry.source_app.as_str()),
             scope_label: SharedString::from(scope_label(entry.scope, self.zh)),
             kind_label: SharedString::from(kind_label(entry.kind, entry.is_dead_entry, self.zh)),
@@ -132,15 +154,207 @@ impl Controller {
             registry_path: SharedString::from(entry.registry_path.as_str()),
             command_or_target: SharedString::from(command_or_target.as_str()),
             item_type_filter: SharedString::from(entry.item_type_filter.as_deref().unwrap_or("")),
-            badge_text: SharedString::from(badge_initials(entry)),
+            badge_text: SharedString::from(badge_initials_from_text(
+                &shown_name,
+                entry.is_dead_entry,
+                entry.protection == ProtectionLevel::SystemCritical,
+            )),
             badge_color: Color::from_rgb_u8(r, g, b),
             can_toggle,
             can_delete,
             extended_shift_only: entry.extended_shift_only,
+            raw_key_name: SharedString::from(entry.raw_name.as_str()),
+            is_history: false,
+            before_text: SharedString::default(),
+            after_text: SharedString::default(),
+            timestamp_text: SharedString::default(),
+            reg_backup_file: SharedString::default(),
         }
     }
 
-    fn sync_ui(&self, ui: &AppWindow) {
+    fn to_history_item_data(&self, rec: &SnapshotRecord) -> MenuItemData {
+        let (before, after) = rec.resolved_before_after(self.zh);
+        let ts = rec.format_timestamp(LOCAL_TZ_OFFSET_SECS);
+        let short_ts = ts.get(5..).unwrap_or(&ts);
+        let active = !rec.rolled_back;
+        let diff_preview = format!("{before} → {after}");
+        let title = if !rec.target_name.is_empty() {
+            format!("{} · {}", rec.target_name, rec.action)
+        } else {
+            rec.action.clone()
+        };
+        let (badge_r, badge_g, badge_b) = if active {
+            (0, 103, 192)
+        } else {
+            (100, 116, 139)
+        };
+
+        MenuItemData {
+            id: SharedString::from(rec.id.as_str()),
+            display_name: SharedString::from(title.as_str()),
+            source_app: SharedString::from(diff_preview.as_str()),
+            scope_label: SharedString::from(short_ts),
+            kind_label: SharedString::from(if active {
+                if self.zh { "可回滚" } else { "Undoable" }
+            } else if self.zh {
+                "已回滚"
+            } else {
+                "Rolled Back"
+            }),
+            status_label: SharedString::from(if active {
+                if self.zh { "生效中（关闭即回滚）" } else { "Active (Toggle to Undo)" }
+            } else if self.zh {
+                "已还原"
+            } else {
+                "Reverted"
+            }),
+            enabled: active,
+            is_dead: false,
+            is_protected: false,
+            protection_reason: SharedString::default(),
+            registry_path: SharedString::from(rec.touched_paths_summary()),
+            command_or_target: SharedString::default(),
+            item_type_filter: SharedString::default(),
+            badge_text: SharedString::from(if active { "改" } else { "还" }),
+            badge_color: Color::from_rgb_u8(badge_r, badge_g, badge_b),
+            can_toggle: active,
+            can_delete: false,
+            extended_shift_only: false,
+            raw_key_name: SharedString::from(rec.id.as_str()),
+            is_history: true,
+            before_text: SharedString::from(before),
+            after_text: SharedString::from(after),
+            timestamp_text: SharedString::from(ts),
+            reg_backup_file: SharedString::from(rec.reg_backup_file.as_deref().unwrap_or("")),
+        }
+    }
+
+    fn build_current_items(&self) -> Vec<MenuItemData> {
+        if self.nav == NavCategory::History {
+            let filtered = filter_history(
+                &self.snapshots_cache,
+                self.filter,
+                &self.query,
+                self.config.sort,
+                self.zh,
+            );
+            filtered.iter().map(|r| self.to_history_item_data(r)).collect()
+        } else {
+            let filtered = filter_entries(
+                &self.report.entries,
+                &self.probed_titles,
+                self.nav,
+                self.filter,
+                &self.query,
+                self.config.sort,
+                self.zh,
+            );
+            filtered.iter().map(|e| self.to_item_data(e)).collect()
+        }
+    }
+
+    fn pack_grid_rows(&self, ui_items: &[MenuItemData]) -> Vec<GridRowData> {
+        let cols = self.grid_cols.clamp(2, 3);
+        let mut rows = Vec::with_capacity(ui_items.len().div_ceil(cols));
+        for chunk in ui_items.chunks(cols) {
+            let c0 = chunk[0].clone();
+            let (has_c1, c1) = if let Some(item) = chunk.get(1) {
+                (true, item.clone())
+            } else {
+                (false, MenuItemData::default())
+            };
+            let (has_c2, c2) = if let Some(item) = chunk.get(2) {
+                (true, item.clone())
+            } else {
+                (false, MenuItemData::default())
+            };
+            rows.push(GridRowData {
+                cols: cols as i32,
+                c0,
+                has_c1,
+                c1,
+                has_c2,
+                c2,
+            });
+        }
+        rows
+    }
+
+    fn update_models_smoothly(&self, ui_items: Vec<MenuItemData>) {
+        let rows = self.pack_grid_rows(&ui_items);
+
+        // If exact item IDs match in order, patch row-by-row so Slint preserves all widget animations
+        let flat_same_ids = self.flat_model.row_count() == ui_items.len()
+            && ui_items.iter().enumerate().all(|(i, item)| {
+                self.flat_model
+                    .row_data(i)
+                    .is_some_and(|old| old.id == item.id)
+            });
+
+        if flat_same_ids {
+            for (i, item) in ui_items.into_iter().enumerate() {
+                if self.flat_model.row_data(i).as_ref() != Some(&item) {
+                    self.flat_model.set_row_data(i, item);
+                }
+            }
+        } else {
+            self.flat_model.set_vec(ui_items);
+        }
+
+        let grid_same_layout = self.grid_model.row_count() == rows.len()
+            && rows.iter().enumerate().all(|(i, r)| {
+                self.grid_model
+                    .row_data(i)
+                    .is_some_and(|old| old.cols == r.cols && old.c0.id == r.c0.id)
+            });
+
+        if grid_same_layout {
+            for (i, r) in rows.into_iter().enumerate() {
+                if self.grid_model.row_data(i).as_ref() != Some(&r) {
+                    self.grid_model.set_row_data(i, r);
+                }
+            }
+        } else {
+            self.grid_model.set_vec(rows);
+        }
+    }
+
+    /// Patches a single toggled entry directly inside the persistent VecModels so
+    /// Slint's `ToggleSwitch` glide animation plays smoothly without widget recreation.
+    fn patch_single_item_in_place(&self, ui: &AppWindow, updated: &MenuItemData) {
+        for i in 0..self.flat_model.row_count() {
+            if let Some(old) = self.flat_model.row_data(i) {
+                if old.id == updated.id {
+                    self.flat_model.set_row_data(i, updated.clone());
+                    break;
+                }
+            }
+        }
+        for i in 0..self.grid_model.row_count() {
+            if let Some(mut row) = self.grid_model.row_data(i) {
+                let mut changed = false;
+                if row.c0.id == updated.id {
+                    row.c0 = updated.clone();
+                    changed = true;
+                } else if row.has_c1 && row.c1.id == updated.id {
+                    row.c1 = updated.clone();
+                    changed = true;
+                } else if row.has_c2 && row.c2.id == updated.id {
+                    row.c2 = updated.clone();
+                    changed = true;
+                }
+                if changed {
+                    self.grid_model.set_row_data(i, row);
+                    break;
+                }
+            }
+        }
+        if self.selected_id == updated.id.as_str() {
+            ui.set_selected_item(updated.clone());
+        }
+    }
+
+    fn sync_meta_counts(&self, ui: &AppWindow) {
         ui.global::<Theme>().set_dark_mode(self.dark_mode);
         ui.global::<I18n>().set_zh(self.zh);
 
@@ -149,7 +363,6 @@ impl Controller {
         ui.set_sort_mode(self.config.sort.as_index());
         ui.set_active_section_title(SharedString::from(self.nav.title(self.zh)));
 
-        // Nav category counts
         let entries = &self.report.entries;
         ui.set_count_all(entries.len() as i32);
         ui.set_count_file(
@@ -202,54 +415,40 @@ impl Controller {
         let (snap_count, has_undoable) = self.snapshot_stats();
         ui.set_snapshot_count(snap_count);
         ui.set_has_undoable_snapshot(has_undoable);
+    }
 
-        // Filtered & sorted items
-        let filtered = filter_entries(
-            entries,
-            self.nav,
-            self.filter,
-            &self.query,
-            self.config.sort,
-        );
-        let ui_items: Vec<MenuItemData> = filtered.iter().map(|e| self.to_item_data(e)).collect();
+    fn sync_ui(&self, ui: &AppWindow) {
+        self.sync_meta_counts(ui);
+
+        let ui_items = self.build_current_items();
         ui.set_filtered_count(ui_items.len() as i32);
 
-        // Pack into responsive 2-column or 3-column GridRowData
-        let cols = self.grid_cols.clamp(2, 3);
-        let mut rows = Vec::with_capacity(ui_items.len().div_ceil(cols));
-        for chunk in ui_items.chunks(cols) {
-            let c0 = chunk[0].clone();
-            let (has_c1, c1) = if let Some(item) = chunk.get(1) {
-                (true, item.clone())
-            } else {
-                (false, MenuItemData::default())
-            };
-            let (has_c2, c2) = if let Some(item) = chunk.get(2) {
-                (true, item.clone())
-            } else {
-                (false, MenuItemData::default())
-            };
-            rows.push(GridRowData {
-                cols: cols as i32,
-                c0,
-                has_c1,
-                c1,
-                has_c2,
-                c2,
-            });
-        }
-
-        ui.set_flat_items(ModelRc::new(VecModel::from(ui_items)));
-        ui.set_grid_rows(ModelRc::new(VecModel::from(rows)));
-
-        // Refresh selected drawer item if still present
         if !self.selected_id.is_empty() {
-            if let Some(entry) = entries.iter().find(|e| e.id == self.selected_id) {
+            if let Some(found) = ui_items.iter().find(|item| item.id == self.selected_id.as_str()) {
+                ui.set_selected_item(found.clone());
+            } else if self.nav == NavCategory::History {
+                if let Some(rec) = self
+                    .snapshots_cache
+                    .iter()
+                    .find(|r| r.id == self.selected_id)
+                {
+                    ui.set_selected_item(self.to_history_item_data(rec));
+                } else {
+                    ui.set_drawer_open(false);
+                }
+            } else if let Some(entry) = self
+                .report
+                .entries
+                .iter()
+                .find(|e| e.id == self.selected_id)
+            {
                 ui.set_selected_item(self.to_item_data(entry));
             } else {
                 ui.set_drawer_open(false);
             }
         }
+
+        self.update_models_smoothly(ui_items);
     }
 
     fn show_toast(&self, ui: &AppWindow, msg: String, is_error: bool, show_restart: bool) {
@@ -264,23 +463,136 @@ impl Controller {
     }
 }
 
+/// Runs the isolated child-process COM title prober without initializing Slint UI.
+fn run_internal_title_probe_worker() {
+    let mut input = String::new();
+    if std::io::stdin().read_to_string(&mut input).is_err() {
+        return;
+    }
+    let Ok(targets) = serde_json::from_str::<Vec<ComTitleProbeTarget>>(&input) else {
+        return;
+    };
+    let probed = probe_com_titles_in_current_process(&targets);
+    if let Ok(json) = serde_json::to_string(&probed) {
+        let _ = std::io::stdout().write_all(json.as_bytes());
+    }
+}
+
+/// Spawns a short-lived isolated child process (`current_exe --internal-probe-titles`) on a
+/// background thread so COM DLL bugs can never crash or freeze the main GUI.
+fn spawn_async_title_probe(
+    targets: Vec<ComTitleProbeTarget>,
+    slot: Arc<Mutex<Option<BTreeMap<String, String>>>>,
+    ui_weak: slint::Weak<AppWindow>,
+) {
+    if targets.is_empty() {
+        return;
+    }
+    let Ok(exe_path) = std::env::current_exe() else {
+        return;
+    };
+    let Ok(payload) = serde_json::to_string(&targets) else {
+        return;
+    };
+
+    std::thread::spawn(move || {
+        let mut cmd = Command::new(exe_path);
+        cmd.arg(PROBE_ARG)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+
+        let Ok(mut child) = cmd.spawn() else {
+            return;
+        };
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(payload.as_bytes());
+        }
+        let Ok(output) = child.wait_with_output() else {
+            return;
+        };
+        if !output.status.success() {
+            return;
+        }
+        let Ok(probed) = serde_json::from_slice::<BTreeMap<String, String>>(&output.stdout) else {
+            return;
+        };
+        if probed.is_empty() {
+            return;
+        }
+
+        if let Ok(mut guard) = slot.lock() {
+            *guard = Some(probed);
+        }
+        let _ = ui_weak.upgrade_in_event_loop(|ui| {
+            ui.invoke_probed_titles_ready();
+        });
+    });
+}
+
 fn main() {
+    if std::env::args().any(|a| a == PROBE_ARG) {
+        run_internal_title_probe_worker();
+        return;
+    }
+
     let ui = AppWindow::new().expect("Failed to initialize Slint UI window");
     ui.global::<Theme>()
         .set_reduced_motion(detect_windows_reduced_motion());
     ui.set_is_admin(is_process_elevated());
 
     let ctrl = Rc::new(RefCell::new(Controller::new()));
-    ctrl.borrow().sync_ui(&ui);
+    {
+        let c = ctrl.borrow();
+        // Bind persistent models ONCE so future updates animate smoothly in place
+        ui.set_flat_items(ModelRc::from(c.flat_model.clone()));
+        ui.set_grid_rows(ModelRc::from(c.grid_model.clone()));
+        c.sync_ui(&ui);
+    }
 
-    // Navigation & Filter & Search & Density
+    let probed_slot: Arc<Mutex<Option<BTreeMap<String, String>>>> = Arc::new(Mutex::new(None));
+    {
+        let ctrl = Rc::clone(&ctrl);
+        let slot = Arc::clone(&probed_slot);
+        let ui_weak = ui.as_weak();
+        ui.on_probed_titles_ready(move || {
+            let probed = slot.lock().ok().and_then(|mut g| g.take());
+            if let Some(map) = probed {
+                let mut c = ctrl.borrow_mut();
+                c.probed_titles.extend(map);
+                if let Some(ui) = ui_weak.upgrade() {
+                    c.sync_ui(&ui);
+                }
+            }
+        });
+    }
+
+    // Kick off non-blocking isolated COM title probing immediately after first paint
+    spawn_async_title_probe(
+        collect_probe_targets(&ctrl.borrow().report.entries),
+        Arc::clone(&probed_slot),
+        ui.as_weak(),
+    );
+
+    // Navigation & Filter & Search & Density & Sort
     {
         let ctrl = Rc::clone(&ctrl);
         let ui_weak = ui.as_weak();
         ui.on_nav_changed(move |idx| {
             let mut c = ctrl.borrow_mut();
             c.nav = NavCategory::from_index(idx);
+            if c.nav == NavCategory::History {
+                c.refresh_snapshots_cache();
+            }
             if let Some(ui) = ui_weak.upgrade() {
+                ui.set_drawer_open(false);
+                c.selected_id.clear();
                 c.sync_ui(&ui);
             }
         });
@@ -356,9 +668,27 @@ fn main() {
             let mut c = ctrl.borrow_mut();
             c.selected_id = id.to_string();
             if let Some(ui) = ui_weak.upgrade() {
-                if let Some(entry) = c.report.entries.iter().find(|e| e.id == c.selected_id) {
+                if c.nav == NavCategory::History {
+                    if let Some(rec) = c
+                        .snapshots_cache
+                        .iter()
+                        .find(|r| r.id == c.selected_id)
+                        .cloned()
+                    {
+                        ui.set_selected_id(id);
+                        ui.set_selected_item(c.to_history_item_data(&rec));
+                        ui.set_delete_armed(false);
+                        ui.set_drawer_open(true);
+                    }
+                } else if let Some(entry) = c
+                    .report
+                    .entries
+                    .iter()
+                    .find(|e| e.id == c.selected_id)
+                    .cloned()
+                {
                     ui.set_selected_id(id);
-                    ui.set_selected_item(c.to_item_data(entry));
+                    ui.set_selected_item(c.to_item_data(&entry));
                     ui.set_delete_armed(false);
                     ui.set_drawer_open(true);
                 }
@@ -366,13 +696,40 @@ fn main() {
         });
     }
 
-    // Toggle Enable / Disable
+    // Toggle Enable / Disable (or Rollback in History view) — IN-PLACE for silky smooth animation
     {
         let ctrl = Rc::clone(&ctrl);
         let ui_weak = ui.as_weak();
         ui.on_item_toggled(move |id| {
             let mut c = ctrl.borrow_mut();
-            let Some(entry) = c
+            let Some(ui) = ui_weak.upgrade() else {
+                return;
+            };
+
+            if c.nav == NavCategory::History {
+                let mut store = WinRegistryStore::new();
+                let mut snaps = FileSnapshotStore::new(c.backups_dir.clone());
+                let res = MutationEngine::new(&mut store, &mut snaps).rollback_snapshot(id.as_str());
+                match res {
+                    Ok(rec) => {
+                        notify_shell_assoc_changed();
+                        c.rescan();
+                        let updated = c.to_history_item_data(&rec);
+                        c.patch_single_item_in_place(&ui, &updated);
+                        c.sync_meta_counts(&ui);
+                        let msg = if c.zh {
+                            format!("已回滚记录：{}（{}）", rec.action, rec.id)
+                        } else {
+                            format!("Rolled back snapshot {}", rec.id)
+                        };
+                        c.show_toast(&ui, msg, false, true);
+                    }
+                    Err(err) => c.show_toast(&ui, err.to_string(), true, false),
+                }
+                return;
+            }
+
+            let Some(mut entry) = c
                 .report
                 .entries
                 .iter()
@@ -381,6 +738,8 @@ fn main() {
             else {
                 return;
             };
+            // Store authentic friendly name inside the snapshot record!
+            entry.display_name = effective_display_name(&entry, &c.probed_titles, c.zh);
 
             let mut store = WinRegistryStore::new();
             let mut snaps = FileSnapshotStore::new(c.backups_dir.clone());
@@ -391,23 +750,65 @@ fn main() {
                 engine.enable_entry(&entry)
             };
 
-            if let Some(ui) = ui_weak.upgrade() {
-                match res {
-                    Ok(out) => {
-                        notify_shell_assoc_changed();
-                        c.rescan();
+            match res {
+                Ok(out) => {
+                    notify_shell_assoc_changed();
+                    c.rescan();
+                    c.sync_meta_counts(&ui);
+                    // Update the toggled card IN PLACE so the ToggleSwitch animation glides smoothly!
+                    if let Some(fresh_entry) = c
+                        .report
+                        .entries
+                        .iter()
+                        .find(|e| e.id == id.as_str())
+                        .cloned()
+                    {
+                        let updated = c.to_item_data(&fresh_entry);
+                        c.patch_single_item_in_place(&ui, &updated);
+                    } else {
                         c.sync_ui(&ui);
-                        let msg = if c.zh {
-                            format!("已自动备份并{}（快照 {}）", out.action, out.snapshot_id)
-                        } else {
-                            format!("Saved snapshot {} — updated {}", out.snapshot_id, entry.display_name)
-                        };
-                        c.show_toast(&ui, msg, false, out.requires_explorer_restart);
                     }
-                    Err(err) => {
-                        c.show_toast(&ui, err.to_string(), true, false);
-                    }
+                    let msg = if c.zh {
+                        format!("已自动备份并{}（快照 {}）", out.action, out.snapshot_id)
+                    } else {
+                        format!("Saved snapshot {} — updated {}", out.snapshot_id, entry.display_name)
+                    };
+                    c.show_toast(&ui, msg, false, out.requires_explorer_restart);
                 }
+                Err(err) => {
+                    c.show_toast(&ui, err.to_string(), true, false);
+                }
+            }
+        });
+    }
+
+    // Rollback specific snapshot from History detail drawer
+    {
+        let ctrl = Rc::clone(&ctrl);
+        let ui_weak = ui.as_weak();
+        ui.on_rollback_snapshot_clicked(move |id| {
+            let mut c = ctrl.borrow_mut();
+            let Some(ui) = ui_weak.upgrade() else {
+                return;
+            };
+            let mut store = WinRegistryStore::new();
+            let mut snaps = FileSnapshotStore::new(c.backups_dir.clone());
+            let res = MutationEngine::new(&mut store, &mut snaps).rollback_snapshot(id.as_str());
+            match res {
+                Ok(rec) => {
+                    notify_shell_assoc_changed();
+                    c.rescan();
+                    let updated = c.to_history_item_data(&rec);
+                    c.patch_single_item_in_place(&ui, &updated);
+                    c.sync_meta_counts(&ui);
+                    let msg = if c.zh {
+                        format!("已回滚记录：{}（{}）", rec.action, rec.id)
+                    } else {
+                        format!("Rolled back snapshot {}", rec.id)
+                    };
+                    c.show_toast(&ui, msg, false, true);
+                }
+                Err(err) => c.show_toast(&ui, err.to_string(), true, false),
             }
         });
     }
@@ -418,7 +819,7 @@ fn main() {
         let ui_weak = ui.as_weak();
         ui.on_item_deleted(move |id| {
             let mut c = ctrl.borrow_mut();
-            let Some(entry) = c
+            let Some(mut entry) = c
                 .report
                 .entries
                 .iter()
@@ -427,6 +828,7 @@ fn main() {
             else {
                 return;
             };
+            entry.display_name = effective_display_name(&entry, &c.probed_titles, c.zh);
 
             let mut store = WinRegistryStore::new();
             let mut snaps = FileSnapshotStore::new(c.backups_dir.clone());
@@ -567,19 +969,24 @@ fn main() {
     // Rescan
     {
         let ctrl = Rc::clone(&ctrl);
+        let slot = Arc::clone(&probed_slot);
         let ui_weak = ui.as_weak();
         ui.on_rescan_clicked(move || {
-            let mut c = ctrl.borrow_mut();
-            c.rescan();
-            if let Some(ui) = ui_weak.upgrade() {
-                c.sync_ui(&ui);
-                let msg = if c.zh {
-                    format!("重新扫描完成，共发现 {} 个右键菜单项", c.report.summary.total)
-                } else {
-                    format!("Rescan complete: {} entries found", c.report.summary.total)
-                };
-                c.show_toast(&ui, msg, false, false);
-            }
+            let targets = {
+                let mut c = ctrl.borrow_mut();
+                c.rescan();
+                if let Some(ui) = ui_weak.upgrade() {
+                    c.sync_ui(&ui);
+                    let msg = if c.zh {
+                        format!("重新扫描完成，共发现 {} 个右键菜单项", c.report.summary.total)
+                    } else {
+                        format!("Rescan complete: {} entries found", c.report.summary.total)
+                    };
+                    c.show_toast(&ui, msg, false, false);
+                }
+                collect_probe_targets(&c.report.entries)
+            };
+            spawn_async_title_probe(targets, Arc::clone(&slot), ui_weak.clone());
         });
     }
 

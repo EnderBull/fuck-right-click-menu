@@ -372,7 +372,7 @@ impl<'a, R: RegistryView, E: SystemEnvView> ContextMenuScanner<'a, R, E> {
                 .reg
                 .value_string(RegistryHive::Hkcu, &repo_path, "DisplayName")
                 .unwrap_or_else(|| clean_package_name(&pkg));
-            let resolved_pkg_name = self.resolve_display_name(Some(&raw_pkg_display), &pkg);
+            let resolved_pkg_name = self.resolve_appx_display_name(&pkg, &raw_pkg_display);
             let pkg_display_name = if resolved_pkg_name.starts_with("@{")
                 || resolved_pkg_name.starts_with("ms-resource:")
             {
@@ -645,6 +645,29 @@ impl<'a, R: RegistryView, E: SystemEnvView> ContextMenuScanner<'a, R, E> {
         } else {
             None
         }
+    }
+
+    fn resolve_appx_display_name(&self, pkg_full_name: &str, raw_display: &str) -> String {
+        let trimmed = raw_display.trim();
+        if let Some(res_key) = trimmed.strip_prefix("ms-resource:") {
+            let pkg_short = clean_package_name(pkg_full_name);
+            let key_clean = res_key.trim_start_matches('/');
+            let candidates = [
+                format!("@{{{pkg_full_name}?ms-resource://{pkg_short}/Resources/{key_clean}}}"),
+                format!("@{{{pkg_full_name}?ms-resource://{pkg_short}/{key_clean}}}"),
+                format!("@{{{pkg_full_name}?{trimmed}}}"),
+            ];
+            for candidate in &candidates {
+                if let Some(resolved) = self.env.resolve_indirect_string(candidate) {
+                    let cleaned = clean_menu_label(&resolved);
+                    if !cleaned.is_empty() && !cleaned.starts_with("ms-resource:") {
+                        return cleaned;
+                    }
+                }
+            }
+            return pkg_short;
+        }
+        self.resolve_display_name(Some(trimmed), pkg_full_name)
     }
 
     fn resolve_display_name(&self, preferred: Option<&str>, fallback: &str) -> String {

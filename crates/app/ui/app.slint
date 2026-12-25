@@ -24,6 +24,13 @@ export struct MenuItemData {
     can-toggle: bool,
     can-delete: bool,
     extended-shift-only: bool,
+    // Extra detail fields (raw registry key + operation history before/after diff)
+    raw-key-name: string,
+    is-history: bool,
+    before-text: string,
+    after-text: string,
+    timestamp-text: string,
+    reg-backup-file: string,
 }
 
 export struct GridRowData {
@@ -500,6 +507,7 @@ export component AppWindow inherits Window {
     callback clean-dead-clicked();
     callback toggle-win11-style();
     callback undo-latest-clicked();
+    callback rollback-snapshot-clicked(string);
     callback open-backups-clicked();
     callback rescan-clicked();
     callback restart-explorer-clicked();
@@ -508,6 +516,7 @@ export component AppWindow inherits Window {
     callback toggle-theme-clicked();
     callback toggle-language-clicked();
     callback dismiss-toast();
+    callback probed-titles-ready();
 
     VerticalLayout {
         // Top Header Bar
@@ -675,6 +684,17 @@ export component AppWindow inherits Window {
                             active: active-nav == 6;
                             clicked => { active-nav = 6; root.nav-changed(6); }
                         }
+
+                        Rectangle { height: 6px; }
+                        Rectangle { height: 1px; background: Theme.border-subtle; }
+                        Rectangle { height: 4px; }
+
+                        NavItem {
+                            label: I18n.nav-history;
+                            count: snapshot-count;
+                            active: active-nav == 7;
+                            clicked => { active-nav = 7; root.nav-changed(7); }
+                        }
                     }
 
                     // Snapshot Shield Footer
@@ -686,7 +706,7 @@ export component AppWindow inherits Window {
 
                         VerticalLayout {
                             padding: 10px;
-                            spacing: 8px;
+                            spacing: 7px;
 
                             HorizontalLayout {
                                 alignment: space-between;
@@ -709,6 +729,14 @@ export component AppWindow inherits Window {
                                 primary: has-undoable-snapshot;
                                 disabled: !has-undoable-snapshot;
                                 clicked => { root.undo-latest-clicked(); }
+                            }
+
+                            ActionButton {
+                                label: I18n.view-history-btn;
+                                clicked => {
+                                    active-nav = 7;
+                                    root.nav-changed(7);
+                                }
                             }
 
                             ActionButton {
@@ -1234,7 +1262,13 @@ export component AppWindow inherits Window {
                                     }
                                 }
 
-                                HorizontalLayout {
+                                if selected-item.is-history : HorizontalLayout {
+                                    alignment: space-between;
+                                    Text { text: I18n.detail-time; font-size: 12px; color: Theme.text-muted; }
+                                    Text { text: selected-item.timestamp-text; font-size: 11.5px; color: Theme.text-primary; }
+                                }
+
+                                if !selected-item.is-history : HorizontalLayout {
                                     alignment: space-between;
                                     Text { text: I18n.detail-scope; font-size: 12px; color: Theme.text-muted; }
                                     Text { text: selected-item.scope-label; font-size: 12px; color: Theme.text-primary; }
@@ -1244,6 +1278,18 @@ export component AppWindow inherits Window {
                                     alignment: space-between;
                                     Text { text: I18n.detail-kind; font-size: 12px; color: Theme.text-muted; }
                                     Text { text: selected-item.kind-label; font-size: 12px; color: Theme.text-primary; }
+                                }
+
+                                if !selected-item.is-history && selected-item.raw-key-name != "" && selected-item.raw-key-name != selected-item.display-name : HorizontalLayout {
+                                    alignment: space-between;
+                                    spacing: 10px;
+                                    Text { text: I18n.detail-raw-key; font-size: 12px; color: Theme.text-muted; }
+                                    Text {
+                                        text: selected-item.raw-key-name;
+                                        font-size: 11.5px;
+                                        color: Theme.text-secondary;
+                                        overflow: elide;
+                                    }
                                 }
 
                                 if selected-item.item-type-filter != "" : HorizontalLayout {
@@ -1262,6 +1308,73 @@ export component AppWindow inherits Window {
                                     alignment: space-between;
                                     Text { text: I18n.detail-shift; font-size: 12px; color: Theme.text-muted; }
                                     Text { text: I18n.detail-yes; font-size: 12px; color: Theme.accent; font-weight: 600; }
+                                }
+                            }
+
+                            // History Before -> After Diff Boxes
+                            if selected-item.is-history : VerticalLayout {
+                                spacing: 8px;
+
+                                VerticalLayout {
+                                    spacing: 4px;
+                                    Text {
+                                        text: I18n.detail-before;
+                                        font-size: 11.5px;
+                                        font-weight: 600;
+                                        color: Theme.text-muted;
+                                    }
+                                    Rectangle {
+                                        border-radius: 7px;
+                                        border-width: 1px;
+                                        border-color: Theme.border;
+                                        background: Theme.bg-subtle;
+                                        HorizontalLayout {
+                                            padding: 9px;
+                                            Text {
+                                                text: selected-item.before-text;
+                                                font-size: 11.5px;
+                                                color: Theme.text-secondary;
+                                                wrap: word-wrap;
+                                            }
+                                        }
+                                    }
+                                }
+
+                                VerticalLayout {
+                                    spacing: 4px;
+                                    Text {
+                                        text: I18n.detail-after;
+                                        font-size: 11.5px;
+                                        font-weight: 600;
+                                        color: Theme.accent;
+                                    }
+                                    Rectangle {
+                                        border-radius: 7px;
+                                        border-width: 1px;
+                                        border-color: Theme.border-selected;
+                                        background: Theme.accent-soft;
+                                        HorizontalLayout {
+                                            padding: 9px;
+                                            Text {
+                                                text: selected-item.after-text;
+                                                font-size: 11.5px;
+                                                color: Theme.text-primary;
+                                                wrap: word-wrap;
+                                            }
+                                        }
+                                    }
+                                }
+
+                                if selected-item.reg-backup-file != "" : HorizontalLayout {
+                                    alignment: space-between;
+                                    spacing: 8px;
+                                    Text { text: I18n.detail-reg-backup; font-size: 11.5px; color: Theme.text-muted; }
+                                    Text {
+                                        text: selected-item.reg-backup-file;
+                                        font-size: 11px;
+                                        color: Theme.text-secondary;
+                                        overflow: elide;
+                                    }
                                 }
                             }
 
@@ -1355,7 +1468,14 @@ export component AppWindow inherits Window {
                         VerticalLayout {
                             spacing: 8px;
 
-                            HorizontalLayout {
+                            if selected-item.is-history : ActionButton {
+                                label: selected-item.enabled ? I18n.btn-rollback-this : I18n.btn-already-rolled-back;
+                                primary: selected-item.enabled;
+                                disabled: !selected-item.enabled;
+                                clicked => { root.rollback-snapshot-clicked(selected-item.id); }
+                            }
+
+                            if !selected-item.is-history : HorizontalLayout {
                                 spacing: 8px;
                                 ActionButton {
                                     horizontal-stretch: 1;
@@ -1369,7 +1489,21 @@ export component AppWindow inherits Window {
                                 }
                             }
 
-                            if selected-item.can-delete && !selected-item.is-protected : ActionButton {
+                            if selected-item.is-history : HorizontalLayout {
+                                spacing: 8px;
+                                ActionButton {
+                                    horizontal-stretch: 1;
+                                    label: I18n.btn-copy-path;
+                                    clicked => { root.copy-path-clicked(selected-item.registry-path); }
+                                }
+                                ActionButton {
+                                    horizontal-stretch: 1;
+                                    label: I18n.open-backups-btn;
+                                    clicked => { root.open-backups-clicked(); }
+                                }
+                            }
+
+                            if !selected-item.is-history && selected-item.can-delete && !selected-item.is-protected : ActionButton {
                                 label: delete-armed ? I18n.btn-delete-confirm : I18n.btn-delete-arm;
                                 danger: true;
                                 clicked => {

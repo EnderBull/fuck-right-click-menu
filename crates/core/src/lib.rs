@@ -1,4 +1,5 @@
 pub mod config;
+pub mod localized_names;
 pub mod manifest;
 pub mod model;
 pub mod mutation;

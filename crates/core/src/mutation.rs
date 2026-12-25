@@ -105,7 +105,16 @@ impl<'a, R: RegistryStore, S: SnapshotStore> MutationEngine<'a, R, S> {
                 }];
 
                 let action = format!("无损禁用经典命令: {}", entry.display_name);
-                let snap_id = self.persist_snapshot(&action, vec![entry.id.clone()], ops)?;
+                let before_summary = "已启用（未设置 LegacyDisable 标记）".to_string();
+                let after_summary = "已无损禁用（写入 LegacyDisable 空值）".to_string();
+                let snap_id = self.persist_snapshot(
+                    &action,
+                    &entry.display_name,
+                    &before_summary,
+                    &after_summary,
+                    vec![entry.id.clone()],
+                    ops,
+                )?;
                 self.reg
                     .set_value(hive, &path, "LegacyDisable", &RegistryValue::Sz(String::new()))?;
 
@@ -137,7 +146,16 @@ impl<'a, R: RegistryStore, S: SnapshotStore> MutationEngine<'a, R, S> {
                 }];
 
                 let action = format!("无损屏蔽扩展: {} ({clsid})", entry.display_name);
-                let snap_id = self.persist_snapshot(&action, vec![entry.id.clone()], ops)?;
+                let before_summary = format!("已启用（CLSID {clsid} 未被屏蔽）");
+                let after_summary = format!("已无损屏蔽（已将 {clsid} 写入 Shell Extensions\\Blocked）");
+                let snap_id = self.persist_snapshot(
+                    &action,
+                    &entry.display_name,
+                    &before_summary,
+                    &after_summary,
+                    vec![entry.id.clone()],
+                    ops,
+                )?;
                 self.reg.set_value(
                     hive,
                     BLOCKED_EXTENSIONS_PATH,
@@ -180,7 +198,16 @@ impl<'a, R: RegistryStore, S: SnapshotStore> MutationEngine<'a, R, S> {
                 }
 
                 let action = format!("恢复启用经典命令: {}", entry.display_name);
-                let snap_id = self.persist_snapshot(&action, vec![entry.id.clone()], ops)?;
+                let before_summary = "已禁用（存在 LegacyDisable / ProgrammaticAccessOnly 标记）".to_string();
+                let after_summary = "已恢复启用（移除禁用标记）".to_string();
+                let snap_id = self.persist_snapshot(
+                    &action,
+                    &entry.display_name,
+                    &before_summary,
+                    &after_summary,
+                    vec![entry.id.clone()],
+                    ops,
+                )?;
                 for flag in to_remove {
                     self.reg.delete_value(hive, &path, flag)?;
                 }
@@ -217,7 +244,16 @@ impl<'a, R: RegistryStore, S: SnapshotStore> MutationEngine<'a, R, S> {
                 }
 
                 let action = format!("恢复启用扩展: {} ({clsid})", entry.display_name);
-                let snap_id = self.persist_snapshot(&action, vec![entry.id.clone()], ops)?;
+                let before_summary = format!("已无损屏蔽（CLSID {clsid} 位于 Blocked 列表）");
+                let after_summary = format!("已恢复启用（已将 {clsid} 移出 Blocked 列表）");
+                let snap_id = self.persist_snapshot(
+                    &action,
+                    &entry.display_name,
+                    &before_summary,
+                    &after_summary,
+                    vec![entry.id.clone()],
+                    ops,
+                )?;
                 for hive in targets {
                     self.reg
                         .delete_value(hive, BLOCKED_EXTENSIONS_PATH, &clsid)?;
@@ -251,6 +287,15 @@ impl<'a, R: RegistryStore, S: SnapshotStore> MutationEngine<'a, R, S> {
         ensure_not_protected_root(&path)?;
 
         let before_tree = self.reg.snapshot_key_tree(hive, &path);
+        let before_summary = match before_tree.as_ref() {
+            Some(t) => format!(
+                "注册表键树存在（含 {} 个键值、{} 个子键）",
+                t.values.len(),
+                t.subkeys.len()
+            ),
+            None => "原键不存在".to_string(),
+        };
+        let after_summary = format!("已导出 .reg 备份并物理删除 {}\\{}", hive.prefix(), path);
         let ops = vec![RevertOp::RestoreKeyTree {
             hive,
             path: path.clone(),
@@ -258,7 +303,14 @@ impl<'a, R: RegistryStore, S: SnapshotStore> MutationEngine<'a, R, S> {
         }];
 
         let action = format!("备份并物理删除右键项: {}", entry.display_name);
-        let snap_id = self.persist_snapshot(&action, vec![entry.id.clone()], ops)?;
+        let snap_id = self.persist_snapshot(
+            &action,
+            &entry.display_name,
+            &before_summary,
+            &after_summary,
+            vec![entry.id.clone()],
+            ops,
+        )?;
         self.reg.delete_key_tree(hive, &path)?;
 
         Ok(MutationOutcome {
@@ -310,7 +362,16 @@ impl<'a, R: RegistryStore, S: SnapshotStore> MutationEngine<'a, R, S> {
 
         let count = targets.len();
         let action = format!("批量清理 {count} 个失效残余右键项");
-        let snap_id = self.persist_snapshot(&action, ids, ops)?;
+        let before_summary = format!("存在 {count} 个指向已卸载程序的失效注册表项");
+        let after_summary = format!("已全部备份 .reg 并安全清理（共 {count} 项）");
+        let snap_id = self.persist_snapshot(
+            &action,
+            &format!("{count} 个失效残余项"),
+            &before_summary,
+            &after_summary,
+            ids,
+            ops,
+        )?;
         for (hive, path) in targets {
             self.reg.delete_key_tree(hive, &path)?;
         }
@@ -330,20 +391,43 @@ impl<'a, R: RegistryStore, S: SnapshotStore> MutationEngine<'a, R, S> {
     ) -> Result<MutationOutcome, MutationError> {
         let hive = RegistryHive::Hkcu;
         let before_tree = self.reg.snapshot_key_tree(hive, WIN11_CLASSIC_CLSID_ROOT);
+        let was_classic = before_tree.is_some();
         let ops = vec![RevertOp::RestoreKeyTree {
             hive,
             path: WIN11_CLASSIC_CLSID_ROOT.to_string(),
             previous: before_tree,
         }];
 
-        let action = if enable_classic {
-            "切换 Windows 11 右键菜单为经典风格".to_string()
+        let (action, before_summary, after_summary) = if enable_classic {
+            (
+                "切换 Windows 11 右键菜单为经典风格".to_string(),
+                if was_classic {
+                    "已处于经典右键菜单风格".to_string()
+                } else {
+                    "Windows 11 默认新版现代菜单风格".to_string()
+                },
+                "已启用 Windows 11 经典右键菜单风格".to_string(),
+            )
         } else {
-            "恢复 Windows 11 右键菜单为新版现代风格".to_string()
+            (
+                "恢复 Windows 11 右键菜单为新版现代风格".to_string(),
+                if was_classic {
+                    "已启用经典右键菜单覆盖键".to_string()
+                } else {
+                    "已处于默认新版现代风格".to_string()
+                },
+                "已恢复 Windows 11 默认新版现代菜单风格".to_string(),
+            )
         };
 
-        let snap_id =
-            self.persist_snapshot(&action, vec!["system:win11_menu_style".to_string()], ops)?;
+        let snap_id = self.persist_snapshot(
+            &action,
+            "Windows 11 右键菜单风格",
+            &before_summary,
+            &after_summary,
+            vec!["system:win11_menu_style".to_string()],
+            ops,
+        )?;
 
         if enable_classic {
             self.reg.create_key(hive, WIN11_CLASSIC_INPROC_PATH)?;
@@ -421,6 +505,9 @@ impl<'a, R: RegistryStore, S: SnapshotStore> MutationEngine<'a, R, S> {
     fn persist_snapshot(
         &mut self,
         action: &str,
+        target_name: &str,
+        before_summary: &str,
+        after_summary: &str,
         entry_ids: Vec<String>,
         operations: Vec<RevertOp>,
     ) -> Result<String, MutationError> {
@@ -429,6 +516,9 @@ impl<'a, R: RegistryStore, S: SnapshotStore> MutationEngine<'a, R, S> {
             id: id.clone(),
             created_unix_secs,
             action: action.to_string(),
+            target_name: target_name.to_string(),
+            before_summary: before_summary.to_string(),
+            after_summary: after_summary.to_string(),
             entry_ids,
             operations,
             reg_backup_file: None,

@@ -3,7 +3,8 @@ use frcm_core::{
     MutationEngine, ProtectionLevel, SnapshotStore,
 };
 use frcm_win_backend::{
-    notify_shell_assoc_changed, restart_explorer, WinRegistryStore, WinRegistryView, WinSystemEnv,
+    collect_probe_targets, notify_shell_assoc_changed, probe_com_titles_in_current_process,
+    restart_explorer, WinRegistryStore, WinRegistryView, WinSystemEnv,
 };
 use std::path::PathBuf;
 
@@ -24,6 +25,7 @@ fn main() {
         "snapshots" => run_snapshots(),
         "rollback" => run_rollback(&args[1..]),
         "refresh-shell" => run_refresh_shell(&args[1..]),
+        "probe-titles" => run_probe_titles(),
         "help" | "-h" | "--help" => print_usage(),
         other => {
             eprintln!("未知子命令: {other}");
@@ -382,6 +384,24 @@ fn run_refresh_shell(args: &[String]) {
         }
     } else {
         println!("已发送轻量 Shell 刷新通知 (SHCNE_ASSOCCHANGED)。如需彻底生效请加 `--restart-explorer`。");
+    }
+}
+
+fn run_probe_titles() {
+    let reg = WinRegistryView::new();
+    let env = WinSystemEnv::new();
+    let report = ContextMenuScanner::new(&reg, &env).scan_all();
+    let targets = collect_probe_targets(&report.entries);
+    let probed = probe_com_titles_in_current_process(&targets);
+    println!("探测 {} 个 COM/Win11 CLSID，成功获取 {} 个实际菜单标题:", targets.len(), probed.len());
+    for (clsid, title) in &probed {
+        let orig = report
+            .entries
+            .iter()
+            .find(|e| e.clsid.as_deref() == Some(clsid.as_str()))
+            .map(|e| e.display_name.as_str())
+            .unwrap_or("-");
+        println!("  {} | 原名: {} => 实际菜单: {}", clsid, orig, title);
     }
 }
 
