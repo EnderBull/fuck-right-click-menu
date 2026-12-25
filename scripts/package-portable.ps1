@@ -2,17 +2,20 @@
 .SYNOPSIS
     Builds and packages the portable Windows x64 release of Fuck Right-Click Menu.
 .DESCRIPTION
-    Compiles release binaries (`FuckRightClickMenu.exe` GUI and optional `frcm.exe` CLI),
-    assembles a clean self-contained portable directory under `dist/`, generates a `.zip`
-    archive, and writes `SHA256SUMS.txt`. Zero hardcoded machine paths.
+    Compiles the single-file release GUI (`FuckRightClickMenu.exe`) and optionally the
+    companion CLI (`frcm.exe` when `-IncludeCli` is specified), assembles a clean
+    self-contained portable directory under `dist/`, generates a `.zip` archive, and
+    writes `SHA256SUMS.txt`. Zero hardcoded machine paths.
 .EXAMPLE
     .\scripts\package-portable.ps1
     .\scripts\package-portable.ps1 -Version "0.1.0" -Offline
+    .\scripts\package-portable.ps1 -IncludeCli
 #>
 param(
     [string]$Version = "",
     [switch]$Offline,
-    [switch]$SkipBuild
+    [switch]$SkipBuild,
+    [switch]$IncludeCli
 )
 
 $ErrorActionPreference = "Stop"
@@ -28,7 +31,7 @@ try {
         if ($cargoToml -match '(?m)^version\s*=\s*"([^"]+)"') {
             $Version = $Matches[1]
         } else {
-            $Version = "0.1.0-dev"
+            $Version = "0.1.0"
         }
     }
 
@@ -53,7 +56,8 @@ try {
 
     # 3. Build Release binaries
     if (-not $SkipBuild) {
-        $buildArgs = @("build", "--release", "--bin", "fuck-right-click-menu", "--bin", "frcm")
+        $buildArgs = @("build", "--release", "--bin", "fuck-right-click-menu")
+        if ($IncludeCli) { $buildArgs += @("--bin", "frcm") }
         if ($Offline) { $buildArgs += "--offline" }
         Write-Host "[1/4] Building release binaries (v$Version)..." -ForegroundColor Cyan
         & cargo @buildArgs
@@ -65,7 +69,7 @@ try {
     $guiSrc = Join-Path $RepoRoot "target\release\fuck-right-click-menu.exe"
     $cliSrc = Join-Path $RepoRoot "target\release\frcm.exe"
     if (-not (Test-Path $guiSrc)) { throw "Missing built GUI binary: $guiSrc" }
-    if (-not (Test-Path $cliSrc)) { throw "Missing built CLI binary: $cliSrc" }
+    if ($IncludeCli -and -not (Test-Path $cliSrc)) { throw "Missing built CLI binary: $cliSrc" }
 
     # 4. Assemble clean portable folder inside dist/
     $distDir = Join-Path $RepoRoot "dist"
@@ -80,7 +84,9 @@ try {
 
     Write-Host "[2/4] Staging portable package in dist\$bundleName..." -ForegroundColor Cyan
     Copy-Item $guiSrc (Join-Path $stageDir "FuckRightClickMenu.exe") -Force
-    Copy-Item $cliSrc (Join-Path $stageDir "frcm.exe") -Force
+    if ($IncludeCli) {
+        Copy-Item $cliSrc (Join-Path $stageDir "frcm.exe") -Force
+    }
     Copy-Item (Join-Path $RepoRoot "LICENSE") (Join-Path $stageDir "LICENSE") -Force
     Copy-Item (Join-Path $RepoRoot "README.md") (Join-Path $stageDir "README.md") -Force
     $thirdPartyPath = Join-Path $RepoRoot "THIRD_PARTY_LICENSES.md"
@@ -120,12 +126,14 @@ try {
     )
 
     $guiMb = [Math]::Round((Get-Item (Join-Path $distDir "FuckRightClickMenu.exe")).Length / 1MB, 2)
-    $cliMb = [Math]::Round((Get-Item (Join-Path $stageDir "frcm.exe")).Length / 1MB, 2)
     $zipMb = [Math]::Round((Get-Item $zipPath).Length / 1MB, 2)
     Write-Host ""
     Write-Host "Portable package ready:" -ForegroundColor Green
     Write-Host "  GUI single-file : dist\FuckRightClickMenu.exe ($guiMb MB)"
-    Write-Host "  CLI companion   : dist\$bundleName\frcm.exe ($cliMb MB)"
+    if ($IncludeCli) {
+        $cliMb = [Math]::Round((Get-Item (Join-Path $stageDir "frcm.exe")).Length / 1MB, 2)
+        Write-Host "  CLI companion   : dist\$bundleName\frcm.exe ($cliMb MB)"
+    }
     Write-Host "  Portable zip    : dist\$bundleName.zip ($zipMb MB)"
     Write-Host "  Checksums       : dist\SHA256SUMS.txt"
 } finally {
