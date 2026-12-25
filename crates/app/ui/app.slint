@@ -532,6 +532,20 @@ export component AppWindow inherits Window {
     in-out property <string> editor-sendto-args: "";
     in-out property <string> editor-error: "";
 
+    // Settings & MCP & About state
+    in-out property <int> settings-tab: 0;       // 0=General, 1=MCP, 2=About
+    in-out property <int> theme-pref: 0;         // 0=System, 1=Light, 2=Dark
+    in-out property <int> lang-pref: 0;          // 0=Auto, 1=ZhCn, 2=EnUs
+    in-out property <string> data-dir-display: "";
+    in-out property <bool> mcp-enabled: false;
+    in-out property <bool> mcp-running: false;
+    in-out property <string> mcp-port-text: "27182";
+    in-out property <string> mcp-endpoint-url: "http://127.0.0.1:27182/mcp";
+    in-out property <string> mcp-config-snippet: "";
+    in-out property <string> mcp-status-error: "";
+    in-out property <string> app-version: "v0.1.0-dev";
+    in-out property <string> github-repo-url: "https://github.com/EnderBull/fuck-right-click-menu";
+
     // Responsive grid columns tracker
     property <int> computed-grid-cols: root.width >= 1080px ? 3 : 2;
     changed computed-grid-cols => {
@@ -575,6 +589,14 @@ export component AppWindow inherits Window {
     callback editor-browse-icon-clicked();
     callback editor-browse-sendto-clicked();
     callback editor-submit-clicked();
+    // Settings, MCP & About callbacks
+    callback theme-pref-changed(int);
+    callback lang-pref-changed(int);
+    callback open-data-dir-clicked();
+    callback mcp-toggle-clicked();
+    callback mcp-apply-port-clicked(string);
+    callback mcp-mutation-ready();
+    callback open-github-clicked();
 
     VerticalLayout {
         // Integrated Frameless Title & Header Bar (Native WindowMoveArea drag + double-click maximize)
@@ -730,18 +752,12 @@ export component AppWindow inherits Window {
                         VerticalLayout {
                             alignment: center;
                             ActionButton {
-                                label: Theme.dark-mode ? I18n.theme-dark : I18n.theme-light;
+                                label: I18n.settings-btn;
                                 fit-content: true;
-                                clicked => { root.toggle-theme-clicked(); }
-                            }
-                        }
-
-                        VerticalLayout {
-                            alignment: center;
-                            ActionButton {
-                                label: I18n.lang-switch;
-                                fit-content: true;
-                                clicked => { root.toggle-language-clicked(); }
+                                clicked => {
+                                    active-nav = 8;
+                                    root.nav-changed(8);
+                                }
                             }
                         }
 
@@ -852,6 +868,13 @@ export component AppWindow inherits Window {
                             active: active-nav == 7;
                             clicked => { active-nav = 7; root.nav-changed(7); }
                         }
+                        NavItem {
+                            label: I18n.nav-settings;
+                            count: 0;
+                            show-count: false;
+                            active: active-nav == 8;
+                            clicked => { active-nav = 8; root.nav-changed(8); }
+                        }
                     }
 
                     // Snapshot Shield Footer
@@ -917,7 +940,9 @@ export component AppWindow inherits Window {
                 background: Theme.bg-main;
                 clip: true;
 
-                VerticalLayout {
+                // Standard Menu List / Operation History View
+                if active-nav != 8 : Rectangle {
+                    VerticalLayout {
                     // Unified Single-Row Section Toolbar (Title + Filter Pills + Sort Dropdown + Density Switcher)
                     Rectangle {
                         height: 52px;
@@ -1236,26 +1261,691 @@ export component AppWindow inherits Window {
                             }
                         }
                     }
+                    }
+
+                    // Floating Sort Dropdown Overlay (dismiss on outside click, right-aligned to Sort button)
+                    if sort-menu-open : Rectangle {
+                        TouchArea {
+                            clicked => { sort-menu-open = false; }
+                        }
+                        SortDropdownMenu {
+                            x: max(16px, parent.width - 18px - density-switch.width - 8px - self.width);
+                            y: 48px;
+                            mode: root.sort-mode;
+                            label-default: I18n.sort-default;
+                            label-name: I18n.sort-name;
+                            label-enabled: I18n.sort-enabled;
+                            label-disabled: I18n.sort-disabled;
+                            selected(m) => {
+                                root.sort-menu-open = false;
+                                if (root.sort-mode != m) {
+                                    root.sort-mode = m;
+                                    root.sort-changed(m);
+                                }
+                            }
+                        }
+                    }
                 }
 
-                // Floating Sort Dropdown Overlay (dismiss on outside click, right-aligned to Sort button)
-                if sort-menu-open : Rectangle {
-                    TouchArea {
-                        clicked => { sort-menu-open = false; }
+                // Settings, MCP Protocol & About View (active-nav == 8)
+                if active-nav == 8 : VerticalLayout {
+                    // Settings Header + 3 Sub-Tabs
+                    Rectangle {
+                        height: 52px;
+                        background: Theme.bg-main;
+
+                        HorizontalLayout {
+                            padding-left: 20px;
+                            padding-right: 20px;
+                            spacing: 16px;
+                            alignment: space-between;
+
+                            Text {
+                                text: I18n.nav-settings;
+                                font-size: 15.5px;
+                                font-weight: 700;
+                                color: Theme.text-primary;
+                                vertical-alignment: center;
+                            }
+
+                            VerticalLayout {
+                                alignment: center;
+                                Rectangle {
+                                    height: 32px;
+                                    border-radius: 8px;
+                                    border-width: 1px;
+                                    border-color: Theme.border;
+                                    background: Theme.bg-subtle;
+
+                                    HorizontalLayout {
+                                        padding: 3px;
+                                        spacing: 3px;
+                                        for st_label[sidx] in [
+                                            I18n.settings-tab-general,
+                                            I18n.settings-tab-mcp,
+                                            I18n.settings-tab-about
+                                        ] : Rectangle {
+                                            border-radius: 6px;
+                                            background: settings-tab == sidx ? Theme.bg-card : (st-touch.has-hover ? Theme.bg-card-hover : transparent);
+                                            border-width: settings-tab == sidx ? 1px : 0px;
+                                            border-color: Theme.border;
+                                            animate background { duration: Theme.dur-fast; easing: ease-out; }
+                                            HorizontalLayout {
+                                                padding-left: 14px;
+                                                padding-right: 14px;
+                                                Text {
+                                                    text: st_label;
+                                                    font-size: 12px;
+                                                    font-weight: settings-tab == sidx ? 600 : 400;
+                                                    color: settings-tab == sidx ? Theme.accent : Theme.text-secondary;
+                                                    vertical-alignment: center;
+                                                }
+                                            }
+                                            st-touch := TouchArea {
+                                                mouse-cursor: pointer;
+                                                clicked => { settings-tab = sidx; }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        Rectangle {
+                            y: parent.height - 1px;
+                            height: 1px;
+                            background: Theme.border;
+                        }
                     }
-                    SortDropdownMenu {
-                        x: max(16px, parent.width - 18px - density-switch.width - 8px - self.width);
-                        y: 48px;
-                        mode: root.sort-mode;
-                        label-default: I18n.sort-default;
-                        label-name: I18n.sort-name;
-                        label-enabled: I18n.sort-enabled;
-                        label-disabled: I18n.sort-disabled;
-                        selected(m) => {
-                            root.sort-menu-open = false;
-                            if (root.sort-mode != m) {
-                                root.sort-mode = m;
-                                root.sort-changed(m);
+
+                    // Scrollable Settings Content Body
+                    Flickable {
+                        vertical-stretch: 1;
+                        content-width: self.width;
+                        content-height: settings-content.preferred-height + 36px;
+
+                        settings-content := VerticalLayout {
+                            x: 20px;
+                            y: 18px;
+                            width: min(760px, max(420px, parent.width - 40px));
+                            spacing: 14px;
+
+                            // === TAB 0: General (Theme, Language, Data Folder) ===
+                            if settings-tab == 0 : VerticalLayout {
+                                spacing: 14px;
+
+                                // Theme Card
+                                Rectangle {
+                                    border-radius: 10px;
+                                    border-width: 1px;
+                                    border-color: Theme.border;
+                                    background: Theme.bg-card;
+
+                                    HorizontalLayout {
+                                        padding: 16px;
+                                        spacing: 16px;
+                                        alignment: space-between;
+
+                                        VerticalLayout {
+                                            spacing: 4px;
+                                            horizontal-stretch: 1;
+                                            Text {
+                                                text: I18n.set-theme-title;
+                                                font-size: 13.5px;
+                                                font-weight: 600;
+                                                color: Theme.text-primary;
+                                            }
+                                            Text {
+                                                text: I18n.set-theme-desc;
+                                                font-size: 11.5px;
+                                                color: Theme.text-secondary;
+                                                wrap: word-wrap;
+                                            }
+                                        }
+
+                                        VerticalLayout {
+                                            alignment: center;
+                                            horizontal-stretch: 0;
+                                            HorizontalLayout {
+                                                spacing: 6px;
+                                                for tlabel[tidx] in [
+                                                    I18n.set-theme-system,
+                                                    I18n.set-theme-light,
+                                                    I18n.set-theme-dark
+                                                ] : Rectangle {
+                                                    height: 30px;
+                                                    border-radius: 6px;
+                                                    border-width: 1px;
+                                                    border-color: theme-pref == tidx ? Theme.accent : Theme.border;
+                                                    background: theme-pref == tidx ? Theme.accent-soft : (th-t.has-hover ? Theme.bg-card-hover : Theme.bg-subtle);
+                                                    HorizontalLayout {
+                                                        padding-left: 12px;
+                                                        padding-right: 12px;
+                                                        Text {
+                                                            text: tlabel;
+                                                            font-size: 12px;
+                                                            font-weight: theme-pref == tidx ? 600 : 400;
+                                                            color: theme-pref == tidx ? Theme.accent : Theme.text-primary;
+                                                            vertical-alignment: center;
+                                                        }
+                                                    }
+                                                    th-t := TouchArea {
+                                                        mouse-cursor: pointer;
+                                                        clicked => {
+                                                            theme-pref = tidx;
+                                                            root.theme-pref-changed(tidx);
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+
+                                // Language Card
+                                Rectangle {
+                                    border-radius: 10px;
+                                    border-width: 1px;
+                                    border-color: Theme.border;
+                                    background: Theme.bg-card;
+
+                                    HorizontalLayout {
+                                        padding: 16px;
+                                        spacing: 16px;
+                                        alignment: space-between;
+
+                                        VerticalLayout {
+                                            spacing: 4px;
+                                            horizontal-stretch: 1;
+                                            Text {
+                                                text: I18n.set-lang-title;
+                                                font-size: 13.5px;
+                                                font-weight: 600;
+                                                color: Theme.text-primary;
+                                            }
+                                            Text {
+                                                text: I18n.set-lang-desc;
+                                                font-size: 11.5px;
+                                                color: Theme.text-secondary;
+                                                wrap: word-wrap;
+                                            }
+                                        }
+
+                                        VerticalLayout {
+                                            alignment: center;
+                                            horizontal-stretch: 0;
+                                            HorizontalLayout {
+                                                spacing: 6px;
+                                                for llabel[lidx] in [
+                                                    I18n.set-lang-auto,
+                                                    I18n.set-lang-zh,
+                                                    I18n.set-lang-en
+                                                ] : Rectangle {
+                                                    height: 30px;
+                                                    border-radius: 6px;
+                                                    border-width: 1px;
+                                                    border-color: lang-pref == lidx ? Theme.accent : Theme.border;
+                                                    background: lang-pref == lidx ? Theme.accent-soft : (lg-t.has-hover ? Theme.bg-card-hover : Theme.bg-subtle);
+                                                    HorizontalLayout {
+                                                        padding-left: 12px;
+                                                        padding-right: 12px;
+                                                        Text {
+                                                            text: llabel;
+                                                            font-size: 12px;
+                                                            font-weight: lang-pref == lidx ? 600 : 400;
+                                                            color: lang-pref == lidx ? Theme.accent : Theme.text-primary;
+                                                            vertical-alignment: center;
+                                                        }
+                                                    }
+                                                    lg-t := TouchArea {
+                                                        mouse-cursor: pointer;
+                                                        clicked => {
+                                                            lang-pref = lidx;
+                                                            root.lang-pref-changed(lidx);
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+
+                                // Portable Data Directory Card
+                                Rectangle {
+                                    border-radius: 10px;
+                                    border-width: 1px;
+                                    border-color: Theme.border;
+                                    background: Theme.bg-card;
+
+                                    VerticalLayout {
+                                        padding: 16px;
+                                        spacing: 10px;
+
+                                        HorizontalLayout {
+                                            spacing: 12px;
+                                            alignment: space-between;
+                                            VerticalLayout {
+                                                spacing: 4px;
+                                                horizontal-stretch: 1;
+                                                Text {
+                                                    text: I18n.set-data-title;
+                                                    font-size: 13.5px;
+                                                    font-weight: 600;
+                                                    color: Theme.text-primary;
+                                                }
+                                                Text {
+                                                    text: I18n.set-data-desc;
+                                                    font-size: 11.5px;
+                                                    color: Theme.text-secondary;
+                                                }
+                                            }
+                                            VerticalLayout {
+                                                alignment: center;
+                                                ActionButton {
+                                                    label: I18n.set-open-data-btn;
+                                                    fit-content: true;
+                                                    clicked => { root.open-data-dir-clicked(); }
+                                                }
+                                            }
+                                        }
+
+                                        Rectangle {
+                                            border-radius: 6px;
+                                            border-width: 1px;
+                                            border-color: Theme.border;
+                                            background: Theme.bg-subtle;
+                                            HorizontalLayout {
+                                                padding: 9px;
+                                                Text {
+                                                    text: data-dir-display;
+                                                    font-size: 11.5px;
+                                                    color: Theme.text-secondary;
+                                                    wrap: word-wrap;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            // === TAB 1: MCP Protocol Integration ===
+                            if settings-tab == 1 : VerticalLayout {
+                                spacing: 14px;
+
+                                // MCP Service Switch & Port Card
+                                Rectangle {
+                                    border-radius: 10px;
+                                    border-width: 1px;
+                                    border-color: Theme.border;
+                                    background: Theme.bg-card;
+
+                                    VerticalLayout {
+                                        padding: 16px;
+                                        spacing: 12px;
+
+                                        HorizontalLayout {
+                                            spacing: 14px;
+                                            alignment: space-between;
+
+                                            VerticalLayout {
+                                                spacing: 4px;
+                                                horizontal-stretch: 1;
+                                                HorizontalLayout {
+                                                    spacing: 8px;
+                                                    alignment: start;
+                                                    Text {
+                                                        text: I18n.mcp-title;
+                                                        font-size: 13.5px;
+                                                        font-weight: 600;
+                                                        color: Theme.text-primary;
+                                                        vertical-alignment: center;
+                                                    }
+                                                    Rectangle {
+                                                        height: 20px;
+                                                        border-radius: 10px;
+                                                        background: mcp-running ? Theme.accent-soft : Theme.badge-bg;
+                                                        HorizontalLayout {
+                                                            padding-left: 8px;
+                                                            padding-right: 8px;
+                                                            spacing: 5px;
+                                                            VerticalLayout {
+                                                                alignment: center;
+                                                                Rectangle {
+                                                                    width: 6px;
+                                                                    height: 6px;
+                                                                    border-radius: 3px;
+                                                                    background: mcp-running ? #22C55E : Theme.text-muted;
+                                                                }
+                                                            }
+                                                            Text {
+                                                                text: mcp-running ? I18n.mcp-status-running : I18n.mcp-status-stopped;
+                                                                font-size: 11px;
+                                                                font-weight: 600;
+                                                                color: mcp-running ? Theme.accent : Theme.text-muted;
+                                                                vertical-alignment: center;
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                                Text {
+                                                    text: I18n.mcp-desc;
+                                                    font-size: 11.5px;
+                                                    color: Theme.text-secondary;
+                                                    wrap: word-wrap;
+                                                }
+                                            }
+
+                                            VerticalLayout {
+                                                alignment: center;
+                                                ToggleSwitch {
+                                                    checked: mcp-enabled;
+                                                    toggled => { root.mcp-toggle-clicked(); }
+                                                }
+                                            }
+                                        }
+
+                                        Rectangle { height: 1px; background: Theme.border-subtle; }
+
+                                        // Port & Endpoint Row
+                                        HorizontalLayout {
+                                            spacing: 12px;
+                                            alignment: space-between;
+
+                                            HorizontalLayout {
+                                                spacing: 8px;
+                                                Text {
+                                                    text: I18n.mcp-port-label;
+                                                    font-size: 12px;
+                                                    color: Theme.text-secondary;
+                                                    vertical-alignment: center;
+                                                }
+                                                Rectangle {
+                                                    width: 84px;
+                                                    height: 30px;
+                                                    border-radius: 6px;
+                                                    border-width: 1px;
+                                                    border-color: port-input.has-focus ? Theme.accent : Theme.border;
+                                                    background: Theme.bg-input;
+                                                    HorizontalLayout {
+                                                        padding-left: 8px;
+                                                        padding-right: 8px;
+                                                        port-input := TextInput {
+                                                            text <=> root.mcp-port-text;
+                                                            font-size: 12px;
+                                                            color: Theme.text-primary;
+                                                            vertical-alignment: center;
+                                                            single-line: true;
+                                                        }
+                                                    }
+                                                }
+                                                ActionButton {
+                                                    label: I18n.mcp-apply-port-btn;
+                                                    fit-content: true;
+                                                    clicked => { root.mcp-apply-port-clicked(root.mcp-port-text); }
+                                                }
+                                            }
+
+                                            HorizontalLayout {
+                                                spacing: 8px;
+                                                Text {
+                                                    text: mcp-endpoint-url;
+                                                    font-size: 12px;
+                                                    color: Theme.accent;
+                                                    vertical-alignment: center;
+                                                }
+                                                ActionButton {
+                                                    label: I18n.mcp-copy-url-btn;
+                                                    fit-content: true;
+                                                    clicked => { root.copy-path-clicked(root.mcp-endpoint-url); }
+                                                }
+                                            }
+                                        }
+
+                                        if mcp-status-error != "" : Text {
+                                            text: mcp-status-error;
+                                            font-size: 11.5px;
+                                            color: Theme.danger;
+                                            wrap: word-wrap;
+                                        }
+                                    }
+                                }
+
+                                // MCP Client JSON Config Snippet Card
+                                Rectangle {
+                                    border-radius: 10px;
+                                    border-width: 1px;
+                                    border-color: Theme.border;
+                                    background: Theme.bg-card;
+
+                                    VerticalLayout {
+                                        padding: 16px;
+                                        spacing: 10px;
+
+                                        HorizontalLayout {
+                                            alignment: space-between;
+                                            Text {
+                                                text: I18n.mcp-config-title;
+                                                font-size: 13px;
+                                                font-weight: 600;
+                                                color: Theme.text-primary;
+                                                vertical-alignment: center;
+                                            }
+                                            ActionButton {
+                                                label: I18n.mcp-copy-config-btn;
+                                                primary: true;
+                                                fit-content: true;
+                                                clicked => { root.copy-path-clicked(root.mcp-config-snippet); }
+                                            }
+                                        }
+
+                                        Rectangle {
+                                            border-radius: 7px;
+                                            border-width: 1px;
+                                            border-color: Theme.border;
+                                            background: Theme.bg-subtle;
+                                            HorizontalLayout {
+                                                padding: 12px;
+                                                Text {
+                                                    text: mcp-config-snippet;
+                                                    font-size: 11.5px;
+                                                    color: Theme.text-primary;
+                                                    wrap: word-wrap;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+
+                                // MCP Exposed Tools & Safety Card
+                                Rectangle {
+                                    border-radius: 10px;
+                                    border-width: 1px;
+                                    border-color: Theme.border;
+                                    background: Theme.bg-card;
+
+                                    VerticalLayout {
+                                        padding: 16px;
+                                        spacing: 8px;
+                                        Text {
+                                            text: I18n.mcp-tools-title;
+                                            font-size: 13px;
+                                            font-weight: 600;
+                                            color: Theme.text-primary;
+                                        }
+                                        Text {
+                                            text: I18n.mcp-tools-list;
+                                            font-size: 11.5px;
+                                            color: Theme.text-secondary;
+                                            wrap: word-wrap;
+                                        }
+                                    }
+                                }
+                            }
+
+                            // === TAB 2: About & GitHub Repository ===
+                            if settings-tab == 2 : VerticalLayout {
+                                spacing: 14px;
+
+                                // Hero Brand Card
+                                Rectangle {
+                                    border-radius: 10px;
+                                    border-width: 1px;
+                                    border-color: Theme.border;
+                                    background: Theme.bg-card;
+
+                                    HorizontalLayout {
+                                        padding: 20px;
+                                        spacing: 16px;
+                                        alignment: start;
+
+                                        Image {
+                                            source: @image-url("../../../assets/app.png");
+                                            width: 56px;
+                                            height: 56px;
+                                            image-fit: contain;
+                                        }
+
+                                        VerticalLayout {
+                                            spacing: 6px;
+                                            horizontal-stretch: 1;
+                                            alignment: center;
+
+                                            HorizontalLayout {
+                                                spacing: 8px;
+                                                alignment: start;
+                                                Text {
+                                                    text: I18n.app-title;
+                                                    font-size: 17px;
+                                                    font-weight: 700;
+                                                    color: Theme.text-primary;
+                                                    vertical-alignment: center;
+                                                }
+                                                Rectangle {
+                                                    height: 20px;
+                                                    border-radius: 5px;
+                                                    background: Theme.accent-soft;
+                                                    HorizontalLayout {
+                                                        padding-left: 7px;
+                                                        padding-right: 7px;
+                                                        Text {
+                                                            text: app-version;
+                                                            font-size: 11px;
+                                                            font-weight: 600;
+                                                            color: Theme.accent;
+                                                            vertical-alignment: center;
+                                                        }
+                                                    }
+                                                }
+                                                Rectangle {
+                                                    height: 20px;
+                                                    border-radius: 5px;
+                                                    background: Theme.badge-bg;
+                                                    HorizontalLayout {
+                                                        padding-left: 7px;
+                                                        padding-right: 7px;
+                                                        Text {
+                                                            text: "GPL-3.0";
+                                                            font-size: 11px;
+                                                            font-weight: 600;
+                                                            color: Theme.badge-fg;
+                                                            vertical-alignment: center;
+                                                        }
+                                                    }
+                                                }
+                                            }
+
+                                            Text {
+                                                text: I18n.about-tagline;
+                                                font-size: 12.5px;
+                                                color: Theme.text-secondary;
+                                                wrap: word-wrap;
+                                            }
+                                        }
+                                    }
+                                }
+
+                                // Core Features Card
+                                Rectangle {
+                                    border-radius: 10px;
+                                    border-width: 1px;
+                                    border-color: Theme.border;
+                                    background: Theme.bg-card;
+
+                                    VerticalLayout {
+                                        padding: 16px;
+                                        spacing: 8px;
+                                        Text {
+                                            text: I18n.about-features-title;
+                                            font-size: 13px;
+                                            font-weight: 600;
+                                            color: Theme.text-primary;
+                                        }
+                                        Text {
+                                            text: I18n.about-features-body;
+                                            font-size: 12px;
+                                            color: Theme.text-secondary;
+                                            wrap: word-wrap;
+                                        }
+                                    }
+                                }
+
+                                // GitHub Repository Card
+                                Rectangle {
+                                    border-radius: 10px;
+                                    border-width: 1px;
+                                    border-color: Theme.border;
+                                    background: Theme.bg-card;
+
+                                    VerticalLayout {
+                                        padding: 16px;
+                                        spacing: 10px;
+
+                                        Text {
+                                            text: I18n.about-repo-title;
+                                            font-size: 13px;
+                                            font-weight: 600;
+                                            color: Theme.text-primary;
+                                        }
+                                        Text {
+                                            text: I18n.about-license-desc;
+                                            font-size: 11.5px;
+                                            color: Theme.text-secondary;
+                                            wrap: word-wrap;
+                                        }
+
+                                        Rectangle {
+                                            border-radius: 6px;
+                                            border-width: 1px;
+                                            border-color: Theme.border;
+                                            background: Theme.bg-subtle;
+                                            HorizontalLayout {
+                                                padding: 10px;
+                                                Text {
+                                                    text: github-repo-url;
+                                                    font-size: 12px;
+                                                    font-weight: 500;
+                                                    color: Theme.accent;
+                                                }
+                                            }
+                                        }
+
+                                        HorizontalLayout {
+                                            spacing: 8px;
+                                            alignment: start;
+                                            ActionButton {
+                                                label: I18n.about-open-github-btn;
+                                                primary: true;
+                                                fit-content: true;
+                                                clicked => { root.open-github-clicked(); }
+                                            }
+                                            ActionButton {
+                                                label: I18n.about-copy-github-btn;
+                                                fit-content: true;
+                                                clicked => { root.copy-path-clicked(root.github-repo-url); }
+                                            }
+                                        }
+                                    }
+                                }
                             }
                         }
                     }

@@ -1,21 +1,23 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
+mod mcp_http;
 mod ui_state;
 
 use frcm_core::{
     resolve_portable_data_dir, AppConfig, ContextMenuScanner, CustomMenuPosition, CustomMenuSpec,
     DensityMode, FileSnapshotStore, ItemStatus, LanguagePreference, MenuEntry, MenuKind, MenuScope,
     MutationEngine, MutationOutcome, ProtectionLevel, ScanReport, SnapshotRecord, SnapshotStore,
-    SortMode, ThemePreference,
+    SortMode, ThemePreference, MCP_SERVER_NAME,
 };
 use frcm_win_backend::{
     apply_win11_frameless_style, browse_file_dialog, collect_probe_targets,
     copy_text_to_clipboard, detect_windows_dark_theme, detect_windows_prefers_chinese,
     detect_windows_reduced_motion, extract_icons_for_entries, is_process_elevated,
-    notify_shell_assoc_changed, open_folder_in_explorer, open_in_regedit,
+    notify_shell_assoc_changed, open_folder_in_explorer, open_in_regedit, open_url_in_browser,
     probe_com_metadata_in_current_process, restart_explorer, ComProbeResult, ComTitleProbeTarget,
     IconPayload, WinRegistryStore, WinRegistryView, WinSendToStore, WinSystemEnv,
 };
+use mcp_http::{McpHttpServer, McpMutationNotice};
 use slint::{
     Color, ComponentHandle, Image, Model, ModelRc, Rgba8Pixel, SharedPixelBuffer, SharedString,
     VecModel,
@@ -36,6 +38,7 @@ slint::include_modules!();
 
 const PROBE_ARG: &str = "--internal-probe-titles";
 const LOCAL_TZ_OFFSET_SECS: i64 = 8 * 3600;
+const GITHUB_REPO_URL: &str = "https://github.com/EnderBull/fuck-right-click-menu";
 
 struct Controller {
     data_dir: PathBuf,
@@ -53,6 +56,8 @@ struct Controller {
     zh: bool,
     dark_mode: bool,
     selected_id: String,
+    mcp_server: Option<McpHttpServer>,
+    mcp_error: String,
     // Persistent Slint models so in-place updates preserve ToggleSwitch animations
     flat_model: Rc<VecModel<MenuItemData>>,
     grid_model: Rc<VecModel<GridRowData>>,
@@ -104,6 +109,8 @@ impl Controller {
             zh,
             dark_mode,
             selected_id: String::new(),
+            mcp_server: None,
+            mcp_error: String::new(),
             flat_model: Rc::new(VecModel::default()),
             grid_model: Rc::new(VecModel::default()),
         }
@@ -389,7 +396,23 @@ impl Controller {
         ui.set_win11_classic_enabled(self.report.summary.win11_classic_menu_enabled);
         ui.set_density_mode(self.config.density.as_index());
         ui.set_sort_mode(self.config.sort.as_index());
+        ui.set_theme_pref(self.config.theme.as_index());
+        ui.set_lang_pref(self.config.language.as_index());
+        ui.set_data_dir_display(SharedString::from(self.data_dir.to_string_lossy().as_ref()));
         ui.set_active_section_title(SharedString::from(self.nav.title(self.zh)));
+
+        // Sync MCP settings status & ready-to-paste client JSON config
+        let port = self.config.mcp_port;
+        let endpoint = format!("http://127.0.0.1:{port}/mcp");
+        let snippet = format!(
+            "{{\n  \"mcpServers\": {{\n    \"{MCP_SERVER_NAME}\": {{\n      \"url\": \"{endpoint}\"\n    }}\n  }}\n}}"
+        );
+        ui.set_mcp_enabled(self.config.mcp_enabled);
+        ui.set_mcp_running(self.mcp_server.is_some());
+        ui.set_mcp_port_text(SharedString::from(port.to_string()));
+        ui.set_mcp_endpoint_url(SharedString::from(endpoint));
+        ui.set_mcp_config_snippet(SharedString::from(snippet));
+        ui.set_mcp_status_error(SharedString::from(self.mcp_error.as_str()));
 
         let entries = &self.report.entries;
         ui.set_count_all(entries.len() as i32);
@@ -488,6 +511,46 @@ impl Controller {
 
     fn save_config(&self) {
         let _ = self.config.save(&self.data_dir);
+    }
+
+    fn apply_mcp_server_state(
+        &mut self,
+        notices: Arc<Mutex<VecDeque<McpMutationNotice>>>,
+        ui_weak: slint::Weak<AppWindow>,
+    ) {
+        if !self.config.mcp_enabled {
+            if let Some(mut srv) = self.mcp_server.take() {
+                srv.stop();
+            }
+            self.mcp_error.clear();
+            return;
+        }
+        let target_port = self.config.mcp_port;
+        if let Some(ref srv) = self.mcp_server {
+            if srv.port() == target_port {
+                self.mcp_error.clear();
+                return;
+            }
+        }
+        if let Some(mut old) = self.mcp_server.take() {
+            old.stop();
+        }
+        match McpHttpServer::start(target_port, self.backups_dir.clone(), move |notice| {
+            if let Ok(mut q) = notices.lock() {
+                q.push_back(notice);
+            }
+            let _ = ui_weak.upgrade_in_event_loop(|ui| {
+                ui.invoke_mcp_mutation_ready();
+            });
+        }) {
+            Ok(srv) => {
+                self.mcp_server = Some(srv);
+                self.mcp_error.clear();
+            }
+            Err(err) => {
+                self.mcp_error = err;
+            }
+        }
     }
 }
 
@@ -729,10 +792,19 @@ fn main() {
     ui.global::<Theme>()
         .set_reduced_motion(detect_windows_reduced_motion());
     ui.set_is_admin(is_process_elevated());
+    ui.set_app_version(SharedString::from(format!("v{}", env!("CARGO_PKG_VERSION"))));
+    ui.set_github_repo_url(SharedString::from(GITHUB_REPO_URL));
+
+    let mcp_notices: Arc<Mutex<VecDeque<McpMutationNotice>>> =
+        Arc::new(Mutex::new(VecDeque::new()));
 
     let ctrl = Rc::new(RefCell::new(Controller::new()));
     {
-        let c = ctrl.borrow();
+        let mut c = ctrl.borrow_mut();
+        // Auto-start local HTTP MCP server if previously enabled by user
+        if c.config.mcp_enabled {
+            c.apply_mcp_server_state(Arc::clone(&mcp_notices), ui.as_weak());
+        }
         // Bind persistent models ONCE so future updates animate smoothly in place
         ui.set_flat_items(ModelRc::from(c.flat_model.clone()));
         ui.set_grid_rows(ModelRc::from(c.grid_model.clone()));
@@ -1442,7 +1514,180 @@ fn main() {
         });
     }
 
-    // Theme & Language toggles
+    // Theme, Language, Data Dir, MCP & About callbacks in Settings Panel
+    {
+        let ctrl = Rc::clone(&ctrl);
+        let ui_weak = ui.as_weak();
+        ui.on_theme_pref_changed(move |idx| {
+            let mut c = ctrl.borrow_mut();
+            c.config.theme = ThemePreference::from_index(idx);
+            c.dark_mode = match c.config.theme {
+                ThemePreference::System => detect_windows_dark_theme(),
+                ThemePreference::Light => false,
+                ThemePreference::Dark => true,
+            };
+            c.save_config();
+            if let Some(ui) = ui_weak.upgrade() {
+                c.sync_ui(&ui);
+            }
+        });
+    }
+
+    {
+        let ctrl = Rc::clone(&ctrl);
+        let ui_weak = ui.as_weak();
+        ui.on_lang_pref_changed(move |idx| {
+            let mut c = ctrl.borrow_mut();
+            c.config.language = LanguagePreference::from_index(idx);
+            c.zh = match c.config.language {
+                LanguagePreference::Auto => detect_windows_prefers_chinese(),
+                LanguagePreference::ZhCn => true,
+                LanguagePreference::EnUs => false,
+            };
+            c.save_config();
+            if let Some(ui) = ui_weak.upgrade() {
+                c.sync_ui(&ui);
+            }
+        });
+    }
+
+    {
+        let ctrl = Rc::clone(&ctrl);
+        let ui_weak = ui.as_weak();
+        ui.on_open_data_dir_clicked(move || {
+            let c = ctrl.borrow();
+            if let Err(err) = open_folder_in_explorer(&c.data_dir) {
+                if let Some(ui) = ui_weak.upgrade() {
+                    c.show_toast(&ui, err.to_string(), true, false);
+                }
+            }
+        });
+    }
+
+    {
+        let ctrl = Rc::clone(&ctrl);
+        let notices = Arc::clone(&mcp_notices);
+        let ui_weak = ui.as_weak();
+        ui.on_mcp_toggle_clicked(move || {
+            let mut c = ctrl.borrow_mut();
+            c.config.mcp_enabled = !c.config.mcp_enabled;
+            c.save_config();
+            c.apply_mcp_server_state(Arc::clone(&notices), ui_weak.clone());
+            if let Some(ui) = ui_weak.upgrade() {
+                c.sync_meta_counts(&ui);
+                if !c.mcp_error.is_empty() {
+                    c.show_toast(&ui, c.mcp_error.clone(), true, false);
+                } else {
+                    let msg = if c.config.mcp_enabled {
+                        if c.zh {
+                            format!("本地 MCP 服务已启动：http://127.0.0.1:{}/mcp", c.config.mcp_port)
+                        } else {
+                            format!("MCP server listening on http://127.0.0.1:{}/mcp", c.config.mcp_port)
+                        }
+                    } else if c.zh {
+                        "本地 MCP 服务已停止".to_string()
+                    } else {
+                        "Local MCP server stopped".to_string()
+                    };
+                    c.show_toast(&ui, msg, false, false);
+                }
+            }
+        });
+    }
+
+    {
+        let ctrl = Rc::clone(&ctrl);
+        let notices = Arc::clone(&mcp_notices);
+        let ui_weak = ui.as_weak();
+        ui.on_mcp_apply_port_clicked(move |port_str| {
+            let mut c = ctrl.borrow_mut();
+            let Some(ui) = ui_weak.upgrade() else {
+                return;
+            };
+            match port_str.trim().parse::<u16>() {
+                Ok(p) if p >= 1024 => {
+                    c.config.mcp_port = p;
+                    c.save_config();
+                    c.apply_mcp_server_state(Arc::clone(&notices), ui_weak.clone());
+                    c.sync_meta_counts(&ui);
+                    if !c.mcp_error.is_empty() {
+                        c.show_toast(&ui, c.mcp_error.clone(), true, false);
+                    } else {
+                        let msg = if c.zh {
+                            format!("已更新 MCP 监听端口为 {p}")
+                        } else {
+                            format!("Updated MCP port to {p}")
+                        };
+                        c.show_toast(&ui, msg, false, false);
+                    }
+                }
+                _ => {
+                    let err = if c.zh {
+                        "请输入有效端口号（1024–65535）".to_string()
+                    } else {
+                        "Please enter a valid port number (1024–65535)".to_string()
+                    };
+                    c.mcp_error = err.clone();
+                    c.sync_meta_counts(&ui);
+                    c.show_toast(&ui, err, true, false);
+                }
+            }
+        });
+    }
+
+    {
+        let ctrl = Rc::clone(&ctrl);
+        let notices = Arc::clone(&mcp_notices);
+        let icon_slot = Arc::clone(&icon_slot);
+        let ui_weak = ui.as_weak();
+        ui.on_mcp_mutation_ready(move || {
+            let drained: Vec<McpMutationNotice> = notices
+                .lock()
+                .map(|mut q| q.drain(..).collect())
+                .unwrap_or_default();
+            if drained.is_empty() {
+                return;
+            }
+            let Some(ui) = ui_weak.upgrade() else {
+                return;
+            };
+            let (entries, probed_icons) = {
+                let mut c = ctrl.borrow_mut();
+                c.rescan();
+                c.sync_ui(&ui);
+                if let Some(last) = drained.last() {
+                    let msg = if c.zh {
+                        format!("AI (MCP) 已执行：{}", last.action)
+                    } else {
+                        format!("MCP Agent executed: {}", last.action)
+                    };
+                    c.show_toast(&ui, msg, false, last.requires_explorer_restart);
+                }
+                (c.report.entries.clone(), c.probed_icons.clone())
+            };
+            spawn_async_icon_extraction(
+                entries,
+                probed_icons,
+                Arc::clone(&icon_slot),
+                ui_weak.clone(),
+            );
+        });
+    }
+
+    {
+        let ctrl = Rc::clone(&ctrl);
+        let ui_weak = ui.as_weak();
+        ui.on_open_github_clicked(move || {
+            let c = ctrl.borrow();
+            if let Err(err) = open_url_in_browser(GITHUB_REPO_URL) {
+                if let Some(ui) = ui_weak.upgrade() {
+                    c.show_toast(&ui, err.to_string(), true, false);
+                }
+            }
+        });
+    }
+
+    // Legacy quick toggles kept wired for completeness
     {
         let ctrl = Rc::clone(&ctrl);
         let ui_weak = ui.as_weak();

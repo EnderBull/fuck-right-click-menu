@@ -1,6 +1,12 @@
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
+pub const DEFAULT_MCP_PORT: u16 = 27182;
+
+fn default_mcp_port() -> u16 {
+    DEFAULT_MCP_PORT
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum ThemePreference {
@@ -8,6 +14,24 @@ pub enum ThemePreference {
     System,
     Light,
     Dark,
+}
+
+impl ThemePreference {
+    pub fn as_index(self) -> i32 {
+        match self {
+            Self::System => 0,
+            Self::Light => 1,
+            Self::Dark => 2,
+        }
+    }
+
+    pub fn from_index(idx: i32) -> Self {
+        match idx {
+            1 => Self::Light,
+            2 => Self::Dark,
+            _ => Self::System,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -49,6 +73,24 @@ pub enum LanguagePreference {
     EnUs,
 }
 
+impl LanguagePreference {
+    pub fn as_index(self) -> i32 {
+        match self {
+            Self::Auto => 0,
+            Self::ZhCn => 1,
+            Self::EnUs => 2,
+        }
+    }
+
+    pub fn from_index(idx: i32) -> Self {
+        match idx {
+            1 => Self::ZhCn,
+            2 => Self::EnUs,
+            _ => Self::Auto,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum SortMode {
@@ -83,7 +125,7 @@ impl SortMode {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppConfig {
     #[serde(default)]
     pub theme: ThemePreference,
@@ -93,6 +135,23 @@ pub struct AppConfig {
     pub language: LanguagePreference,
     #[serde(default)]
     pub sort: SortMode,
+    #[serde(default)]
+    pub mcp_enabled: bool,
+    #[serde(default = "default_mcp_port")]
+    pub mcp_port: u16,
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        Self {
+            theme: ThemePreference::default(),
+            density: DensityMode::default(),
+            language: LanguagePreference::default(),
+            sort: SortMode::default(),
+            mcp_enabled: false,
+            mcp_port: DEFAULT_MCP_PORT,
+        }
+    }
 }
 
 impl AppConfig {
@@ -125,6 +184,8 @@ mod tests {
             density: DensityMode::Compact,
             language: LanguagePreference::EnUs,
             sort: SortMode::EnabledFirst,
+            mcp_enabled: true,
+            mcp_port: 27183,
         };
         cfg.save(&dir).expect("save config");
         let loaded = AppConfig::load_or_default(&dir);
