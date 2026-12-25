@@ -1535,7 +1535,6 @@ export component AppWindow inherits Window {
                         padding-left: 14px;
                         padding-right: 10px;
                         spacing: 10px;
-                        alignment: space-between;
 
                         Text {
                             text: toast-message;
@@ -1544,21 +1543,28 @@ export component AppWindow inherits Window {
                             color: toast-is-error ? Theme.danger : Theme.text-primary;
                             vertical-alignment: center;
                             overflow: elide;
+                            min-width: 0px;
                             horizontal-stretch: 1;
                         }
 
                         HorizontalLayout {
                             spacing: 6px;
+                            horizontal-stretch: 0;
                             if toast-show-restart : VerticalLayout {
                                 alignment: center;
+                                horizontal-stretch: 0;
                                 ActionButton {
                                     label: I18n.restart-explorer-btn;
                                     primary: true;
+                                    fit-content: true;
+                                    min-width: self.preferred-width;
+                                    horizontal-stretch: 0;
                                     clicked => { root.restart-explorer-clicked(); }
                                 }
                             }
                             VerticalLayout {
                                 alignment: center;
+                                horizontal-stretch: 0;
                                 CloseIconButton {
                                     clicked => { root.dismiss-toast(); }
                                 }

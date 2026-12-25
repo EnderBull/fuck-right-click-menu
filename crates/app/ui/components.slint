@@ -168,6 +168,7 @@ export component ActionButton inherits Rectangle {
     in property <bool> primary: false;
     in property <bool> danger: false;
     in property <bool> disabled: false;
+    in property <bool> fit-content: false;
     callback clicked();
 
     height: 30px;
@@ -194,7 +195,7 @@ export component ActionButton inherits Rectangle {
             color: primary ? Theme.accent-fg : (danger ? Theme.danger : Theme.text-primary);
             vertical-alignment: center;
             horizontal-alignment: center;
-            overflow: elide;
+            overflow: fit-content ? clip : elide;
         }
     }
 
