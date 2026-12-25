@@ -62,7 +62,11 @@ pub trait RegistryStore: RegistryView {
         name: &str,
     ) -> Result<(), MutationError>;
     fn delete_key_tree(&mut self, hive: RegistryHive, path: &str) -> Result<(), MutationError>;
-    fn snapshot_key_tree(&self, hive: RegistryHive, path: &str) -> Option<KeyTreeSnapshot>;
+    fn snapshot_key_tree(
+        &self,
+        hive: RegistryHive,
+        path: &str,
+    ) -> Result<Option<KeyTreeSnapshot>, MutationError>;
     fn restore_key_tree(&mut self, snapshot: &KeyTreeSnapshot) -> Result<(), MutationError>;
 }
 
@@ -80,6 +84,8 @@ pub trait SystemEnvView {
 pub struct MemoryRegistry {
     keys: BTreeSet<(RegistryHive, String)>,
     values: BTreeMap<(RegistryHive, String, String), (String, RegistryValue)>,
+    pub fail_snapshot_paths: BTreeSet<String>,
+    pub fail_write_paths: BTreeSet<String>,
 }
 
 impl MemoryRegistry {
@@ -229,6 +235,12 @@ impl RegistryStore for MemoryRegistry {
         name: &str,
         value: &RegistryValue,
     ) -> Result<(), MutationError> {
+        let norm = Self::normalize_path(path);
+        if self.fail_write_paths.contains(&norm) {
+            return Err(MutationError::RegistryError(format!(
+                "simulated write failure on {path}"
+            )));
+        }
         self.set_named_value(hive, path, name, value.clone());
         Ok(())
     }
@@ -269,12 +281,21 @@ impl RegistryStore for MemoryRegistry {
         Ok(())
     }
 
-    fn snapshot_key_tree(&self, hive: RegistryHive, path: &str) -> Option<KeyTreeSnapshot> {
+    fn snapshot_key_tree(
+        &self,
+        hive: RegistryHive,
+        path: &str,
+    ) -> Result<Option<KeyTreeSnapshot>, MutationError> {
         let trimmed = path.trim_matches('\\');
-        if !self.key_exists(hive, trimmed) {
-            return None;
-        }
         let norm = Self::normalize_path(trimmed);
+        if self.fail_snapshot_paths.contains(&norm) {
+            return Err(MutationError::RegistryError(format!(
+                "simulated read error while snapshotting {trimmed}"
+            )));
+        }
+        if !self.key_exists(hive, trimmed) {
+            return Ok(None);
+        }
         let mut values = BTreeMap::new();
         for ((h, kp, _), (orig_name, val)) in &self.values {
             if *h == hive && *kp == norm {
@@ -288,16 +309,16 @@ impl RegistryStore for MemoryRegistry {
             } else {
                 format!(r"{trimmed}\{child}")
             };
-            if let Some(child_tree) = self.snapshot_key_tree(hive, &child_path) {
+            if let Some(child_tree) = self.snapshot_key_tree(hive, &child_path)? {
                 subkeys.insert(child, child_tree);
             }
         }
-        Some(KeyTreeSnapshot {
+        Ok(Some(KeyTreeSnapshot {
             hive,
             path: trimmed.to_string(),
             values,
             subkeys,
-        })
+        }))
     }
 
     fn restore_key_tree(&mut self, snapshot: &KeyTreeSnapshot) -> Result<(), MutationError> {

@@ -1,0 +1,4 @@
+[target.x86_64-pc-windows-msvc]
+# Statically link the MSVC CRT so the portable single-file binary runs on clean
+# Windows 10/11 installations without requiring VC++ 2015-2022 Redistributable.
+rustflags = ["-C", "target-feature=+crt-static"]

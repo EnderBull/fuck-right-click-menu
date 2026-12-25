@@ -1,6 +1,6 @@
 use frcm_core::{
-    handle_mcp_request, resolve_portable_data_dir, ContextMenuScanner, FileSnapshotStore,
-    MenuEntry, MenuScope, MutationEngine, ProtectionLevel, SnapshotStore,
+    handle_mcp_request_with_scripts_dir, resolve_portable_data_dir, ContextMenuScanner,
+    FileSnapshotStore, MenuEntry, MenuScope, MutationEngine, ProtectionLevel, SnapshotStore,
 };
 use frcm_win_backend::{
     collect_probe_targets, notify_shell_assoc_changed, probe_com_titles_in_current_process,
@@ -412,7 +412,11 @@ fn run_mcp_stdio() {
     let mut stdout = std::io::stdout();
     let mut reg = WinRegistryStore::new();
     let env = WinSystemEnv::new();
-    let (mut snaps, _, _) = open_snapshot_store();
+    let (mut snaps, backups_dir, _) = open_snapshot_store();
+    let scripts_dir = backups_dir
+        .parent()
+        .map(|p| p.join("scripts"))
+        .unwrap_or_else(|| PathBuf::from("scripts"));
     let mut sendto = WinSendToStore::new();
 
     for line in stdin.lock().lines().map_while(Result::ok) {
@@ -423,7 +427,14 @@ fn run_mcp_stdio() {
         let Ok(req) = serde_json::from_str::<serde_json::Value>(trimmed) else {
             continue;
         };
-        let out = handle_mcp_request(&req, &mut reg, &env, &mut snaps, &mut sendto);
+        let out = handle_mcp_request_with_scripts_dir(
+            &req,
+            &mut reg,
+            &env,
+            &mut snaps,
+            &mut sendto,
+            Some(&scripts_dir),
+        );
         if out.mutated_action.is_some() {
             notify_shell_assoc_changed();
         }

@@ -623,6 +623,7 @@ export component AppWindow inherits Window {
     callback open-data-dir-clicked();
     callback mcp-toggle-clicked();
     callback mcp-apply-port-clicked(string);
+    callback mcp-rotate-token-clicked();
     callback mcp-mutation-ready();
     callback open-github-clicked();
     // Phase 5 Templates & Presets callbacks
@@ -1752,11 +1753,19 @@ export component AppWindow inherits Window {
                                                 color: Theme.text-primary;
                                                 vertical-alignment: center;
                                             }
-                                            ActionButton {
-                                                label: I18n.mcp-copy-config-btn;
-                                                primary: true;
-                                                fit-content: true;
-                                                clicked => { root.copy-path-clicked(root.mcp-config-snippet); }
+                                            HorizontalLayout {
+                                                spacing: 8px;
+                                                ActionButton {
+                                                    label: I18n.mcp-rotate-token-btn;
+                                                    fit-content: true;
+                                                    clicked => { root.mcp-rotate-token-clicked(); }
+                                                }
+                                                ActionButton {
+                                                    label: I18n.mcp-copy-config-btn;
+                                                    primary: true;
+                                                    fit-content: true;
+                                                    clicked => { root.copy-path-clicked(root.mcp-config-snippet); }
+                                                }
                                             }
                                         }
 

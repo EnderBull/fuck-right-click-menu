@@ -139,6 +139,8 @@ pub struct AppConfig {
     pub mcp_enabled: bool,
     #[serde(default = "default_mcp_port")]
     pub mcp_port: u16,
+    #[serde(default)]
+    pub mcp_auth_token: String,
 }
 
 impl Default for AppConfig {
@@ -150,11 +152,21 @@ impl Default for AppConfig {
             sort: SortMode::default(),
             mcp_enabled: false,
             mcp_port: DEFAULT_MCP_PORT,
+            mcp_auth_token: String::new(),
         }
     }
 }
 
 impl AppConfig {
+    /// Ensures `mcp_auth_token` is populated with a non-empty secret, invoking `gen` if missing.
+    pub fn ensure_mcp_token<F: FnOnce() -> String>(&mut self, gen: F) -> bool {
+        if self.mcp_auth_token.trim().len() < 32 {
+            self.mcp_auth_token = gen();
+            true
+        } else {
+            false
+        }
+    }
     pub fn load_or_default(data_dir: &Path) -> Self {
         let path = data_dir.join("config.json");
         std::fs::read_to_string(path)
@@ -186,6 +198,7 @@ mod tests {
             sort: SortMode::EnabledFirst,
             mcp_enabled: true,
             mcp_port: 27183,
+            mcp_auth_token: "test_token_0123456789abcdef0123456789abcdef".to_string(),
         };
         cfg.save(&dir).expect("save config");
         let loaded = AppConfig::load_or_default(&dir);

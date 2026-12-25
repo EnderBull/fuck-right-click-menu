@@ -19,12 +19,16 @@ pub struct ComTitleProbeTarget {
     pub sample_ext: Option<String>,
 }
 
-/// Builds deduplicated probe requests for Classic COM and Win11 Modern extensions.
+/// Builds deduplicated probe requests for currently ENABLED Classic COM and Win11 Modern extensions.
+/// Skips disabled extensions so the prober never loads third-party DLLs the user has blocked.
 pub fn collect_probe_targets(entries: &[MenuEntry]) -> Vec<ComTitleProbeTarget> {
     let mut seen = BTreeSet::new();
     let mut targets = Vec::new();
     for e in entries {
         if !matches!(e.kind, MenuKind::ClassicCom | MenuKind::Win11ModernCom) {
+            continue;
+        }
+        if !e.status.is_enabled() {
             continue;
         }
         let Some(ref clsid) = e.clsid else {

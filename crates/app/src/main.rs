@@ -14,11 +14,11 @@ use frcm_core::{
 use frcm_win_backend::{
     apply_win11_frameless_style, browse_file_dialog, collect_probe_targets,
     copy_text_to_clipboard, detect_windows_dark_theme, detect_windows_prefers_chinese,
-    detect_windows_reduced_motion, extract_icons_for_entries, is_process_elevated,
-    notify_shell_assoc_changed, open_folder_in_explorer, open_in_regedit, open_url_in_browser,
-    probe_com_metadata_in_current_process, restart_explorer, save_file_dialog, ComProbeResult,
-    ComTitleProbeTarget, IconPayload, WinRegistryStore, WinRegistryView, WinSendToStore,
-    WinSystemEnv,
+    detect_windows_reduced_motion, extract_icons_for_entries, generate_secure_token_hex,
+    is_process_elevated, notify_shell_assoc_changed, open_folder_in_explorer, open_in_regedit,
+    open_url_in_browser, probe_com_metadata_in_current_process, restart_explorer,
+    save_file_dialog, ComProbeResult, ComTitleProbeTarget, IconPayload, WinRegistryStore,
+    WinRegistryView, WinSendToStore, WinSystemEnv,
 };
 use mcp_http::{McpHttpServer, McpMutationNotice};
 use slint::{
@@ -46,6 +46,8 @@ const GITHUB_REPO_URL: &str = "https://github.com/EnderBull/fuck-right-click-men
 struct Controller {
     data_dir: PathBuf,
     backups_dir: PathBuf,
+    scripts_dir: PathBuf,
+    mutation_lock: Arc<Mutex<()>>,
     config: AppConfig,
     report: ScanReport,
     snapshots_cache: Vec<SnapshotRecord>,
@@ -78,8 +80,13 @@ impl Controller {
         let resolved = resolve_portable_data_dir(&exe_dir, local_appdata.as_deref());
         let data_dir = resolved.data_dir;
         let backups_dir = data_dir.join("backups");
+        let scripts_dir = data_dir.join("scripts");
+        let mutation_lock = Arc::new(Mutex::new(()));
 
-        let config = AppConfig::load_or_default(&data_dir);
+        let mut config = AppConfig::load_or_default(&data_dir);
+        if config.ensure_mcp_token(generate_secure_token_hex) {
+            let _ = config.save(&data_dir);
+        }
         let dark_mode = match config.theme {
             ThemePreference::System => detect_windows_dark_theme(),
             ThemePreference::Light => false,
@@ -101,6 +108,8 @@ impl Controller {
         Self {
             data_dir,
             backups_dir,
+            scripts_dir,
+            mutation_lock,
             config,
             report,
             snapshots_cache,
@@ -408,11 +417,12 @@ impl Controller {
         ui.set_data_dir_display(SharedString::from(self.data_dir.to_string_lossy().as_ref()));
         ui.set_active_section_title(SharedString::from(self.nav.title(self.zh)));
 
-        // Sync MCP settings status & ready-to-paste client JSON config
+        // Sync MCP settings status & ready-to-paste client JSON config (with Bearer auth header)
         let port = self.config.mcp_port;
         let endpoint = format!("http://127.0.0.1:{port}/mcp");
+        let token = self.config.mcp_auth_token.as_str();
         let snippet = format!(
-            "{{\n  \"mcpServers\": {{\n    \"{MCP_SERVER_NAME}\": {{\n      \"url\": \"{endpoint}\"\n    }}\n  }}\n}}"
+            "{{\n  \"mcpServers\": {{\n    \"{MCP_SERVER_NAME}\": {{\n      \"url\": \"{endpoint}\",\n      \"headers\": {{\n        \"Authorization\": \"Bearer {token}\"\n      }}\n    }}\n  }}\n}}"
         );
         ui.set_mcp_enabled(self.config.mcp_enabled);
         ui.set_mcp_running(self.mcp_server.is_some());
@@ -735,8 +745,9 @@ impl Controller {
             return;
         }
         let target_port = self.config.mcp_port;
+        let target_token = self.config.mcp_auth_token.clone();
         if let Some(ref srv) = self.mcp_server {
-            if srv.port() == target_port {
+            if srv.port() == target_port && srv.token() == target_token {
                 self.mcp_error.clear();
                 return;
             }
@@ -744,14 +755,21 @@ impl Controller {
         if let Some(mut old) = self.mcp_server.take() {
             old.stop();
         }
-        match McpHttpServer::start(target_port, self.backups_dir.clone(), move |notice| {
-            if let Ok(mut q) = notices.lock() {
-                q.push_back(notice);
-            }
-            let _ = ui_weak.upgrade_in_event_loop(|ui| {
-                ui.invoke_mcp_mutation_ready();
-            });
-        }) {
+        match McpHttpServer::start(
+            target_port,
+            target_token,
+            self.backups_dir.clone(),
+            self.scripts_dir.clone(),
+            Arc::clone(&self.mutation_lock),
+            move |notice| {
+                if let Ok(mut q) = notices.lock() {
+                    q.push_back(notice);
+                }
+                let _ = ui_weak.upgrade_in_event_loop(|ui| {
+                    ui.invoke_mcp_mutation_ready();
+                });
+            },
+        ) {
             Ok(srv) => {
                 self.mcp_server = Some(srv);
                 self.mcp_error.clear();
@@ -789,28 +807,35 @@ enum WorkerResult {
 
 /// Spawns a single FIFO background worker thread so registry writes, snapshot I/O,
 /// `SHChangeNotify`, and rescans never block Slint's UI render/animation frames.
+/// Returns both the sender and `JoinHandle` so shutdown drains in-flight mutations cleanly.
 fn spawn_mutation_worker(
     backups_dir: PathBuf,
+    scripts_dir: PathBuf,
+    mutation_lock: Arc<Mutex<()>>,
     results: Arc<Mutex<VecDeque<WorkerResult>>>,
     ui_weak: slint::Weak<AppWindow>,
-) -> mpsc::Sender<WorkerJob> {
+) -> (mpsc::Sender<WorkerJob>, std::thread::JoinHandle<()>) {
     let (tx, rx) = mpsc::channel::<WorkerJob>();
-    std::thread::spawn(move || {
+    let handle = std::thread::spawn(move || {
         while let Ok(job) = rx.recv() {
             let outcome = match job {
                 WorkerJob::ToggleEntry {
                     entry,
                     target_enable,
                 } => {
-                    let mut store = WinRegistryStore::new();
-                    let mut snaps = FileSnapshotStore::new(backups_dir.clone());
-                    let mut sendto = WinSendToStore::new();
-                    let mut engine =
-                        MutationEngine::new(&mut store, &mut snaps).with_sendto(&mut sendto);
-                    let res = if target_enable {
-                        engine.enable_entry(&entry)
-                    } else {
-                        engine.disable_entry(&entry)
+                    let res = {
+                        let _guard = mutation_lock.lock().unwrap_or_else(|p| p.into_inner());
+                        let mut store = WinRegistryStore::new();
+                        let mut snaps = FileSnapshotStore::new(backups_dir.clone());
+                        let mut sendto = WinSendToStore::new();
+                        let mut engine = MutationEngine::new(&mut store, &mut snaps)
+                            .with_sendto(&mut sendto)
+                            .with_scripts_dir(scripts_dir.clone());
+                        if target_enable {
+                            engine.enable_entry(&entry)
+                        } else {
+                            engine.disable_entry(&entry)
+                        }
                     };
                     match res {
                         Ok(out) => {
@@ -839,13 +864,17 @@ fn spawn_mutation_worker(
                     }
                 }
                 WorkerJob::RollbackSnapshot { snapshot_id } => {
-                    let mut store = WinRegistryStore::new();
-                    let mut snaps = FileSnapshotStore::new(backups_dir.clone());
-                    let mut sendto = WinSendToStore::new();
-                    let res = MutationEngine::new(&mut store, &mut snaps)
-                        .with_sendto(&mut sendto)
-                        .rollback_snapshot(&snapshot_id)
-                        .map_err(|e| e.to_string());
+                    let res = {
+                        let _guard = mutation_lock.lock().unwrap_or_else(|p| p.into_inner());
+                        let mut store = WinRegistryStore::new();
+                        let mut snaps = FileSnapshotStore::new(backups_dir.clone());
+                        let mut sendto = WinSendToStore::new();
+                        MutationEngine::new(&mut store, &mut snaps)
+                            .with_sendto(&mut sendto)
+                            .with_scripts_dir(scripts_dir.clone())
+                            .rollback_snapshot(&snapshot_id)
+                            .map_err(|e| e.to_string())
+                    };
                     if res.is_ok() {
                         notify_shell_assoc_changed();
                     }
@@ -871,7 +900,7 @@ fn spawn_mutation_worker(
             });
         }
     });
-    tx
+    (tx, handle)
 }
 
 /// Runs the isolated child-process COM title & icon prober without initializing Slint UI.
@@ -925,13 +954,40 @@ fn spawn_async_title_probe(
         if let Some(mut stdin) = child.stdin.take() {
             let _ = stdin.write_all(payload.as_bytes());
         }
-        let Ok(output) = child.wait_with_output() else {
-            return;
+        // Drain stdout on a helper thread so we can enforce a hard 6s timeout on misbehaving COM DLLs
+        let stdout_pipe = child.stdout.take();
+        let reader_handle = std::thread::spawn(move || {
+            let mut out_bytes = Vec::new();
+            if let Some(mut pipe) = stdout_pipe {
+                let _ = pipe.read_to_end(&mut out_bytes);
+            }
+            out_bytes
+        });
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(6);
+        let exited_ok = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break status.success(),
+                Ok(None) => {
+                    if std::time::Instant::now() >= deadline {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        break false;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(40));
+                }
+                Err(_) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break false;
+                }
+            }
         };
-        if !output.status.success() {
+        let stdout_bytes = reader_handle.join().unwrap_or_default();
+        if !exited_ok {
             return;
         }
-        let Ok(probed) = serde_json::from_slice::<BTreeMap<String, ComProbeResult>>(&output.stdout)
+        let Ok(probed) = serde_json::from_slice::<BTreeMap<String, ComProbeResult>>(&stdout_bytes)
         else {
             return;
         };
@@ -1108,8 +1164,10 @@ fn main() {
     // Background FIFO worker for zero-jank optimistic toggle & rollback animations
     let worker_results: Arc<Mutex<VecDeque<WorkerResult>>> =
         Arc::new(Mutex::new(VecDeque::new()));
-    let worker_tx = spawn_mutation_worker(
+    let (worker_tx, worker_handle) = spawn_mutation_worker(
         ctrl.borrow().backups_dir.clone(),
+        ctrl.borrow().scripts_dir.clone(),
+        Arc::clone(&ctrl.borrow().mutation_lock),
         Arc::clone(&worker_results),
         ui.as_weak(),
     );
@@ -1481,12 +1539,16 @@ fn main() {
             };
             entry.display_name = effective_display_name(&entry, &c.probed_titles, c.zh);
 
-            let mut store = WinRegistryStore::new();
-            let mut snaps = FileSnapshotStore::new(c.backups_dir.clone());
-            let mut sendto = WinSendToStore::new();
-            let res = MutationEngine::new(&mut store, &mut snaps)
-                .with_sendto(&mut sendto)
-                .delete_entry(&entry);
+            let res = {
+                let _guard = c.mutation_lock.lock().unwrap_or_else(|p| p.into_inner());
+                let mut store = WinRegistryStore::new();
+                let mut snaps = FileSnapshotStore::new(c.backups_dir.clone());
+                let mut sendto = WinSendToStore::new();
+                MutationEngine::new(&mut store, &mut snaps)
+                    .with_sendto(&mut sendto)
+                    .with_scripts_dir(c.scripts_dir.clone())
+                    .delete_entry(&entry)
+            };
 
             if let Some(ui) = ui_weak.upgrade() {
                 match res {
@@ -1518,9 +1580,12 @@ fn main() {
         ui.on_clean_dead_clicked(move || {
             let mut c = ctrl.borrow_mut();
             let entries = c.report.entries.clone();
-            let mut store = WinRegistryStore::new();
-            let mut snaps = FileSnapshotStore::new(c.backups_dir.clone());
-            let res = MutationEngine::new(&mut store, &mut snaps).clean_dead_entries(&entries);
+            let res = {
+                let _guard = c.mutation_lock.lock().unwrap_or_else(|p| p.into_inner());
+                let mut store = WinRegistryStore::new();
+                let mut snaps = FileSnapshotStore::new(c.backups_dir.clone());
+                MutationEngine::new(&mut store, &mut snaps).clean_dead_entries(&entries)
+            };
 
             if let Some(ui) = ui_weak.upgrade() {
                 match res {
@@ -1554,10 +1619,12 @@ fn main() {
         ui.on_toggle_win11_style(move || {
             let mut c = ctrl.borrow_mut();
             let target_classic = !c.report.summary.win11_classic_menu_enabled;
-            let mut store = WinRegistryStore::new();
-            let mut snaps = FileSnapshotStore::new(c.backups_dir.clone());
-            let res = MutationEngine::new(&mut store, &mut snaps)
-                .set_win11_classic_menu(target_classic);
+            let res = {
+                let _guard = c.mutation_lock.lock().unwrap_or_else(|p| p.into_inner());
+                let mut store = WinRegistryStore::new();
+                let mut snaps = FileSnapshotStore::new(c.backups_dir.clone());
+                MutationEngine::new(&mut store, &mut snaps).set_win11_classic_menu(target_classic)
+            };
 
             if let Some(ui) = ui_weak.upgrade() {
                 match res {
@@ -1583,12 +1650,16 @@ fn main() {
         let ui_weak = ui.as_weak();
         ui.on_undo_latest_clicked(move || {
             let mut c = ctrl.borrow_mut();
-            let mut store = WinRegistryStore::new();
-            let mut snaps = FileSnapshotStore::new(c.backups_dir.clone());
-            let mut sendto = WinSendToStore::new();
-            let res = MutationEngine::new(&mut store, &mut snaps)
-                .with_sendto(&mut sendto)
-                .rollback_latest();
+            let res = {
+                let _guard = c.mutation_lock.lock().unwrap_or_else(|p| p.into_inner());
+                let mut store = WinRegistryStore::new();
+                let mut snaps = FileSnapshotStore::new(c.backups_dir.clone());
+                let mut sendto = WinSendToStore::new();
+                MutationEngine::new(&mut store, &mut snaps)
+                    .with_sendto(&mut sendto)
+                    .with_scripts_dir(c.scripts_dir.clone())
+                    .rollback_latest()
+            };
 
             if let Some(ui) = ui_weak.upgrade() {
                 match res {
@@ -1840,6 +1911,28 @@ fn main() {
                     c.sync_meta_counts(&ui);
                     c.show_toast(&ui, err, true, false);
                 }
+            }
+        });
+    }
+
+    {
+        let ctrl = Rc::clone(&ctrl);
+        let notices = Arc::clone(&mcp_notices);
+        let ui_weak = ui.as_weak();
+        ui.on_mcp_rotate_token_clicked(move || {
+            let mut c = ctrl.borrow_mut();
+            c.config.mcp_auth_token = generate_secure_token_hex();
+            c.save_config();
+            c.apply_mcp_server_state(Arc::clone(&notices), ui_weak.clone());
+            if let Some(ui) = ui_weak.upgrade() {
+                c.sync_meta_counts(&ui);
+                let msg = if c.zh {
+                    "已重置 MCP 安全访问令牌，请重新复制客户端配置 JSON".to_string()
+                } else {
+                    "Rotated MCP Bearer token — copy the updated JSON snippet to your client"
+                        .to_string()
+                };
+                c.show_toast(&ui, msg, false, false);
             }
         });
     }
@@ -2180,53 +2273,57 @@ fn main() {
             let tab = ui.get_editor_tab();
             let is_edit = ui.get_editor_is_edit();
 
-            let mut store = WinRegistryStore::new();
-            let mut snaps = FileSnapshotStore::new(c.backups_dir.clone());
-            let mut sendto = WinSendToStore::new();
-            let mut engine =
-                MutationEngine::new(&mut store, &mut snaps).with_sendto(&mut sendto);
+            let res = {
+                let _guard = c.mutation_lock.lock().unwrap_or_else(|p| p.into_inner());
+                let mut store = WinRegistryStore::new();
+                let mut snaps = FileSnapshotStore::new(c.backups_dir.clone());
+                let mut sendto = WinSendToStore::new();
+                let mut engine = MutationEngine::new(&mut store, &mut snaps)
+                    .with_sendto(&mut sendto)
+                    .with_scripts_dir(c.scripts_dir.clone());
 
-            let res = if tab == 1 && !is_edit {
-                engine.add_sendto_shortcut(
-                    ui.get_editor_name().as_str(),
-                    ui.get_editor_sendto_target().as_str(),
-                    ui.get_editor_sendto_args().as_str(),
-                )
-            } else {
-                let scope = match ui.get_editor_scope() {
-                    1 => MenuScope::Directory,
-                    2 => MenuScope::DirectoryBackground,
-                    3 => MenuScope::DesktopBackground,
-                    _ => MenuScope::AllFiles,
-                };
-                let icon_raw = ui.get_editor_icon().to_string();
-                let spec = CustomMenuSpec {
-                    scope,
-                    display_name: ui.get_editor_name().to_string(),
-                    command: ui.get_editor_command().to_string(),
-                    icon_location: (!icon_raw.trim().is_empty()).then_some(icon_raw),
-                    extended_shift_only: ui.get_editor_shift_only(),
-                    position: CustomMenuPosition::from_index(ui.get_editor_position()),
-                };
-                if is_edit {
-                    let edit_id = ui.get_editor_edit_id().to_string();
-                    if let Some(mut entry) = c
-                        .report
-                        .entries
-                        .iter()
-                        .find(|e| e.id == edit_id)
-                        .cloned()
-                    {
-                        entry.display_name =
-                            effective_display_name(&entry, &c.probed_titles, c.zh);
-                        engine.update_custom_shell_entry(&entry, &spec)
-                    } else {
-                        Err(frcm_core::MutationError::UnsupportedAction {
-                            reason: "未找到待编辑的原始菜单项".to_string(),
-                        })
-                    }
+                if tab == 1 && !is_edit {
+                    engine.add_sendto_shortcut(
+                        ui.get_editor_name().as_str(),
+                        ui.get_editor_sendto_target().as_str(),
+                        ui.get_editor_sendto_args().as_str(),
+                    )
                 } else {
-                    engine.create_custom_shell_entry(&spec)
+                    let scope = match ui.get_editor_scope() {
+                        1 => MenuScope::Directory,
+                        2 => MenuScope::DirectoryBackground,
+                        3 => MenuScope::DesktopBackground,
+                        _ => MenuScope::AllFiles,
+                    };
+                    let icon_raw = ui.get_editor_icon().to_string();
+                    let spec = CustomMenuSpec {
+                        scope,
+                        display_name: ui.get_editor_name().to_string(),
+                        command: ui.get_editor_command().to_string(),
+                        icon_location: (!icon_raw.trim().is_empty()).then_some(icon_raw),
+                        extended_shift_only: ui.get_editor_shift_only(),
+                        position: CustomMenuPosition::from_index(ui.get_editor_position()),
+                    };
+                    if is_edit {
+                        let edit_id = ui.get_editor_edit_id().to_string();
+                        if let Some(mut entry) = c
+                            .report
+                            .entries
+                            .iter()
+                            .find(|e| e.id == edit_id)
+                            .cloned()
+                        {
+                            entry.display_name =
+                                effective_display_name(&entry, &c.probed_titles, c.zh);
+                            engine.update_custom_shell_entry(&entry, &spec)
+                        } else {
+                            Err(frcm_core::MutationError::UnsupportedAction {
+                                reason: "未找到待编辑的原始菜单项".to_string(),
+                            })
+                        }
+                    } else {
+                        engine.create_custom_shell_entry(&spec)
+                    }
                 }
             };
 
@@ -2272,13 +2369,17 @@ fn main() {
                 return;
             };
             let mut c = ctrl.borrow_mut();
-            let mut store = WinRegistryStore::new();
-            let mut snaps = FileSnapshotStore::new(c.backups_dir.clone());
-            let mut engine = MutationEngine::new(&mut store, &mut snaps);
-            let res = if install {
-                engine.install_template(&tpl, c.zh)
-            } else {
-                engine.uninstall_template(&tpl, c.zh)
+            let res = {
+                let _guard = c.mutation_lock.lock().unwrap_or_else(|p| p.into_inner());
+                let mut store = WinRegistryStore::new();
+                let mut snaps = FileSnapshotStore::new(c.backups_dir.clone());
+                let mut engine = MutationEngine::new(&mut store, &mut snaps)
+                    .with_scripts_dir(c.scripts_dir.clone());
+                if install {
+                    engine.install_template(&tpl, c.zh)
+                } else {
+                    engine.uninstall_template(&tpl, c.zh)
+                }
             };
             match res {
                 Ok(out) => {
@@ -2472,11 +2573,17 @@ fn main() {
                 c.show_toast(&ui, msg, false, false);
                 return;
             }
-            let mut store = WinRegistryStore::new();
-            let mut snaps = FileSnapshotStore::new(c.backups_dir.clone());
-            let mut sendto = WinSendToStore::new();
-            let mut engine = MutationEngine::new(&mut store, &mut snaps).with_sendto(&mut sendto);
-            match engine.apply_preset_plan(&plan, &c.report, c.zh) {
+            let apply_res = {
+                let _guard = c.mutation_lock.lock().unwrap_or_else(|p| p.into_inner());
+                let mut store = WinRegistryStore::new();
+                let mut snaps = FileSnapshotStore::new(c.backups_dir.clone());
+                let mut sendto = WinSendToStore::new();
+                let mut engine = MutationEngine::new(&mut store, &mut snaps)
+                    .with_sendto(&mut sendto)
+                    .with_scripts_dir(c.scripts_dir.clone());
+                engine.apply_preset_plan(&plan, &c.report, c.zh)
+            };
+            match apply_res {
                 Ok(out) => {
                     notify_shell_assoc_changed();
                     c.rescan();
@@ -2520,4 +2627,12 @@ fn main() {
     }
 
     ui.run().expect("Slint event loop failed");
+
+    // Graceful shutdown (P1 #8): stop MCP immediately and drain any in-flight FIFO worker writes
+    if let Some(mut srv) = ctrl.borrow_mut().mcp_server.take() {
+        srv.stop();
+    }
+    drop(worker_tx);
+    drop(ui);
+    let _ = worker_handle.join();
 }

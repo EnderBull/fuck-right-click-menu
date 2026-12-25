@@ -45,13 +45,16 @@
 
 ### MCP 客户端接入示例
 
-在软件内打开「设置与关于 → MCP 协议」并启用本地 MCP 服务后，将以下配置加入支持 Streamable HTTP 的 AI 客户端：
+在软件内打开「设置与关于 → MCP 协议」并启用本地 MCP 服务后，直接点击「复制配置 JSON」即可获取带随机 Bearer 安全令牌的完整配置（服务端默认拒绝浏览器 `Origin`、校验 `Host` 与 `Authorization: Bearer`）：
 
 ```json
 {
   "mcpServers": {
     "fuck-right-click-menu": {
-      "url": "http://127.0.0.1:27182/mcp"
+      "url": "http://127.0.0.1:27182/mcp",
+      "headers": {
+        "Authorization": "Bearer <在软件设置页自动生成并复制>"
+      }
     }
   }
 }
