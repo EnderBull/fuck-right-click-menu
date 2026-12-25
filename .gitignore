@@ -1,0 +1,29 @@
+# Local AI agent constraint files (kept local only, never pushed to GitHub)
+AGENTS.md
+CLAUDE.md
+
+# Rust build artifacts
+/target/
+**/target/
+**/*.rs.bk
+
+# Local portable runtime data, backups, and registry exports
+/data/
+/backups/
+/logs/
+*.reg
+*.log
+
+# Packaging outputs & local caches
+/dist/
+/.cache/
+/.worktrees/
+
+# OS & editor junk
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
+*.swp
+*.swo
