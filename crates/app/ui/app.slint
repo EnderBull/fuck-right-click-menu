@@ -1710,7 +1710,7 @@ export component AppWindow inherits Window {
 
         Rectangle {
             width: min(520px, parent.width - 48px);
-            height: editor-tab == 0 ? 482px : 332px;
+            height: editor-card-layout.preferred-height;
             x: (parent.width - self.width) / 2;
             y: max(16px, (parent.height - self.height) / 2);
             border-radius: 12px;
@@ -1721,13 +1721,15 @@ export component AppWindow inherits Window {
             drop-shadow-offset-y: 8px;
             drop-shadow-color: #00000050;
 
+            animate height { duration: Theme.dur-fast; easing: ease-out; }
+
             // Absorb clicks inside modal card
             TouchArea {}
 
-            VerticalLayout {
+            editor-card-layout := VerticalLayout {
                 padding: 20px;
-                spacing: 14px;
-                alignment: space-between;
+                spacing: 16px;
+                alignment: start;
 
                 VerticalLayout {
                     spacing: 12px;
