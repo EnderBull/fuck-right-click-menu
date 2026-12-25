@@ -14,6 +14,7 @@ export global I18n {
     out property <string> nav-new: zh ? "新建菜单" : "New Menu";
     out property <string> nav-sendto: zh ? "发送到" : "Send To";
     out property <string> nav-history: zh ? "操作历史" : "History";
+    out property <string> nav-templates: zh ? "模板与方案" : "Templates";
     out property <string> nav-settings: zh ? "设置与关于" : "Settings";
 
     // Top bar actions
@@ -154,8 +155,38 @@ export global I18n {
     out property <string> mcp-copy-config-btn: zh ? "复制配置 JSON" : "Copy Config JSON";
     out property <string> mcp-tools-title: zh ? "已开放的 MCP 工具与安全护栏" : "Exposed MCP Tools & Safety Guardrails";
     out property <string> mcp-tools-list: zh
-        ? "• list_context_menus / toggle_context_menu — 扫描与无损启停经典、COM、Win11、新建、发送到项\n• create_custom_menu / update_custom_menu / add_sendto_shortcut — 新增或编辑自定义右键与发送到项\n• delete_context_menu / clean_dead_entries / set_win11_menu_style — 清理失效残余与切换 Win11 菜单风格\n• list_snapshots / rollback_snapshot — 查询操作历史并一键回滚\n安全提示：AI 发起的所有写入均会先自动生成快照、锁定系统核心项，并在本界面实时刷新提示。"
-        : "• list_context_menus / toggle_context_menu — Inspect & losslessly toggle Classic, COM, Win11, ShellNew & SendTo\n• create_custom_menu / update_custom_menu / add_sendto_shortcut — Create or edit custom commands & SendTo shortcuts\n• delete_context_menu / clean_dead_entries / set_win11_menu_style — Clean dead entries & switch Win11 menu style\n• list_snapshots / rollback_snapshot — Inspect history and undo any change\nSafety: Every AI write creates an automatic rollback snapshot, blocks critical system verbs, and updates this UI live.";
+        ? "• list_context_menus / toggle_context_menu — 扫描与无损启停经典、COM、Win11、新建、发送到项\n• create_custom_menu / update_custom_menu / add_sendto_shortcut — 新增或编辑自定义右键与发送到项\n• list_templates / apply_template / export_preset / preview_preset — 一键管理实用模板与方案预设\n• delete_context_menu / clean_dead_entries / set_win11_menu_style — 清理失效残余与切换 Win11 菜单风格\n• list_snapshots / rollback_snapshot — 查询操作历史并一键回滚\n安全提示：AI 发起的所有写入均会先自动生成快照、锁定系统核心项，并在本界面实时刷新提示。"
+        : "• list_context_menus / toggle_context_menu — Inspect & losslessly toggle Classic, COM, Win11, ShellNew & SendTo\n• create_custom_menu / update_custom_menu / add_sendto_shortcut — Create or edit custom commands & SendTo shortcuts\n• list_templates / apply_template / export_preset / preview_preset — Manage practical templates & JSON presets\n• delete_context_menu / clean_dead_entries / set_win11_menu_style — Clean dead entries & switch Win11 menu style\n• list_snapshots / rollback_snapshot — Inspect history and undo any change\nSafety: Every AI write creates an automatic rollback snapshot, blocks critical system verbs, and updates this UI live.";
+
+    // Phase 5: Practical Templates & Portable JSON Presets
+    out property <string> hub-title: zh ? "实用模板与方案中心" : "Templates & Presets";
+    out property <string> hub-tab-templates: zh ? "实用模板库" : "Template Library";
+    out property <string> hub-tab-presets: zh ? "方案导入导出" : "Import / Export Presets";
+    out property <string> tpl-intro: zh
+        ? "全部模板均基于 Windows 原生命令，安全写入当前用户区（HKCU），无常驻后台进程；每次安装或卸载都会自动生成快照，可随时一键回滚。"
+        : "Every template uses native Windows commands written safely under HKCU with zero background processes and automatic rollback snapshots.";
+    out property <string> tpl-state-installed: zh ? "已安装" : "Installed";
+    out property <string> tpl-state-partial: zh ? "部分安装" : "Partial";
+    out property <string> tpl-state-none: zh ? "未安装" : "Not Installed";
+    out property <string> tpl-shift-badge: zh ? "默认 Shift 仅显" : "Shift-Only";
+    out property <string> tpl-install-btn: zh ? "一键安装" : "Install";
+    out property <string> tpl-uninstall-btn: zh ? "一键卸载" : "Uninstall";
+
+    out property <string> preset-export-title: zh ? "导出当前方案（JSON 预设）" : "Export Current Setup (JSON Preset)";
+    out property <string> preset-export-desc: zh
+        ? "将当前机器的禁用规则、Win11 菜单风格、已装实用模板与自定义右键菜单导出为轻量 JSON 文件，便于重装系统或换机一键复现。"
+        : "Export your disabled rules, Win11 menu style, installed templates, and custom items into a portable JSON file.";
+    out property <string> preset-export-btn: zh ? "导出方案为 JSON..." : "Export to JSON...";
+    out property <string> preset-copy-json-btn: zh ? "复制方案 JSON" : "Copy JSON";
+    out property <string> preset-import-title: zh ? "导入方案与差异预览" : "Import Preset with Diff Preview";
+    out property <string> preset-import-desc: zh
+        ? "选择一份 JSON 方案后，软件会先与本机状态逐项比对并列出变更预览；系统核心保护项自动拦截，应用后生成单份原子快照支持一次全部撤销。"
+        : "Load a JSON preset to preview every change before writing. System-critical items stay protected and one atomic snapshot lets you undo everything at once.";
+    out property <string> preset-choose-btn: zh ? "选择方案 JSON 文件..." : "Choose Preset JSON...";
+    out property <string> preset-clear-btn: zh ? "清除预览" : "Clear Preview";
+    out property <string> preset-apply-btn: zh ? "自动备份并应用方案" : "Backup & Apply Preset";
+    out property <string> preset-no-changes: zh ? "本机已与该方案完全一致，无需执行任何修改" : "This machine already matches the preset — no changes needed";
+    out property <string> preset-empty-hint: zh ? "尚未加载待导入的方案文件，点击上方按钮选择 .json 文件即可先预览差异。" : "No preset loaded yet. Click the button above to pick a .json file and preview its diff.";
 
     out property <string> about-tagline: zh ? "轻量化、绿色免安装、可安全回滚的 Windows 右键菜单管理工具" : "A lightweight, portable, and safe-to-rollback Windows context menu manager";
     out property <string> about-features-title: zh ? "核心设计理念" : "Core Principles";

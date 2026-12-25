@@ -4,18 +4,21 @@ mod mcp_http;
 mod ui_state;
 
 use frcm_core::{
-    resolve_portable_data_dir, AppConfig, ContextMenuScanner, CustomMenuPosition, CustomMenuSpec,
-    DensityMode, FileSnapshotStore, ItemStatus, LanguagePreference, MenuEntry, MenuKind, MenuScope,
-    MutationEngine, MutationOutcome, ProtectionLevel, ScanReport, SnapshotRecord, SnapshotStore,
-    SortMode, ThemePreference, MCP_SERVER_NAME,
+    builtin_templates, export_preset, find_template, installed_template_ids, preview_preset_import,
+    resolve_portable_data_dir, template_install_state, AppConfig, ContextMenuScanner,
+    CustomMenuPosition, CustomMenuSpec, DensityMode, FileSnapshotStore, ItemStatus,
+    LanguagePreference, MenuEntry, MenuKind, MenuScope, MutationEngine, MutationOutcome,
+    PresetBundle, ProtectionLevel, ScanReport, SnapshotRecord, SnapshotStore, SortMode,
+    TemplateInstallState, ThemePreference, MCP_SERVER_NAME, PRESET_SCHEMA_VERSION,
 };
 use frcm_win_backend::{
     apply_win11_frameless_style, browse_file_dialog, collect_probe_targets,
     copy_text_to_clipboard, detect_windows_dark_theme, detect_windows_prefers_chinese,
     detect_windows_reduced_motion, extract_icons_for_entries, is_process_elevated,
     notify_shell_assoc_changed, open_folder_in_explorer, open_in_regedit, open_url_in_browser,
-    probe_com_metadata_in_current_process, restart_explorer, ComProbeResult, ComTitleProbeTarget,
-    IconPayload, WinRegistryStore, WinRegistryView, WinSendToStore, WinSystemEnv,
+    probe_com_metadata_in_current_process, restart_explorer, save_file_dialog, ComProbeResult,
+    ComTitleProbeTarget, IconPayload, WinRegistryStore, WinRegistryView, WinSendToStore,
+    WinSystemEnv,
 };
 use mcp_http::{McpHttpServer, McpMutationNotice};
 use slint::{
@@ -58,6 +61,7 @@ struct Controller {
     selected_id: String,
     mcp_server: Option<McpHttpServer>,
     mcp_error: String,
+    loaded_preset: Option<(String, PresetBundle)>,
     toast_timer: slint::Timer,
     // Persistent Slint models so in-place updates preserve ToggleSwitch animations
     flat_model: Rc<VecModel<MenuItemData>>,
@@ -112,6 +116,7 @@ impl Controller {
             selected_id: String::new(),
             mcp_server: None,
             mcp_error: String::new(),
+            loaded_preset: None,
             toast_timer: slint::Timer::default(),
             flat_model: Rc::new(VecModel::default()),
             grid_model: Rc::new(VecModel::default()),
@@ -468,6 +473,198 @@ impl Controller {
         let (snap_count, has_undoable) = self.snapshot_stats();
         ui.set_snapshot_count(snap_count);
         ui.set_has_undoable_snapshot(has_undoable);
+
+        self.sync_hub_ui(ui);
+    }
+
+    fn sync_hub_ui(&self, ui: &AppWindow) {
+        let installed_ids = installed_template_ids(&self.report);
+        ui.set_count_installed_templates(installed_ids.len() as i32);
+
+        let tpl_items: Vec<TemplateItemData> = builtin_templates()
+            .into_iter()
+            .map(|t| {
+                let st = template_install_state(&t, &self.report);
+                let state_kind = match st {
+                    TemplateInstallState::NotInstalled => 0,
+                    TemplateInstallState::Partial => 1,
+                    TemplateInstallState::Installed => 2,
+                };
+                let scopes_prefix = if self.zh { "生效位置：" } else { "Scopes: " };
+                TemplateItemData {
+                    id: SharedString::from(t.id.as_str()),
+                    title: SharedString::from(t.display_name(self.zh)),
+                    description: SharedString::from(t.description(self.zh)),
+                    category_label: SharedString::from(t.category.label(self.zh)),
+                    scopes_label: SharedString::from(format!(
+                        "{scopes_prefix}{}",
+                        t.scopes_summary(self.zh)
+                    )),
+                    state_kind,
+                    shift_only: t.shift_only_by_default,
+                }
+            })
+            .collect();
+        ui.set_template_items(ModelRc::new(VecModel::from(tpl_items)));
+
+        let exported = export_preset(&self.report, env!("CARGO_PKG_VERSION"));
+        let style_txt = if exported.win11_classic_menu == Some(true) {
+            if self.zh {
+                "经典右键菜单"
+            } else {
+                "Classic Menu"
+            }
+        } else if self.zh {
+            "Win11 新版现代菜单"
+        } else {
+            "Win11 Modern Menu"
+        };
+        let export_summary = if self.zh {
+            format!(
+                "当前可导出：已禁用规则 {} 项 · 已装实用模板 {} 个 · 自定义菜单 {} 项 · Win11 风格：{}",
+                exported.disabled_rules.len(),
+                exported.installed_templates.len(),
+                exported.custom_menus.len(),
+                style_txt
+            )
+        } else {
+            format!(
+                "Ready to export: {} disabled rules · {} templates · {} custom items · Style: {}",
+                exported.disabled_rules.len(),
+                exported.installed_templates.len(),
+                exported.custom_menus.len(),
+                style_txt
+            )
+        };
+        ui.set_preset_export_summary(SharedString::from(export_summary));
+
+        if let Some((ref source_name, ref bundle)) = self.loaded_preset {
+            let plan = preview_preset_import(bundle, &self.report);
+            let total_changes = plan.total_changes();
+            ui.set_preset_loaded(true);
+            ui.set_preset_source_name(SharedString::from(source_name.as_str()));
+            ui.set_preset_change_count(total_changes as i32);
+
+            let preview_summary = if self.zh {
+                format!(
+                    "预计执行 {} 项变更（禁用 {} · 装模板 {} · 新增自定义 {}{}）｜ 已满足 {} · 本机缺失跳过 {} · 系统保护拦截 {}",
+                    total_changes,
+                    plan.to_disable.len(),
+                    plan.to_install_templates.len(),
+                    plan.to_create_custom.len(),
+                    if plan.win11_style_change.is_some() {
+                        " · 切换 Win11 风格"
+                    } else {
+                        ""
+                    },
+                    plan.already_satisfied.len(),
+                    plan.skipped_missing.len(),
+                    plan.blocked_critical.len()
+                )
+            } else {
+                format!(
+                    "{} planned changes ({} disable · {} templates · {} custom{}) | {} satisfied · {} missing · {} protected",
+                    total_changes,
+                    plan.to_disable.len(),
+                    plan.to_install_templates.len(),
+                    plan.to_create_custom.len(),
+                    if plan.win11_style_change.is_some() {
+                        " · Win11 style"
+                    } else {
+                        ""
+                    },
+                    plan.already_satisfied.len(),
+                    plan.skipped_missing.len(),
+                    plan.blocked_critical.len()
+                )
+            };
+            ui.set_preset_preview_summary(SharedString::from(preview_summary));
+
+            let mut rows = Vec::new();
+            if let Some(classic) = plan.win11_style_change {
+                rows.push(PresetPreviewRowData {
+                    badge: SharedString::from(if self.zh { "风格切换" } else { "Style" }),
+                    badge_kind: 0,
+                    label: SharedString::from(if self.zh {
+                        "Windows 11 右键菜单风格"
+                    } else {
+                        "Windows 11 Context Menu Style"
+                    }),
+                    detail: SharedString::from(if classic {
+                        if self.zh {
+                            "切换为经典完整右键菜单（需重启资源管理器）"
+                        } else {
+                            "Switch to Classic context menu (Explorer restart required)"
+                        }
+                    } else if self.zh {
+                        "恢复为 Win11 默认新版现代菜单（需重启资源管理器）"
+                    } else {
+                        "Restore default Win11 Modern menu (Explorer restart required)"
+                    }),
+                });
+            }
+            for item in &plan.to_disable {
+                rows.push(PresetPreviewRowData {
+                    badge: SharedString::from(if self.zh { "待禁用" } else { "Disable" }),
+                    badge_kind: 0,
+                    label: SharedString::from(item.label.as_str()),
+                    detail: SharedString::from(item.detail.as_str()),
+                });
+            }
+            for tpl_id in &plan.to_install_templates {
+                if let Some(tpl) = find_template(tpl_id) {
+                    rows.push(PresetPreviewRowData {
+                        badge: SharedString::from(if self.zh { "装模板" } else { "Template" }),
+                        badge_kind: 0,
+                        label: SharedString::from(tpl.display_name(self.zh)),
+                        detail: SharedString::from(tpl.scopes_summary(self.zh)),
+                    });
+                }
+            }
+            for spec in &plan.to_create_custom {
+                rows.push(PresetPreviewRowData {
+                    badge: SharedString::from(if self.zh { "新增项" } else { "Create" }),
+                    badge_kind: 0,
+                    label: SharedString::from(spec.display_name.as_str()),
+                    detail: SharedString::from(format!(
+                        "{} · {}",
+                        spec.scope.label_zh(),
+                        spec.command
+                    )),
+                });
+            }
+            for item in &plan.blocked_critical {
+                rows.push(PresetPreviewRowData {
+                    badge: SharedString::from(if self.zh { "系统保护" } else { "Blocked" }),
+                    badge_kind: 2,
+                    label: SharedString::from(item.label.as_str()),
+                    detail: SharedString::from(item.detail.as_str()),
+                });
+            }
+            for item in &plan.skipped_missing {
+                rows.push(PresetPreviewRowData {
+                    badge: SharedString::from(if self.zh { "缺失跳过" } else { "Skipped" }),
+                    badge_kind: 1,
+                    label: SharedString::from(item.label.as_str()),
+                    detail: SharedString::from(item.detail.as_str()),
+                });
+            }
+            for item in &plan.already_satisfied {
+                rows.push(PresetPreviewRowData {
+                    badge: SharedString::from(if self.zh { "已一致" } else { "Matched" }),
+                    badge_kind: 1,
+                    label: SharedString::from(item.label.as_str()),
+                    detail: SharedString::from(item.detail.as_str()),
+                });
+            }
+            ui.set_preset_preview_rows(ModelRc::new(VecModel::from(rows)));
+        } else {
+            ui.set_preset_loaded(false);
+            ui.set_preset_source_name(SharedString::default());
+            ui.set_preset_preview_summary(SharedString::default());
+            ui.set_preset_change_count(0);
+            ui.set_preset_preview_rows(ModelRc::new(VecModel::<PresetPreviewRowData>::default()));
+        }
     }
 
     fn sync_ui(&self, ui: &AppWindow) {
@@ -2057,6 +2254,256 @@ fn main() {
                 }
                 Err(err) => {
                     ui.set_editor_error(SharedString::from(err.to_string()));
+                }
+            }
+        });
+    }
+
+    // Phase 5 Practical Templates Library & Portable JSON Preset callbacks
+    {
+        let ctrl = Rc::clone(&ctrl);
+        let icon_slot = Arc::clone(&icon_slot);
+        let ui_weak = ui.as_weak();
+        ui.on_template_action_clicked(move |tpl_id, install| {
+            let Some(ui) = ui_weak.upgrade() else {
+                return;
+            };
+            let Some(tpl) = find_template(tpl_id.as_str()) else {
+                return;
+            };
+            let mut c = ctrl.borrow_mut();
+            let mut store = WinRegistryStore::new();
+            let mut snaps = FileSnapshotStore::new(c.backups_dir.clone());
+            let mut engine = MutationEngine::new(&mut store, &mut snaps);
+            let res = if install {
+                engine.install_template(&tpl, c.zh)
+            } else {
+                engine.uninstall_template(&tpl, c.zh)
+            };
+            match res {
+                Ok(out) => {
+                    notify_shell_assoc_changed();
+                    c.rescan();
+                    c.sync_ui(&ui);
+                    let entries_clone = c.report.entries.clone();
+                    let probed_icons = c.probed_icons.clone();
+                    spawn_async_icon_extraction(
+                        entries_clone,
+                        probed_icons,
+                        Arc::clone(&icon_slot),
+                        ui_weak.clone(),
+                    );
+                    let msg = if c.zh {
+                        format!("已自动备份并{}（快照 {}）", out.action, out.snapshot_id)
+                    } else {
+                        format!("Saved snapshot {} — {}", out.snapshot_id, out.action)
+                    };
+                    c.show_toast(&ui, msg, false, out.requires_explorer_restart);
+                }
+                Err(err) => {
+                    c.show_toast(&ui, err.to_string(), true, false);
+                }
+            }
+        });
+    }
+
+    {
+        let ctrl = Rc::clone(&ctrl);
+        let ui_weak = ui.as_weak();
+        ui.on_preset_export_clicked(move || {
+            let Some(ui) = ui_weak.upgrade() else {
+                return;
+            };
+            let c = ctrl.borrow();
+            let title = if c.zh {
+                "导出右键菜单方案预设 (JSON)"
+            } else {
+                "Export Context Menu Preset (JSON)"
+            };
+            let filters = if c.zh {
+                [("JSON 方案文件 (*.json)", "*.json"), ("所有文件 (*.*)", "*.*")]
+            } else {
+                [("JSON Preset (*.json)", "*.json"), ("All Files (*.*)", "*.*")]
+            };
+            if let Some(path) = save_file_dialog(title, "frcm-preset.json", "json", &filters) {
+                let bundle = export_preset(&c.report, env!("CARGO_PKG_VERSION"));
+                match serde_json::to_string_pretty(&bundle) {
+                    Ok(json) => match std::fs::write(&path, json) {
+                        Ok(()) => {
+                            let msg = if c.zh {
+                                format!("已成功导出方案至：{path}")
+                            } else {
+                                format!("Exported preset to {path}")
+                            };
+                            c.show_toast(&ui, msg, false, false);
+                        }
+                        Err(err) => c.show_toast(&ui, format!("写入文件失败: {err}"), true, false),
+                    },
+                    Err(err) => c.show_toast(&ui, format!("序列化方案失败: {err}"), true, false),
+                }
+            }
+        });
+    }
+
+    {
+        let ctrl = Rc::clone(&ctrl);
+        let ui_weak = ui.as_weak();
+        ui.on_preset_copy_json_clicked(move || {
+            let Some(ui) = ui_weak.upgrade() else {
+                return;
+            };
+            let c = ctrl.borrow();
+            let bundle = export_preset(&c.report, env!("CARGO_PKG_VERSION"));
+            match serde_json::to_string_pretty(&bundle) {
+                Ok(json) => match copy_text_to_clipboard(&json) {
+                    Ok(()) => {
+                        let msg = if c.zh {
+                            "已将当前方案 JSON 复制到剪贴板".to_string()
+                        } else {
+                            "Copied preset JSON to clipboard".to_string()
+                        };
+                        c.show_toast(&ui, msg, false, false);
+                    }
+                    Err(err) => c.show_toast(&ui, err.to_string(), true, false),
+                },
+                Err(err) => c.show_toast(&ui, err.to_string(), true, false),
+            }
+        });
+    }
+
+    {
+        let ctrl = Rc::clone(&ctrl);
+        let ui_weak = ui.as_weak();
+        ui.on_preset_choose_import_clicked(move || {
+            let Some(ui) = ui_weak.upgrade() else {
+                return;
+            };
+            let zh = ctrl.borrow().zh;
+            let title = if zh {
+                "选择要导入的方案预设文件 (JSON)"
+            } else {
+                "Select Preset JSON File to Import"
+            };
+            let filters = if zh {
+                [("JSON 方案文件 (*.json)", "*.json"), ("所有文件 (*.*)", "*.*")]
+            } else {
+                [("JSON Preset (*.json)", "*.json"), ("All Files (*.*)", "*.*")]
+            };
+            let Some(path) = browse_file_dialog(title, &filters) else {
+                return;
+            };
+            let mut c = ctrl.borrow_mut();
+            let raw = match std::fs::read_to_string(&path) {
+                Ok(s) => s,
+                Err(err) => {
+                    c.show_toast(&ui, format!("读取方案文件失败: {err}"), true, false);
+                    return;
+                }
+            };
+            let bundle: PresetBundle = match serde_json::from_str(&raw) {
+                Ok(b) => b,
+                Err(err) => {
+                    c.show_toast(&ui, format!("方案 JSON 格式无效: {err}"), true, false);
+                    return;
+                }
+            };
+            if bundle.schema_version != PRESET_SCHEMA_VERSION {
+                let msg = if c.zh {
+                    format!(
+                        "不支持的方案版本 v{}（当前支持 v{}）",
+                        bundle.schema_version, PRESET_SCHEMA_VERSION
+                    )
+                } else {
+                    format!(
+                        "Unsupported preset schema v{} (expected v{})",
+                        bundle.schema_version, PRESET_SCHEMA_VERSION
+                    )
+                };
+                c.show_toast(&ui, msg, true, false);
+                return;
+            }
+            let file_label = std::path::Path::new(&path)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or(&path)
+                .to_string();
+            c.loaded_preset = Some((file_label, bundle));
+            c.sync_hub_ui(&ui);
+            let msg = if c.zh {
+                "已载入方案并生成差异预览，请核对后点击应用".to_string()
+            } else {
+                "Loaded preset diff preview — review before applying".to_string()
+            };
+            c.show_toast(&ui, msg, false, false);
+        });
+    }
+
+    {
+        let ctrl = Rc::clone(&ctrl);
+        let ui_weak = ui.as_weak();
+        ui.on_preset_clear_preview_clicked(move || {
+            let mut c = ctrl.borrow_mut();
+            c.loaded_preset = None;
+            if let Some(ui) = ui_weak.upgrade() {
+                c.sync_hub_ui(&ui);
+            }
+        });
+    }
+
+    {
+        let ctrl = Rc::clone(&ctrl);
+        let icon_slot = Arc::clone(&icon_slot);
+        let ui_weak = ui.as_weak();
+        ui.on_preset_apply_clicked(move || {
+            let Some(ui) = ui_weak.upgrade() else {
+                return;
+            };
+            let mut c = ctrl.borrow_mut();
+            let Some((_, ref bundle)) = c.loaded_preset else {
+                return;
+            };
+            let plan = preview_preset_import(bundle, &c.report);
+            if plan.total_changes() == 0 {
+                let msg = if c.zh {
+                    "本机已与该方案一致，无需执行任何修改".to_string()
+                } else {
+                    "This machine already matches the preset".to_string()
+                };
+                c.show_toast(&ui, msg, false, false);
+                return;
+            }
+            let mut store = WinRegistryStore::new();
+            let mut snaps = FileSnapshotStore::new(c.backups_dir.clone());
+            let mut sendto = WinSendToStore::new();
+            let mut engine = MutationEngine::new(&mut store, &mut snaps).with_sendto(&mut sendto);
+            match engine.apply_preset_plan(&plan, &c.report, c.zh) {
+                Ok(out) => {
+                    notify_shell_assoc_changed();
+                    c.rescan();
+                    c.sync_ui(&ui);
+                    let entries_clone = c.report.entries.clone();
+                    let probed_icons = c.probed_icons.clone();
+                    spawn_async_icon_extraction(
+                        entries_clone,
+                        probed_icons,
+                        Arc::clone(&icon_slot),
+                        ui_weak.clone(),
+                    );
+                    let msg = if c.zh {
+                        format!(
+                            "已原子应用方案（快照 {}），点左下角可一键整体撤销",
+                            out.snapshot_id
+                        )
+                    } else {
+                        format!(
+                            "Applied preset atomically (snapshot {}); undo anytime in one click",
+                            out.snapshot_id
+                        )
+                    };
+                    c.show_toast(&ui, msg, false, out.requires_explorer_restart);
+                }
+                Err(err) => {
+                    c.show_toast(&ui, err.to_string(), true, false);
                 }
             }
         });

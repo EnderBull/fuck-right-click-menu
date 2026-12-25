@@ -1,10 +1,14 @@
 use crate::model::{
-    CustomMenuSpec, MenuEntry, MenuKind, MenuScope, ProtectionLevel, RegistryHive,
+    CustomMenuPosition, CustomMenuSpec, MenuEntry, MenuKind, MenuScope, ProtectionLevel,
+    RegistryHive, ScanReport,
 };
+use crate::preset::PresetImportPlan;
 use crate::protection::normalize_clsid;
 use crate::registry::{KeyTreeSnapshot, RegistryStore, RegistryValue};
 use crate::sendto::SendToStore;
 use crate::snapshot::{new_snapshot_id, RevertOp, SnapshotRecord, SnapshotStore};
+use crate::templates::{find_template, MenuTemplate};
+use std::collections::BTreeSet;
 use std::path::Path;
 use thiserror::Error;
 
@@ -978,6 +982,526 @@ impl<'a, R: RegistryStore, S: SnapshotStore> MutationEngine<'a, R, S> {
         })
     }
 
+    /// Installs a built-in practical menu template across all of its target scopes in a single
+    /// atomic snapshot under `HKCU\Software\Classes\<scope>\shell\frcm_tpl_<id>`.
+    pub fn install_template(
+        &mut self,
+        template: &MenuTemplate,
+        zh: bool,
+    ) -> Result<MutationOutcome, MutationError> {
+        if template.entries.is_empty() {
+            return Err(MutationError::UnsupportedAction {
+                reason: "模板不含任何可安装的右键条目".to_string(),
+            });
+        }
+        let hive = RegistryHive::Hkcu;
+        let key_name = template.registry_key_name();
+        let display_name = template.display_name(zh);
+
+        let mut ops = Vec::new();
+        let mut writes = Vec::new();
+        let mut entry_ids = Vec::new();
+
+        for spec in &template.entries {
+            let scope_base = custom_scope_reg_base(spec.scope).ok_or_else(|| {
+                MutationError::UnsupportedAction {
+                    reason: format!("模板包含不支持的生效位置: {}", spec.scope.as_str()),
+                }
+            })?;
+            let item_path = format!(r"Software\Classes\{scope_base}\shell\{key_name}");
+            ensure_not_protected_root(&item_path)?;
+            let prev_tree = self.reg.snapshot_key_tree(hive, &item_path);
+            ops.push(RevertOp::RestoreKeyTree {
+                hive,
+                path: item_path.clone(),
+                previous: prev_tree,
+            });
+            entry_ids.push(format!(
+                "classic_shell:{}:{}",
+                spec.scope.as_str(),
+                key_name.to_ascii_lowercase()
+            ));
+            writes.push((item_path, spec));
+        }
+
+        let count = writes.len();
+        let action = format!("安装实用模板: {display_name}");
+        let before_summary = format!("未安装模板「{display_name}」");
+        let after_summary = format!(
+            "已安装至 {}（共 {count} 处入口）",
+            template.scopes_summary(true)
+        );
+        let snap_id = self.persist_snapshot(
+            &action,
+            display_name,
+            &before_summary,
+            &after_summary,
+            entry_ids,
+            ops,
+        )?;
+
+        for (item_path, spec) in writes {
+            write_shell_item_values(
+                self.reg,
+                hive,
+                &item_path,
+                &ShellItemFields {
+                    display_name,
+                    command: &spec.command,
+                    icon_location: spec.icon_location.as_deref(),
+                    extended_shift_only: spec.extended_shift_only,
+                    position: spec.position,
+                },
+            )?;
+        }
+
+        Ok(MutationOutcome {
+            snapshot_id: snap_id,
+            action,
+            affected_count: count,
+            requires_explorer_restart: false,
+        })
+    }
+
+    /// Completely removes a built-in practical menu template across all of its target scopes
+    /// in a single atomic snapshot (leaving zero leftover keys).
+    pub fn uninstall_template(
+        &mut self,
+        template: &MenuTemplate,
+        zh: bool,
+    ) -> Result<MutationOutcome, MutationError> {
+        let hive = RegistryHive::Hkcu;
+        let key_name = template.registry_key_name();
+        let display_name = template.display_name(zh);
+
+        let mut ops = Vec::new();
+        let mut to_delete = Vec::new();
+        let mut entry_ids = Vec::new();
+
+        for spec in &template.entries {
+            let Some(scope_base) = custom_scope_reg_base(spec.scope) else {
+                continue;
+            };
+            let item_path = format!(r"Software\Classes\{scope_base}\shell\{key_name}");
+            ensure_not_protected_root(&item_path)?;
+            if let Some(prev_tree) = self.reg.snapshot_key_tree(hive, &item_path) {
+                ops.push(RevertOp::RestoreKeyTree {
+                    hive,
+                    path: item_path.clone(),
+                    previous: Some(prev_tree),
+                });
+                to_delete.push(item_path);
+                entry_ids.push(format!(
+                    "classic_shell:{}:{}",
+                    spec.scope.as_str(),
+                    key_name.to_ascii_lowercase()
+                ));
+            }
+        }
+
+        if to_delete.is_empty() {
+            return Err(MutationError::UnsupportedAction {
+                reason: format!("模板「{display_name}」当前未安装"),
+            });
+        }
+
+        let count = to_delete.len();
+        let action = format!("卸载实用模板: {display_name}");
+        let before_summary = format!("已安装模板「{display_name}」（{count} 处入口）");
+        let after_summary = "已备份并彻底移除全部模板注册表项（无残留）".to_string();
+        let snap_id = self.persist_snapshot(
+            &action,
+            display_name,
+            &before_summary,
+            &after_summary,
+            entry_ids,
+            ops,
+        )?;
+
+        for item_path in to_delete {
+            self.reg.delete_key_tree(hive, &item_path)?;
+        }
+
+        Ok(MutationOutcome {
+            snapshot_id: snap_id,
+            action,
+            affected_count: count,
+            requires_explorer_restart: false,
+        })
+    }
+
+    /// Applies a pre-computed JSON preset import plan inside ONE atomic batch snapshot so
+    /// a single rollback restores the entire machine state to before the import.
+    pub fn apply_preset_plan(
+        &mut self,
+        plan: &PresetImportPlan,
+        report: &ScanReport,
+        zh: bool,
+    ) -> Result<MutationOutcome, MutationError> {
+        enum PlannedOp {
+            SetWin11Style(bool),
+            DisableClassicShell(RegistryHive, String),
+            BlockClsid(String),
+            HideShellNew {
+                hive: RegistryHive,
+                active_path: String,
+                disabled_path: String,
+                tree: KeyTreeSnapshot,
+            },
+            HideSendTo(String),
+            WriteShellItem {
+                path: String,
+                display_name: String,
+                command: String,
+                icon_location: Option<String>,
+                extended_shift_only: bool,
+                position: CustomMenuPosition,
+            },
+        }
+
+        let mut revert_ops = Vec::new();
+        let mut planned = Vec::new();
+        let mut entry_ids = Vec::new();
+        let mut requires_restart = false;
+        let mut seen_blocked_clsids = BTreeSet::new();
+        let mut seen_shell_paths = BTreeSet::new();
+
+        // 1. Win11 menu style change
+        if let Some(enable_classic) = plan.win11_style_change {
+            let before_tree = self
+                .reg
+                .snapshot_key_tree(RegistryHive::Hkcu, WIN11_CLASSIC_CLSID_ROOT);
+            revert_ops.push(RevertOp::RestoreKeyTree {
+                hive: RegistryHive::Hkcu,
+                path: WIN11_CLASSIC_CLSID_ROOT.to_string(),
+                previous: before_tree,
+            });
+            planned.push(PlannedOp::SetWin11Style(enable_classic));
+            entry_ids.push("system:win11_menu_style".to_string());
+            requires_restart = true;
+        }
+
+        // 2. Disable rules
+        let mut disabled_count = 0usize;
+        for item in &plan.to_disable {
+            let Some(ref id) = item.entry_id else {
+                continue;
+            };
+            let Some(entry) = report.entries.iter().find(|e| &e.id == id) else {
+                continue;
+            };
+            if entry.protection == ProtectionLevel::SystemCritical || !entry.status.is_enabled() {
+                continue;
+            }
+            match entry.kind {
+                MenuKind::ClassicShell => {
+                    let Ok((hive, path)) = resolve_backing_key(self.reg, entry) else {
+                        continue;
+                    };
+                    if is_protected_root_path(&path)
+                        || !seen_shell_paths.insert(format!("{}:{path}", hive.prefix()))
+                    {
+                        continue;
+                    }
+                    let prev = self.reg.get_value(hive, &path, "LegacyDisable");
+                    revert_ops.push(RevertOp::RestoreValue {
+                        hive,
+                        path: path.clone(),
+                        name: "LegacyDisable".to_string(),
+                        previous: prev,
+                        key_existed_before: true,
+                    });
+                    planned.push(PlannedOp::DisableClassicShell(hive, path));
+                    entry_ids.push(entry.id.clone());
+                    disabled_count += 1;
+                }
+                MenuKind::ClassicCom | MenuKind::Win11ModernCom => {
+                    let Some(clsid) = entry.clsid.as_deref().and_then(normalize_clsid) else {
+                        continue;
+                    };
+                    if !seen_blocked_clsids.insert(clsid.clone()) {
+                        continue;
+                    }
+                    let hive = RegistryHive::Hkcu;
+                    let key_existed = self.reg.key_exists(hive, BLOCKED_EXTENSIONS_PATH);
+                    let prev = self.reg.get_value(hive, BLOCKED_EXTENSIONS_PATH, &clsid);
+                    revert_ops.push(RevertOp::RestoreValue {
+                        hive,
+                        path: BLOCKED_EXTENSIONS_PATH.to_string(),
+                        name: clsid.clone(),
+                        previous: prev,
+                        key_existed_before: key_existed,
+                    });
+                    planned.push(PlannedOp::BlockClsid(clsid));
+                    entry_ids.push(entry.id.clone());
+                    requires_restart = true;
+                    disabled_count += 1;
+                }
+                MenuKind::ShellNew => {
+                    let Ok((hive, active_path)) = resolve_backing_key(self.reg, entry) else {
+                        continue;
+                    };
+                    if is_protected_root_path(&active_path)
+                        || active_path
+                            .to_ascii_lowercase()
+                            .ends_with(SHELL_NEW_DISABLED_SUFFIX)
+                    {
+                        continue;
+                    }
+                    let Some(active_tree) = self.reg.snapshot_key_tree(hive, &active_path) else {
+                        continue;
+                    };
+                    let disabled_path = format!("{active_path}{SHELL_NEW_DISABLED_SUFFIX}");
+                    let prev_disabled = self.reg.snapshot_key_tree(hive, &disabled_path);
+                    revert_ops.push(RevertOp::RestoreKeyTree {
+                        hive,
+                        path: disabled_path.clone(),
+                        previous: prev_disabled,
+                    });
+                    revert_ops.push(RevertOp::RestoreKeyTree {
+                        hive,
+                        path: active_path.clone(),
+                        previous: Some(active_tree.clone()),
+                    });
+                    planned.push(PlannedOp::HideShellNew {
+                        hive,
+                        active_path,
+                        disabled_path,
+                        tree: active_tree,
+                    });
+                    entry_ids.push(entry.id.clone());
+                    disabled_count += 1;
+                }
+                MenuKind::SendTo => {
+                    let file_path = entry
+                        .target_path
+                        .as_deref()
+                        .unwrap_or(entry.registry_path.as_str());
+                    let Some(store) = self.sendto.as_deref() else {
+                        continue;
+                    };
+                    let Ok(was_hidden) = store.is_hidden(Path::new(file_path)) else {
+                        continue;
+                    };
+                    revert_ops.push(RevertOp::RestoreFileHiddenAttr {
+                        path: file_path.to_string(),
+                        was_hidden,
+                    });
+                    planned.push(PlannedOp::HideSendTo(file_path.to_string()));
+                    entry_ids.push(entry.id.clone());
+                    disabled_count += 1;
+                }
+            }
+        }
+
+        // 3. Install templates
+        let mut tpl_count = 0usize;
+        for tpl_id in &plan.to_install_templates {
+            let Some(tpl) = find_template(tpl_id) else {
+                continue;
+            };
+            let key_name = tpl.registry_key_name();
+            let display_name = tpl.display_name(zh).to_string();
+            let mut added_any = false;
+            for spec in &tpl.entries {
+                let Some(scope_base) = custom_scope_reg_base(spec.scope) else {
+                    continue;
+                };
+                let item_path = format!(r"Software\Classes\{scope_base}\shell\{key_name}");
+                if is_protected_root_path(&item_path) {
+                    continue;
+                }
+                let prev_tree = self.reg.snapshot_key_tree(RegistryHive::Hkcu, &item_path);
+                revert_ops.push(RevertOp::RestoreKeyTree {
+                    hive: RegistryHive::Hkcu,
+                    path: item_path.clone(),
+                    previous: prev_tree,
+                });
+                planned.push(PlannedOp::WriteShellItem {
+                    path: item_path,
+                    display_name: display_name.clone(),
+                    command: spec.command.clone(),
+                    icon_location: spec.icon_location.clone(),
+                    extended_shift_only: spec.extended_shift_only,
+                    position: spec.position,
+                });
+                entry_ids.push(format!(
+                    "classic_shell:{}:{}",
+                    spec.scope.as_str(),
+                    key_name.to_ascii_lowercase()
+                ));
+                added_any = true;
+            }
+            if added_any {
+                tpl_count += 1;
+            }
+        }
+
+        // 4. Create custom menus
+        let mut custom_count = 0usize;
+        let mut reserved_custom_keys = BTreeSet::new();
+        for spec in &plan.to_create_custom {
+            let display_name = spec.display_name.trim();
+            let command = spec.command.trim();
+            if display_name.is_empty() || command.is_empty() {
+                continue;
+            }
+            let Some(scope_base) = custom_scope_reg_base(spec.scope) else {
+                continue;
+            };
+            let mut key_name = generate_unique_custom_key(self.reg, scope_base, display_name);
+            let mut suffix = 2u32;
+            while !reserved_custom_keys.insert(format!("{scope_base}:{key_name}")) {
+                key_name = format!("{}_{suffix}", generate_unique_custom_key(self.reg, scope_base, display_name));
+                suffix += 1;
+            }
+            let item_path = format!(r"Software\Classes\{scope_base}\shell\{key_name}");
+            if is_protected_root_path(&item_path) {
+                continue;
+            }
+            revert_ops.push(RevertOp::RestoreKeyTree {
+                hive: RegistryHive::Hkcu,
+                path: item_path.clone(),
+                previous: None,
+            });
+            planned.push(PlannedOp::WriteShellItem {
+                path: item_path,
+                display_name: display_name.to_string(),
+                command: command.to_string(),
+                icon_location: spec.icon_location.clone(),
+                extended_shift_only: spec.extended_shift_only,
+                position: spec.position,
+            });
+            entry_ids.push(format!(
+                "classic_shell:{}:{}",
+                spec.scope.as_str(),
+                key_name.to_ascii_lowercase()
+            ));
+            custom_count += 1;
+        }
+
+        if planned.is_empty() {
+            return Err(MutationError::UnsupportedAction {
+                reason: "当前系统已与导入方案一致，无需执行任何更改".to_string(),
+            });
+        }
+
+        let affected_count = planned.len();
+        let mut parts = Vec::new();
+        if let Some(classic) = plan.win11_style_change {
+            parts.push(if classic {
+                "切换 Win11 经典菜单".to_string()
+            } else {
+                "恢复 Win11 现代菜单".to_string()
+            });
+        }
+        if disabled_count > 0 {
+            parts.push(format!("禁用 {disabled_count} 项"));
+        }
+        if tpl_count > 0 {
+            parts.push(format!("安装 {tpl_count} 个模板"));
+        }
+        if custom_count > 0 {
+            parts.push(format!("新增 {custom_count} 项自定义菜单"));
+        }
+        let summary_text = parts.join("、");
+        let action = format!("应用导入方案（{summary_text}）");
+        let before_summary = format!("导入方案前状态（涉及 {affected_count} 项底层变更）");
+        let after_summary = format!("已原子应用方案：{summary_text}（支持一键整体撤销）");
+
+        let snap_id = self.persist_snapshot(
+            &action,
+            "JSON 预设方案",
+            &before_summary,
+            &after_summary,
+            entry_ids,
+            revert_ops,
+        )?;
+
+        for op in planned {
+            match op {
+                PlannedOp::SetWin11Style(enable_classic) => {
+                    if enable_classic {
+                        self.reg
+                            .create_key(RegistryHive::Hkcu, WIN11_CLASSIC_INPROC_PATH)?;
+                        self.reg.set_value(
+                            RegistryHive::Hkcu,
+                            WIN11_CLASSIC_INPROC_PATH,
+                            "",
+                            &RegistryValue::Sz(String::new()),
+                        )?;
+                    } else if self
+                        .reg
+                        .key_exists(RegistryHive::Hkcu, WIN11_CLASSIC_CLSID_ROOT)
+                    {
+                        self.reg
+                            .delete_key_tree(RegistryHive::Hkcu, WIN11_CLASSIC_CLSID_ROOT)?;
+                    }
+                }
+                PlannedOp::DisableClassicShell(hive, path) => {
+                    self.reg
+                        .set_value(hive, &path, "LegacyDisable", &RegistryValue::Sz(String::new()))?;
+                }
+                PlannedOp::BlockClsid(clsid) => {
+                    self.reg
+                        .create_key(RegistryHive::Hkcu, BLOCKED_EXTENSIONS_PATH)?;
+                    self.reg.set_value(
+                        RegistryHive::Hkcu,
+                        BLOCKED_EXTENSIONS_PATH,
+                        &clsid,
+                        &RegistryValue::Sz(String::new()),
+                    )?;
+                }
+                PlannedOp::HideShellNew {
+                    hive,
+                    active_path,
+                    disabled_path,
+                    tree,
+                } => {
+                    if self.reg.key_exists(hive, &disabled_path) {
+                        self.reg.delete_key_tree(hive, &disabled_path)?;
+                    }
+                    let relocated = rekey_tree(&tree, &active_path, &disabled_path);
+                    self.reg.restore_key_tree(&relocated)?;
+                    self.reg.delete_key_tree(hive, &active_path)?;
+                }
+                PlannedOp::HideSendTo(path) => {
+                    if let Some(store) = self.sendto.as_deref_mut() {
+                        store.set_hidden(Path::new(&path), true)?;
+                    }
+                }
+                PlannedOp::WriteShellItem {
+                    path,
+                    display_name,
+                    command,
+                    icon_location,
+                    extended_shift_only,
+                    position,
+                } => {
+                    write_shell_item_values(
+                        self.reg,
+                        RegistryHive::Hkcu,
+                        &path,
+                        &ShellItemFields {
+                            display_name: &display_name,
+                            command: &command,
+                            icon_location: icon_location.as_deref(),
+                            extended_shift_only,
+                            position,
+                        },
+                    )?;
+                }
+            }
+        }
+
+        Ok(MutationOutcome {
+            snapshot_id: snap_id,
+            action,
+            affected_count,
+            requires_explorer_restart: requires_restart,
+        })
+    }
+
     /// Rolls back a specific snapshot record by replaying its inverse operations.
     pub fn rollback_snapshot(&mut self, snapshot_id: &str) -> Result<SnapshotRecord, MutationError> {
         let record = self.snapshots.load(snapshot_id)?;
@@ -1216,6 +1740,79 @@ fn ensure_not_protected_root(path: &str) -> Result<(), MutationError> {
         return Err(MutationError::ProtectedRootKey {
             path: path.to_string(),
         });
+    }
+    Ok(())
+}
+
+struct ShellItemFields<'a> {
+    display_name: &'a str,
+    command: &'a str,
+    icon_location: Option<&'a str>,
+    extended_shift_only: bool,
+    position: CustomMenuPosition,
+}
+
+fn write_shell_item_values<R: RegistryStore>(
+    reg: &mut R,
+    hive: RegistryHive,
+    item_path: &str,
+    fields: &ShellItemFields<'_>,
+) -> Result<(), MutationError> {
+    let cmd_path = format!(r"{item_path}\command");
+    reg.create_key(hive, &cmd_path)?;
+    reg.set_value(
+        hive,
+        item_path,
+        "",
+        &RegistryValue::Sz(fields.display_name.to_string()),
+    )?;
+    reg.set_value(
+        hive,
+        item_path,
+        "MUIVerb",
+        &RegistryValue::Sz(fields.display_name.to_string()),
+    )?;
+    reg.set_value(
+        hive,
+        &cmd_path,
+        "",
+        &RegistryValue::Sz(fields.command.to_string()),
+    )?;
+
+    match fields
+        .icon_location
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(icon) => {
+            reg.set_value(hive, item_path, "Icon", &RegistryValue::Sz(icon.to_string()))?;
+        }
+        None => {
+            let _ = reg.delete_value(hive, item_path, "Icon");
+        }
+    }
+    if fields.extended_shift_only {
+        reg.set_value(
+            hive,
+            item_path,
+            "Extended",
+            &RegistryValue::Sz(String::new()),
+        )?;
+    } else {
+        let _ = reg.delete_value(hive, item_path, "Extended");
+    }
+    match fields.position.to_reg_value() {
+        Some(pos) => {
+            reg.set_value(
+                hive,
+                item_path,
+                "Position",
+                &RegistryValue::Sz(pos.to_string()),
+            )?;
+        }
+        None => {
+            let _ = reg.delete_value(hive, item_path, "Position");
+        }
     }
     Ok(())
 }
@@ -1695,5 +2292,200 @@ mod tests {
             .rollback_snapshot(&created.snapshot_id)
             .expect("rollback create ok");
         assert!(!reg.key_exists(RegistryHive::Hkcu, &key_path));
+    }
+
+    #[test]
+    fn template_install_uninstall_and_rollback_roundtrip() {
+        let mut reg = MemoryRegistry::default();
+        let env = crate::registry::MemoryEnv::default();
+        let mut snaps = MemorySnapshotStore::default();
+
+        let tpl = crate::templates::find_template("copy_full_path").expect("template exists");
+        let installed = MutationEngine::new(&mut reg, &mut snaps)
+            .install_template(&tpl, true)
+            .expect("install template ok");
+        assert_eq!(installed.affected_count, 2);
+
+        let key_file = r"Software\Classes\*\shell\frcm_tpl_copy_full_path";
+        let key_dir = r"Software\Classes\Directory\shell\frcm_tpl_copy_full_path";
+        assert!(reg.key_exists(RegistryHive::Hkcu, key_file));
+        assert!(reg.key_exists(RegistryHive::Hkcu, key_dir));
+
+        // Simulate HKCR mirror for scanner detection
+        reg.set_string(RegistryHive::Hkcr, r"*\shell\frcm_tpl_copy_full_path", "MUIVerb", "复制完整路径");
+        reg.set_string(
+            RegistryHive::Hkcr,
+            r"*\shell\frcm_tpl_copy_full_path\command",
+            "",
+            &tpl.entries[0].command,
+        );
+        reg.set_string(
+            RegistryHive::Hkcr,
+            r"Directory\shell\frcm_tpl_copy_full_path",
+            "MUIVerb",
+            "复制完整路径",
+        );
+        reg.set_string(
+            RegistryHive::Hkcr,
+            r"Directory\shell\frcm_tpl_copy_full_path\command",
+            "",
+            &tpl.entries[1].command,
+        );
+
+        let report = crate::scanner::ContextMenuScanner::new(&reg, &env).scan_all();
+        assert_eq!(
+            crate::templates::template_install_state(&tpl, &report),
+            crate::templates::TemplateInstallState::Installed
+        );
+
+        // Uninstall template -> removes both HKCU keys cleanly in one snapshot
+        let uninstalled = MutationEngine::new(&mut reg, &mut snaps)
+            .uninstall_template(&tpl, true)
+            .expect("uninstall template ok");
+        assert_eq!(uninstalled.affected_count, 2);
+        assert!(!reg.key_exists(RegistryHive::Hkcu, key_file));
+        assert!(!reg.key_exists(RegistryHive::Hkcu, key_dir));
+
+        // Rollback uninstall -> restores both keys
+        MutationEngine::new(&mut reg, &mut snaps)
+            .rollback_snapshot(&uninstalled.snapshot_id)
+            .expect("rollback uninstall ok");
+        assert!(reg.key_exists(RegistryHive::Hkcu, key_file));
+        assert!(reg.key_exists(RegistryHive::Hkcu, key_dir));
+
+        // Rollback install -> completely clean again
+        MutationEngine::new(&mut reg, &mut snaps)
+            .rollback_snapshot(&installed.snapshot_id)
+            .expect("rollback install ok");
+        assert!(!reg.key_exists(RegistryHive::Hkcu, key_file));
+        assert!(!reg.key_exists(RegistryHive::Hkcu, key_dir));
+    }
+
+    #[test]
+    fn preset_export_preview_apply_and_atomic_rollback_roundtrip() {
+        let mut reg = MemoryRegistry::default();
+        let mut env = crate::registry::MemoryEnv::default();
+        env.existing_paths.insert(r"c:\apps\demo.exe".to_string());
+        env.existing_paths.insert(r"c:\windows\notepad.exe".to_string());
+        let mut snaps = MemorySnapshotStore::default();
+
+        // Populate a sample machine with a third-party shell item + COM handler + system critical item
+        reg.set_string(RegistryHive::Hkcr, r"*\shell\DemoApp", "MUIVerb", "Demo Action");
+        reg.set_string(RegistryHive::Hkcr, r"*\shell\DemoApp\command", "", r#""C:\Apps\demo.exe" "%1""#);
+        reg.set_string(RegistryHive::Hkcu, r"Software\Classes\*\shell\DemoApp", "MUIVerb", "Demo Action");
+        reg.set_string(RegistryHive::Hkcu, r"Software\Classes\*\shell\DemoApp\command", "", r#""C:\Apps\demo.exe" "%1""#);
+
+        let clsid = "{11112222-3333-4444-5555-666677778888}";
+        reg.set_string(RegistryHive::Hkcr, r"*\shellex\ContextMenuHandlers\DemoCom", "", clsid);
+        reg.set_string(RegistryHive::Hkcr, &format!(r"CLSID\{clsid}\InprocServer32"), "", r"C:\Apps\demo.exe");
+
+        // System critical Open With
+        reg.set_string(
+            RegistryHive::Hkcr,
+            r"*\shellex\ContextMenuHandlers\Open With",
+            "",
+            "{09799afb-ad67-11d1-abcd-00c04fc30936}",
+        );
+
+        let report_before = crate::scanner::ContextMenuScanner::new(&reg, &env).scan_all();
+
+        // Construct a preset targeting DemoApp disable, DemoCom disable, Open With (should be blocked!),
+        // a missing app (should be skipped!), Win11 classic style, 1 template, and 1 custom menu
+        let bundle = crate::preset::PresetBundle {
+            schema_version: crate::preset::PRESET_SCHEMA_VERSION,
+            app_version: "0.1.0-dev".to_string(),
+            exported_at_unix: 1_700_000_000,
+            win11_classic_menu: Some(true),
+            disabled_rules: vec![
+                crate::preset::PresetDisableRule {
+                    id: "classic_shell:file:demoapp".to_string(),
+                    kind: MenuKind::ClassicShell,
+                    scope: MenuScope::AllFiles,
+                    display_name: "Demo Action".to_string(),
+                    source_app: "DemoApp".to_string(),
+                    clsid: None,
+                    raw_name: "DemoApp".to_string(),
+                },
+                crate::preset::PresetDisableRule {
+                    id: format!("classic_com:file:{clsid}"),
+                    kind: MenuKind::ClassicCom,
+                    scope: MenuScope::AllFiles,
+                    display_name: "DemoCom".to_string(),
+                    source_app: "DemoApp".to_string(),
+                    clsid: Some(clsid.to_string()),
+                    raw_name: "DemoCom".to_string(),
+                },
+                crate::preset::PresetDisableRule {
+                    id: "classic_com:file:{09799afb-ad67-11d1-abcd-00c04fc30936}".to_string(),
+                    kind: MenuKind::ClassicCom,
+                    scope: MenuScope::AllFiles,
+                    display_name: "Open With".to_string(),
+                    source_app: "Windows".to_string(),
+                    clsid: Some("{09799afb-ad67-11d1-abcd-00c04fc30936}".to_string()),
+                    raw_name: "Open With".to_string(),
+                },
+                crate::preset::PresetDisableRule {
+                    id: "classic_shell:file:nonexistent".to_string(),
+                    kind: MenuKind::ClassicShell,
+                    scope: MenuScope::AllFiles,
+                    display_name: "Ghost App".to_string(),
+                    source_app: "Ghost".to_string(),
+                    clsid: None,
+                    raw_name: "nonexistent".to_string(),
+                },
+            ],
+            installed_templates: vec!["open_in_notepad".to_string()],
+            custom_menus: vec![CustomMenuSpec {
+                scope: MenuScope::DesktopBackground,
+                display_name: "Quick Note".to_string(),
+                command: r#"notepad.exe"#.to_string(),
+                icon_location: None,
+                extended_shift_only: false,
+                position: CustomMenuPosition::Top,
+            }],
+        };
+
+        let plan = crate::preset::preview_preset_import(&bundle, &report_before);
+        assert_eq!(plan.win11_style_change, Some(true));
+        assert_eq!(plan.to_disable.len(), 2);
+        assert_eq!(plan.blocked_critical.len(), 1);
+        assert_eq!(plan.skipped_missing.len(), 1);
+        assert_eq!(plan.to_install_templates, vec!["open_in_notepad".to_string()]);
+        assert_eq!(plan.to_create_custom.len(), 1);
+
+        let applied = MutationEngine::new(&mut reg, &mut snaps)
+            .apply_preset_plan(&plan, &report_before, true)
+            .expect("apply preset ok");
+        assert_eq!(applied.affected_count, 5);
+        assert!(reg.key_exists(RegistryHive::Hkcu, WIN11_CLASSIC_INPROC_PATH));
+        assert!(reg.value_exists(RegistryHive::Hkcu, r"Software\Classes\*\shell\DemoApp", "LegacyDisable"));
+        assert!(reg.value_exists(RegistryHive::Hkcu, BLOCKED_EXTENSIONS_PATH, clsid));
+        assert!(!reg.value_exists(
+            RegistryHive::Hkcu,
+            BLOCKED_EXTENSIONS_PATH,
+            "{09799afb-ad67-11d1-abcd-00c04fc30936}"
+        ));
+        assert!(reg.key_exists(
+            RegistryHive::Hkcu,
+            r"Software\Classes\*\shell\frcm_tpl_open_in_notepad"
+        ));
+
+        // Single atomic rollback restores EVERYTHING
+        MutationEngine::new(&mut reg, &mut snaps)
+            .rollback_latest()
+            .expect("atomic rollback ok");
+        assert!(!reg.key_exists(RegistryHive::Hkcu, WIN11_CLASSIC_CLSID_ROOT));
+        assert!(!reg.value_exists(RegistryHive::Hkcu, r"Software\Classes\*\shell\DemoApp", "LegacyDisable"));
+        assert!(!reg.value_exists(RegistryHive::Hkcu, BLOCKED_EXTENSIONS_PATH, clsid));
+        assert!(!reg.key_exists(
+            RegistryHive::Hkcu,
+            r"Software\Classes\*\shell\frcm_tpl_open_in_notepad"
+        ));
+        assert!(reg.subkeys(RegistryHive::Hkcu, r"Software\Classes\DesktopBackground\shell").is_empty());
+
+        // Export preset roundtrip smoke check
+        let exported = crate::preset::export_preset(&report_before, "0.1.0-dev");
+        assert_eq!(exported.schema_version, crate::preset::PRESET_SCHEMA_VERSION);
+        assert_eq!(exported.win11_classic_menu, Some(false));
     }
 }

@@ -108,6 +108,24 @@ pub fn browse_file_dialog(title: &str, filter_pairs: &[(&str, &str)]) -> Option<
     }
 }
 
+/// Opens a native Windows file save dialog (`GetSaveFileNameW`) with `OFN_OVERWRITEPROMPT | OFN_NOCHANGEDIR`.
+pub fn save_file_dialog(
+    title: &str,
+    default_name: &str,
+    default_ext: &str,
+    filter_pairs: &[(&str, &str)],
+) -> Option<String> {
+    #[cfg(windows)]
+    {
+        win_impl::save_file_dialog_impl(title, default_name, default_ext, filter_pairs)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (title, default_name, default_ext, filter_pairs);
+        None
+    }
+}
+
 #[cfg(windows)]
 mod win_impl {
     use super::*;
@@ -121,6 +139,7 @@ mod win_impl {
 
     const INVALID_FILE_ATTRIBUTES: u32 = u32::MAX;
     const FILE_ATTRIBUTE_HIDDEN: u32 = 0x0000_0002;
+    const OFN_OVERWRITEPROMPT: u32 = 0x0000_0002;
     const OFN_PATHMUSTEXIST: u32 = 0x0000_0800;
     const OFN_FILEMUSTEXIST: u32 = 0x0000_1000;
     const OFN_NOCHANGEDIR: u32 = 0x0000_0008;
@@ -161,6 +180,7 @@ mod win_impl {
     #[link(name = "comdlg32")]
     extern "system" {
         fn GetOpenFileNameW(lpofn: *mut OpenFileNameW) -> BOOL;
+        fn GetSaveFileNameW(lpofn: *mut OpenFileNameW) -> BOOL;
     }
 
     // CLSID_ShellLink = {00021401-0000-0000-C000-000000000046}
@@ -409,6 +429,67 @@ mod win_impl {
         };
 
         let ok = unsafe { GetOpenFileNameW(&mut ofn) };
+        if ok != 0 {
+            let len = file_buf
+                .iter()
+                .position(|&u| u == 0)
+                .unwrap_or(file_buf.len());
+            let selected = String::from_utf16_lossy(&file_buf[..len]);
+            (!selected.trim().is_empty()).then_some(selected)
+        } else {
+            None
+        }
+    }
+
+    pub fn save_file_dialog_impl(
+        title: &str,
+        default_name: &str,
+        default_ext: &str,
+        filter_pairs: &[(&str, &str)],
+    ) -> Option<String> {
+        let mut filter_w: Vec<u16> = Vec::new();
+        for (label, pattern) in filter_pairs {
+            filter_w.extend(label.encode_utf16());
+            filter_w.push(0);
+            filter_w.extend(pattern.encode_utf16());
+            filter_w.push(0);
+        }
+        filter_w.push(0);
+
+        let title_w = to_wide(title);
+        let def_ext_w = to_wide(default_ext);
+        let mut file_buf = vec![0u16; 1024];
+        for (i, u) in default_name.encode_utf16().take(file_buf.len() - 1).enumerate() {
+            file_buf[i] = u;
+        }
+
+        let mut ofn = OpenFileNameW {
+            l_struct_size: std::mem::size_of::<OpenFileNameW>() as u32,
+            hwnd_owner: std::ptr::null_mut(),
+            h_instance: std::ptr::null_mut(),
+            lpstr_filter: filter_w.as_ptr(),
+            lpstr_custom_filter: std::ptr::null_mut(),
+            n_max_cust_filter: 0,
+            n_filter_index: 1,
+            lpstr_file: file_buf.as_mut_ptr(),
+            n_max_file: file_buf.len() as u32,
+            lpstr_file_title: std::ptr::null_mut(),
+            n_max_file_title: 0,
+            lpstr_initial_dir: std::ptr::null(),
+            lpstr_title: title_w.as_ptr(),
+            flags: OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR,
+            n_file_offset: 0,
+            n_file_extension: 0,
+            lpstr_def_ext: def_ext_w.as_ptr(),
+            l_cust_data: 0,
+            lpfn_hook: std::ptr::null(),
+            lp_template_name: std::ptr::null(),
+            pv_reserved: std::ptr::null_mut(),
+            dw_reserved: 0,
+            flags_ex: 0,
+        };
+
+        let ok = unsafe { GetSaveFileNameW(&mut ofn) };
         if ok != 0 {
             let len = file_buf
                 .iter()

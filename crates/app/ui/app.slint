@@ -45,6 +45,23 @@ export struct GridRowData {
     c2: MenuItemData,
 }
 
+export struct TemplateItemData {
+    id: string,
+    title: string,
+    description: string,
+    category-label: string,
+    scopes-label: string,
+    state-kind: int,   // 0=NotInstalled, 1=Partial, 2=Installed
+    shift-only: bool,
+}
+
+export struct PresetPreviewRowData {
+    badge: string,
+    badge-kind: int,   // 0=apply(accent), 1=skip(muted), 2=blocked(warning)
+    label: string,
+    detail: string,
+}
+
 component SmallGridCard inherits Rectangle {
     in property <MenuItemData> item;
     in property <bool> selected: false;
@@ -500,6 +517,17 @@ export component AppWindow inherits Window {
     in-out property <int> count-win11: 0;
     in-out property <int> count-new: 0;
     in-out property <int> count-sendto: 0;
+    in-out property <int> count-installed-templates: 0;
+
+    // Phase 5 Templates & Portable Presets Hub state
+    in-out property <int> hub-tab: 0; // 0=Templates, 1=Presets
+    in-out property <[TemplateItemData]> template-items: [];
+    in-out property <string> preset-export-summary: "";
+    in-out property <bool> preset-loaded: false;
+    in-out property <string> preset-source-name: "";
+    in-out property <string> preset-preview-summary: "";
+    in-out property <int> preset-change-count: 0;
+    in-out property <[PresetPreviewRowData]> preset-preview-rows: [];
 
     // Models
     in-out property <[MenuItemData]> flat-items: [];
@@ -597,6 +625,13 @@ export component AppWindow inherits Window {
     callback mcp-apply-port-clicked(string);
     callback mcp-mutation-ready();
     callback open-github-clicked();
+    // Phase 5 Templates & Presets callbacks
+    callback template-action-clicked(string, bool);
+    callback preset-export-clicked();
+    callback preset-copy-json-clicked();
+    callback preset-choose-import-clicked();
+    callback preset-clear-preview-clicked();
+    callback preset-apply-clicked();
 
     VerticalLayout {
         // Integrated Frameless Title & Header Bar (Native WindowMoveArea drag + double-click maximize)
@@ -749,18 +784,6 @@ export component AppWindow inherits Window {
                             }
                         }
 
-                        VerticalLayout {
-                            alignment: center;
-                            ActionButton {
-                                label: I18n.settings-btn;
-                                fit-content: true;
-                                clicked => {
-                                    active-nav = 8;
-                                    root.nav-changed(8);
-                                }
-                            }
-                        }
-
                         // Subtle vertical divider separating app actions and window controls
                         VerticalLayout {
                             alignment: center;
@@ -863,6 +886,13 @@ export component AppWindow inherits Window {
                         Rectangle { height: 4px; }
 
                         NavItem {
+                            label: I18n.nav-templates;
+                            count: count-installed-templates;
+                            show-count: count-installed-templates > 0;
+                            active: active-nav == 9;
+                            clicked => { active-nav = 9; root.nav-changed(9); }
+                        }
+                        NavItem {
                             label: I18n.nav-history;
                             count: snapshot-count;
                             active: active-nav == 7;
@@ -912,14 +942,6 @@ export component AppWindow inherits Window {
                             }
 
                             ActionButton {
-                                label: I18n.view-history-btn;
-                                clicked => {
-                                    active-nav = 7;
-                                    root.nav-changed(7);
-                                }
-                            }
-
-                            ActionButton {
                                 label: I18n.open-backups-btn;
                                 clicked => { root.open-backups-clicked(); }
                             }
@@ -941,7 +963,7 @@ export component AppWindow inherits Window {
                 clip: true;
 
                 // Standard Menu List / Operation History View
-                if active-nav != 8 : Rectangle {
+                if active-nav != 8 && active-nav != 9 : Rectangle {
                     VerticalLayout {
                     // Unified Single-Row Section Toolbar (Title + Filter Pills + Sort Dropdown + Density Switcher)
                     Rectangle {
@@ -1942,6 +1964,467 @@ export component AppWindow inherits Window {
                                                 label: I18n.about-copy-github-btn;
                                                 fit-content: true;
                                                 clicked => { root.copy-path-clicked(root.github-repo-url); }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Phase 5 Practical Templates Library & Portable JSON Presets View (active-nav == 9)
+                if active-nav == 9 : VerticalLayout {
+                    // Hub Header + 2 Sub-Tabs
+                    Rectangle {
+                        height: 52px;
+                        background: Theme.bg-main;
+
+                        HorizontalLayout {
+                            padding-left: 20px;
+                            padding-right: 20px;
+                            spacing: 16px;
+                            alignment: space-between;
+
+                            Text {
+                                text: I18n.hub-title;
+                                font-size: 15.5px;
+                                font-weight: 700;
+                                color: Theme.text-primary;
+                                vertical-alignment: center;
+                            }
+
+                            VerticalLayout {
+                                alignment: center;
+                                Rectangle {
+                                    height: 32px;
+                                    border-radius: 8px;
+                                    border-width: 1px;
+                                    border-color: Theme.border;
+                                    background: Theme.bg-subtle;
+
+                                    HorizontalLayout {
+                                        padding: 3px;
+                                        spacing: 3px;
+                                        for ht_label[hidx] in [
+                                            I18n.hub-tab-templates,
+                                            I18n.hub-tab-presets
+                                        ] : Rectangle {
+                                            border-radius: 6px;
+                                            background: hub-tab == hidx ? Theme.bg-card : (ht-touch.has-hover ? Theme.bg-card-hover : transparent);
+                                            border-width: hub-tab == hidx ? 1px : 0px;
+                                            border-color: Theme.border;
+                                            animate background { duration: Theme.dur-fast; easing: ease-out; }
+                                            HorizontalLayout {
+                                                padding-left: 14px;
+                                                padding-right: 14px;
+                                                Text {
+                                                    text: ht_label;
+                                                    font-size: 12px;
+                                                    font-weight: hub-tab == hidx ? 600 : 400;
+                                                    color: hub-tab == hidx ? Theme.accent : Theme.text-secondary;
+                                                    vertical-alignment: center;
+                                                }
+                                            }
+                                            ht-touch := TouchArea {
+                                                mouse-cursor: pointer;
+                                                clicked => { hub-tab = hidx; }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        Rectangle {
+                            y: parent.height - 1px;
+                            height: 1px;
+                            background: Theme.border;
+                        }
+                    }
+
+                    // Scrollable Full-Width Adaptive Content Body
+                    Flickable {
+                        vertical-stretch: 1;
+                        content-width: self.width;
+                        content-height: hub-content.preferred-height + 36px;
+
+                        hub-content := VerticalLayout {
+                            x: 20px;
+                            y: 18px;
+                            width: max(360px, parent.width - 40px);
+                            spacing: 12px;
+
+                            // === TAB 0: Built-in Practical Template Library ===
+                            if hub-tab == 0 : VerticalLayout {
+                                spacing: 12px;
+
+                                // Intro Banner
+                                Rectangle {
+                                    border-radius: 9px;
+                                    border-width: 1px;
+                                    border-color: Theme.border;
+                                    background: Theme.bg-subtle;
+                                    HorizontalLayout {
+                                        padding: 12px;
+                                        Text {
+                                            text: I18n.tpl-intro;
+                                            font-size: 11.5px;
+                                            color: Theme.text-secondary;
+                                            wrap: word-wrap;
+                                        }
+                                    }
+                                }
+
+                                for tpl in template-items : Rectangle {
+                                    border-radius: 10px;
+                                    border-width: 1px;
+                                    border-color: tpl.state-kind == 2 ? Theme.accent : Theme.border;
+                                    background: Theme.bg-card;
+
+                                    HorizontalLayout {
+                                        padding: 15px;
+                                        spacing: 16px;
+                                        alignment: space-between;
+
+                                        VerticalLayout {
+                                            spacing: 6px;
+                                            horizontal-stretch: 1;
+
+                                            HorizontalLayout {
+                                                spacing: 8px;
+                                                alignment: start;
+
+                                                Text {
+                                                    text: tpl.title;
+                                                    font-size: 13.5px;
+                                                    font-weight: 600;
+                                                    color: Theme.text-primary;
+                                                    vertical-alignment: center;
+                                                }
+
+                                                // Category pill
+                                                Rectangle {
+                                                    height: 20px;
+                                                    border-radius: 5px;
+                                                    background: Theme.badge-bg;
+                                                    HorizontalLayout {
+                                                        padding-left: 7px;
+                                                        padding-right: 7px;
+                                                        Text {
+                                                            text: tpl.category-label;
+                                                            font-size: 10.5px;
+                                                            color: Theme.badge-fg;
+                                                            vertical-alignment: center;
+                                                        }
+                                                    }
+                                                }
+
+                                                // Install state pill
+                                                Rectangle {
+                                                    height: 20px;
+                                                    border-radius: 10px;
+                                                    background: tpl.state-kind == 2 ? Theme.accent-soft : (tpl.state-kind == 1 ? Theme.warning-bg : Theme.bg-subtle);
+                                                    HorizontalLayout {
+                                                        padding-left: 8px;
+                                                        padding-right: 8px;
+                                                        spacing: 5px;
+                                                        if tpl.state-kind == 2 : VerticalLayout {
+                                                            alignment: center;
+                                                            Rectangle {
+                                                                width: 6px;
+                                                                height: 6px;
+                                                                border-radius: 3px;
+                                                                background: #22C55E;
+                                                            }
+                                                        }
+                                                        Text {
+                                                            text: tpl.state-kind == 2 ? I18n.tpl-state-installed : (tpl.state-kind == 1 ? I18n.tpl-state-partial : I18n.tpl-state-none);
+                                                            font-size: 10.5px;
+                                                            font-weight: 600;
+                                                            color: tpl.state-kind == 2 ? Theme.accent : (tpl.state-kind == 1 ? Theme.warning-fg : Theme.text-muted);
+                                                            vertical-alignment: center;
+                                                        }
+                                                    }
+                                                }
+
+                                                if tpl.shift-only : Rectangle {
+                                                    height: 20px;
+                                                    border-radius: 5px;
+                                                    background: Theme.warning-bg;
+                                                    HorizontalLayout {
+                                                        padding-left: 7px;
+                                                        padding-right: 7px;
+                                                        Text {
+                                                            text: I18n.tpl-shift-badge;
+                                                            font-size: 10.5px;
+                                                            color: Theme.warning-fg;
+                                                            vertical-alignment: center;
+                                                        }
+                                                    }
+                                                }
+                                            }
+
+                                            Text {
+                                                text: tpl.description;
+                                                font-size: 11.5px;
+                                                color: Theme.text-secondary;
+                                                wrap: word-wrap;
+                                            }
+
+                                            Text {
+                                                text: tpl.scopes-label;
+                                                font-size: 11px;
+                                                color: Theme.text-muted;
+                                            }
+                                        }
+
+                                        VerticalLayout {
+                                            alignment: center;
+                                            horizontal-stretch: 0;
+                                            ActionButton {
+                                                label: tpl.state-kind == 2 ? I18n.tpl-uninstall-btn : I18n.tpl-install-btn;
+                                                primary: tpl.state-kind != 2;
+                                                fit-content: true;
+                                                clicked => { root.template-action-clicked(tpl.id, tpl.state-kind != 2); }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            // === TAB 1: Portable JSON Preset Export & Import with Diff Preview ===
+                            if hub-tab == 1 : VerticalLayout {
+                                spacing: 14px;
+
+                                // Export Card
+                                Rectangle {
+                                    border-radius: 10px;
+                                    border-width: 1px;
+                                    border-color: Theme.border;
+                                    background: Theme.bg-card;
+
+                                    VerticalLayout {
+                                        padding: 16px;
+                                        spacing: 12px;
+
+                                        HorizontalLayout {
+                                            spacing: 16px;
+                                            alignment: space-between;
+
+                                            VerticalLayout {
+                                                spacing: 4px;
+                                                horizontal-stretch: 1;
+                                                Text {
+                                                    text: I18n.preset-export-title;
+                                                    font-size: 13.5px;
+                                                    font-weight: 600;
+                                                    color: Theme.text-primary;
+                                                }
+                                                Text {
+                                                    text: I18n.preset-export-desc;
+                                                    font-size: 11.5px;
+                                                    color: Theme.text-secondary;
+                                                    wrap: word-wrap;
+                                                }
+                                            }
+
+                                            VerticalLayout {
+                                                alignment: center;
+                                                horizontal-stretch: 0;
+                                                HorizontalLayout {
+                                                    spacing: 8px;
+                                                    ActionButton {
+                                                        label: I18n.preset-copy-json-btn;
+                                                        fit-content: true;
+                                                        clicked => { root.preset-copy-json-clicked(); }
+                                                    }
+                                                    ActionButton {
+                                                        label: I18n.preset-export-btn;
+                                                        primary: true;
+                                                        fit-content: true;
+                                                        clicked => { root.preset-export-clicked(); }
+                                                    }
+                                                }
+                                            }
+                                        }
+
+                                        Rectangle {
+                                            border-radius: 6px;
+                                            border-width: 1px;
+                                            border-color: Theme.border;
+                                            background: Theme.bg-subtle;
+                                            HorizontalLayout {
+                                                padding: 10px;
+                                                Text {
+                                                    text: preset-export-summary;
+                                                    font-size: 11.5px;
+                                                    color: Theme.text-secondary;
+                                                    wrap: word-wrap;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+
+                                // Import & Diff Preview Card
+                                Rectangle {
+                                    border-radius: 10px;
+                                    border-width: 1px;
+                                    border-color: Theme.border;
+                                    background: Theme.bg-card;
+
+                                    VerticalLayout {
+                                        padding: 16px;
+                                        spacing: 12px;
+
+                                        HorizontalLayout {
+                                            spacing: 16px;
+                                            alignment: space-between;
+
+                                            VerticalLayout {
+                                                spacing: 4px;
+                                                horizontal-stretch: 1;
+                                                Text {
+                                                    text: I18n.preset-import-title;
+                                                    font-size: 13.5px;
+                                                    font-weight: 600;
+                                                    color: Theme.text-primary;
+                                                }
+                                                Text {
+                                                    text: I18n.preset-import-desc;
+                                                    font-size: 11.5px;
+                                                    color: Theme.text-secondary;
+                                                    wrap: word-wrap;
+                                                }
+                                            }
+
+                                            VerticalLayout {
+                                                alignment: center;
+                                                horizontal-stretch: 0;
+                                                ActionButton {
+                                                    label: I18n.preset-choose-btn;
+                                                    primary: !preset-loaded;
+                                                    fit-content: true;
+                                                    clicked => { root.preset-choose-import-clicked(); }
+                                                }
+                                            }
+                                        }
+
+                                        if !preset-loaded : Rectangle {
+                                            border-radius: 7px;
+                                            border-width: 1px;
+                                            border-color: Theme.border;
+                                            background: Theme.bg-subtle;
+                                            HorizontalLayout {
+                                                padding: 14px;
+                                                Text {
+                                                    text: I18n.preset-empty-hint;
+                                                    font-size: 11.5px;
+                                                    color: Theme.text-muted;
+                                                    wrap: word-wrap;
+                                                }
+                                            }
+                                        }
+
+                                        if preset-loaded : VerticalLayout {
+                                            spacing: 10px;
+
+                                            Rectangle {
+                                                border-radius: 7px;
+                                                border-width: 1px;
+                                                border-color: preset-change-count > 0 ? Theme.accent : Theme.border;
+                                                background: Theme.bg-subtle;
+                                                VerticalLayout {
+                                                    padding: 11px;
+                                                    spacing: 4px;
+                                                    Text {
+                                                        text: preset-source-name;
+                                                        font-size: 12px;
+                                                        font-weight: 600;
+                                                        color: Theme.text-primary;
+                                                        wrap: word-wrap;
+                                                    }
+                                                    Text {
+                                                        text: preset-preview-summary;
+                                                        font-size: 11.5px;
+                                                        color: Theme.text-secondary;
+                                                        wrap: word-wrap;
+                                                    }
+                                                }
+                                            }
+
+                                            for row in preset-preview-rows : Rectangle {
+                                                border-radius: 7px;
+                                                border-width: 1px;
+                                                border-color: Theme.border-subtle;
+                                                background: Theme.bg-subtle;
+
+                                                HorizontalLayout {
+                                                    padding-left: 10px;
+                                                    padding-right: 10px;
+                                                    padding-top: 8px;
+                                                    padding-bottom: 8px;
+                                                    spacing: 10px;
+
+                                                    VerticalLayout {
+                                                        alignment: center;
+                                                        horizontal-stretch: 0;
+                                                        Rectangle {
+                                                            height: 20px;
+                                                            border-radius: 5px;
+                                                            background: row.badge-kind == 0 ? Theme.accent-soft : (row.badge-kind == 2 ? Theme.warning-bg : Theme.badge-bg);
+                                                            HorizontalLayout {
+                                                                padding-left: 7px;
+                                                                padding-right: 7px;
+                                                                Text {
+                                                                    text: row.badge;
+                                                                    font-size: 10.5px;
+                                                                    font-weight: 600;
+                                                                    color: row.badge-kind == 0 ? Theme.accent : (row.badge-kind == 2 ? Theme.warning-fg : Theme.text-muted);
+                                                                    vertical-alignment: center;
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+
+                                                    VerticalLayout {
+                                                        spacing: 2px;
+                                                        horizontal-stretch: 1;
+                                                        Text {
+                                                            text: row.label;
+                                                            font-size: 12px;
+                                                            font-weight: 600;
+                                                            color: Theme.text-primary;
+                                                            overflow: elide;
+                                                        }
+                                                        Text {
+                                                            text: row.detail;
+                                                            font-size: 11px;
+                                                            color: Theme.text-secondary;
+                                                            wrap: word-wrap;
+                                                        }
+                                                    }
+                                                }
+                                            }
+
+                                            HorizontalLayout {
+                                                spacing: 10px;
+                                                alignment: end;
+                                                ActionButton {
+                                                    label: I18n.preset-clear-btn;
+                                                    fit-content: true;
+                                                    clicked => { root.preset-clear-preview-clicked(); }
+                                                }
+                                                ActionButton {
+                                                    label: preset-change-count > 0
+                                                        ? (I18n.preset-apply-btn + " (" + preset-change-count + ")")
+                                                        : I18n.preset-no-changes;
+                                                    primary: preset-change-count > 0;
+                                                    disabled: preset-change-count == 0;
+                                                    fit-content: true;
+                                                    clicked => { root.preset-apply-clicked(); }
+                                                }
                                             }
                                         }
                                     }
