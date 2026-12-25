@@ -26,7 +26,7 @@
 ### 项目文档与进度
 
 - [项目开发总档.md](项目开发总档.md)：当前阶段进度与里程碑台账
-- [决策文档.md](决策文档.md)：产品定位、技术选型与架构决策记录
+- [docs/决策文档.md](docs/决策文档.md)：产品定位、技术选型与架构决策记录
 - [docs/项目规划.md](docs/项目规划.md)：总体架构、安全机制、阶段划分与验收标准
 
 > 当前状态：**已完成架构规划与建仓，即将进入阶段 1（Rust 扫描引擎与工程基座开发）。**
@@ -49,7 +49,7 @@
 
 ### Roadmap & Docs
 
-See [项目开发总档.md](项目开发总档.md), [决策文档.md](决策文档.md), and [docs/项目规划.md](docs/项目规划.md) for architecture details and phase milestones.
+See [项目开发总档.md](项目开发总档.md), [docs/决策文档.md](docs/决策文档.md), and [docs/项目规划.md](docs/项目规划.md) for architecture details and phase milestones.
 
 ---
 
