@@ -41,12 +41,13 @@ component SmallGridCard inherits Rectangle {
     callback clicked(string);
     callback toggled(string);
 
-    height: 112px;
+    height: 108px;
     border-radius: 10px;
     border-width: 1px;
     border-color: selected ? Theme.border-selected : (card-touch.has-hover ? Theme.accent : Theme.border);
     background: selected ? Theme.bg-card-selected : (card-touch.has-hover ? Theme.bg-card-hover : Theme.bg-card);
     opacity: item.enabled ? 1.0 : 0.66;
+    clip: true;
 
     animate background { duration: Theme.dur-fast; easing: ease-out; }
     animate border-color { duration: Theme.dur-fast; easing: ease-out; }
@@ -57,110 +58,118 @@ component SmallGridCard inherits Rectangle {
         clicked => { root.clicked(item.id); }
     }
 
-    VerticalLayout {
-        padding: 12px;
-        spacing: 8px;
-        alignment: space-between;
+    // Top-left icon badge (fixed position)
+    Rectangle {
+        x: 12px;
+        y: 14px;
+        width: 30px;
+        height: 30px;
+        border-radius: 7px;
+        background: item.badge-color;
+        Text {
+            text: item.badge-text;
+            color: #FFFFFF;
+            font-size: 11px;
+            font-weight: 700;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+    }
 
-        // Top row: Icon + Title on left, Corner Toggle Switch on top-right
+    // Top-middle title & source (explicit clipped width so long titles never shift layout or overlap switch)
+    Rectangle {
+        x: 50px;
+        y: 12px;
+        width: max(0px, parent.width - 102px);
+        height: 36px;
+        clip: true;
+
+        Text {
+            x: 0px;
+            y: 0px;
+            width: parent.width;
+            text: item.display-name;
+            color: Theme.text-primary;
+            font-size: 13px;
+            font-weight: 600;
+            overflow: elide;
+        }
+        Text {
+            x: 0px;
+            y: 19px;
+            width: parent.width;
+            text: item.source-app;
+            color: Theme.text-secondary;
+            font-size: 11px;
+            overflow: elide;
+        }
+    }
+
+    // Top-right corner toggle switch (strictly anchored to corner)
+    ToggleSwitch {
+        x: parent.width - self.width - 12px;
+        y: 14px;
+        checked: item.enabled;
+        disabled: !item.can-toggle || item.is-protected;
+        compact: true;
+        toggled => { root.toggled(item.id); }
+    }
+
+    // Bottom metadata bar (left badges + right scope label)
+    Rectangle {
+        x: 12px;
+        y: parent.height - 32px;
+        width: max(0px, parent.width - 24px);
+        height: 22px;
+
         HorizontalLayout {
-            spacing: 8px;
-            alignment: space-between;
+            spacing: 5px;
+            alignment: start;
 
-            HorizontalLayout {
-                spacing: 8px;
-                horizontal-stretch: 1;
-
-                Rectangle {
-                    width: 28px;
-                    height: 28px;
-                    border-radius: 7px;
-                    background: item.badge-color;
+            Rectangle {
+                height: 20px;
+                border-radius: 5px;
+                background: item.is-dead ? Theme.danger-soft : Theme.badge-bg;
+                HorizontalLayout {
+                    padding-left: 7px;
+                    padding-right: 7px;
                     Text {
-                        text: item.badge-text;
-                        color: #FFFFFF;
-                        font-size: 11px;
-                        font-weight: 700;
-                        horizontal-alignment: center;
+                        text: item.kind-label;
+                        font-size: 10.5px;
+                        color: item.is-dead ? Theme.danger : Theme.badge-fg;
                         vertical-alignment: center;
                     }
                 }
-
-                VerticalLayout {
-                    horizontal-stretch: 1;
-                    alignment: center;
-                    spacing: 2px;
-                    Text {
-                        text: item.display-name;
-                        color: Theme.text-primary;
-                        font-size: 13px;
-                        font-weight: 600;
-                        overflow: elide;
-                    }
-                    Text {
-                        text: item.source-app;
-                        color: Theme.text-secondary;
-                        font-size: 11px;
-                        overflow: elide;
-                    }
-                }
             }
 
-            ToggleSwitch {
-                checked: item.enabled;
-                disabled: !item.can-toggle || item.is-protected;
-                compact: true;
-                toggled => { root.toggled(item.id); }
+            if item.is-protected : Rectangle {
+                height: 20px;
+                border-radius: 5px;
+                background: Theme.warning-bg;
+                HorizontalLayout {
+                    padding-left: 7px;
+                    padding-right: 7px;
+                    Text {
+                        text: I18n.filter-protected;
+                        font-size: 10.5px;
+                        color: Theme.warning-fg;
+                        vertical-alignment: center;
+                    }
+                }
             }
         }
 
-        // Bottom metadata tags
-        HorizontalLayout {
-            spacing: 6px;
-            alignment: space-between;
-
-            HorizontalLayout {
-                spacing: 5px;
-                Rectangle {
-                    height: 20px;
-                    border-radius: 5px;
-                    background: item.is-dead ? Theme.danger-soft : Theme.badge-bg;
-                    HorizontalLayout {
-                        padding-left: 7px;
-                        padding-right: 7px;
-                        Text {
-                            text: item.kind-label;
-                            font-size: 10.5px;
-                            color: item.is-dead ? Theme.danger : Theme.badge-fg;
-                            vertical-alignment: center;
-                        }
-                    }
-                }
-
-                if item.is-protected : Rectangle {
-                    height: 20px;
-                    border-radius: 5px;
-                    background: Theme.warning-bg;
-                    HorizontalLayout {
-                        padding-left: 7px;
-                        padding-right: 7px;
-                        Text {
-                            text: I18n.filter-protected;
-                            font-size: 10.5px;
-                            color: Theme.warning-fg;
-                            vertical-alignment: center;
-                        }
-                    }
-                }
-            }
-
-            Text {
-                text: item.scope-label;
-                font-size: 11px;
-                color: Theme.text-muted;
-                vertical-alignment: center;
-                overflow: elide;
-            }
+        Text {
+            x: parent.width - self.width;
+            y: 0px;
+            height: 20px;
+            max-width: 96px;
+            text: item.scope-label;
+            font-size: 11px;
+            color: Theme.text-muted;
+            vertical-alignment: center;
+            horizontal-alignment: right;
+            overflow: elide;
         }
     }
 }
@@ -300,9 +309,24 @@ component CompactListRow inherits Rectangle {
     callback clicked(string);
     callback toggled(string);
 
-    height: 38px;
+    // Fixed column widths shared identically with the table header for pixel-exact alignment
+    property <length> pad-l: 16px;
+    property <length> pad-r: 16px;
+    property <length> gap: 12px;
+    property <length> col-toggle-w: 44px;
+    property <length> col-type-w: 102px;
+    property <length> col-scope-w: 112px;
+    property <length> col-source-w: 168px;
+    property <length> col-toggle-x: self.width - pad-r - col-toggle-w;
+    property <length> col-type-x: col-toggle-x - gap - col-type-w;
+    property <length> col-scope-x: col-type-x - gap - col-scope-w;
+    property <length> col-source-x: col-scope-x - gap - col-source-w;
+    property <length> col-name-w: max(80px, col-source-x - gap - pad-l);
+
+    height: 40px;
     background: selected ? Theme.bg-card-selected : (compact-touch.has-hover ? Theme.bg-card-hover : Theme.bg-card);
     opacity: item.enabled ? 1.0 : 0.62;
+    clip: true;
 
     animate background { duration: Theme.dur-fast; easing: ease-out; }
     animate opacity { duration: Theme.dur-normal; easing: ease-out; }
@@ -312,104 +336,98 @@ component CompactListRow inherits Rectangle {
         clicked => { root.clicked(item.id); }
     }
 
-    HorizontalLayout {
-        padding-left: 14px;
-        padding-right: 14px;
-        spacing: 10px;
-
-        // Name & Source
-        HorizontalLayout {
-            horizontal-stretch: 5;
-            spacing: 8px;
-
-            Rectangle {
-                width: 22px;
-                height: 22px;
-                y: (parent.height - self.height) / 2;
-                border-radius: 5px;
-                background: item.badge-color;
-                Text {
-                    text: item.badge-text;
-                    color: #FFFFFF;
-                    font-size: 9.5px;
-                    font-weight: 700;
-                    horizontal-alignment: center;
-                    vertical-alignment: center;
-                }
-            }
-
-            Text {
-                text: item.display-name;
-                color: Theme.text-primary;
-                font-size: 12.5px;
-                font-weight: 500;
-                vertical-alignment: center;
-                overflow: elide;
-                horizontal-stretch: 2;
-            }
-
-            Text {
-                text: item.source-app;
-                color: Theme.text-muted;
-                font-size: 11.5px;
-                vertical-alignment: center;
-                overflow: elide;
-                horizontal-stretch: 1;
-            }
-        }
-
-        // Scope
+    // Column 1: Icon + Menu Name
+    Rectangle {
+        x: pad-l;
+        y: (parent.height - self.height) / 2;
+        width: 22px;
+        height: 22px;
+        border-radius: 5px;
+        background: item.badge-color;
         Text {
-            horizontal-stretch: 2;
-            text: item.scope-label;
-            color: Theme.text-secondary;
-            font-size: 11.5px;
+            text: item.badge-text;
+            color: #FFFFFF;
+            font-size: 9.5px;
+            font-weight: 700;
+            horizontal-alignment: center;
             vertical-alignment: center;
-            overflow: elide;
         }
+    }
 
-        // Type badge
-        HorizontalLayout {
-            horizontal-stretch: 2;
-            alignment: start;
-            VerticalLayout {
-                alignment: center;
-                Rectangle {
-                    height: 20px;
-                    border-radius: 4px;
-                    background: item.is-dead ? Theme.danger-soft : Theme.badge-bg;
-                    HorizontalLayout {
-                        padding-left: 6px;
-                        padding-right: 6px;
-                        Text {
-                            text: item.kind-label;
-                            font-size: 10.5px;
-                            color: item.is-dead ? Theme.danger : Theme.badge-fg;
-                            vertical-alignment: center;
-                        }
-                    }
-                }
-            }
-        }
+    Text {
+        x: pad-l + 30px;
+        y: 0px;
+        width: max(40px, col-name-w - 30px);
+        height: parent.height;
+        text: item.display-name;
+        color: Theme.text-primary;
+        font-size: 12.5px;
+        font-weight: 500;
+        vertical-alignment: center;
+        overflow: elide;
+    }
 
-        // Toggle
+    // Column 2: Source App
+    Text {
+        x: col-source-x;
+        y: 0px;
+        width: col-source-w;
+        height: parent.height;
+        text: item.source-app;
+        color: Theme.text-secondary;
+        font-size: 11.5px;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+
+    // Column 3: Scope
+    Text {
+        x: col-scope-x;
+        y: 0px;
+        width: col-scope-w;
+        height: parent.height;
+        text: item.scope-label;
+        color: Theme.text-muted;
+        font-size: 11.5px;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+
+    // Column 4: Kind Badge (left-aligned to column start)
+    Rectangle {
+        x: col-type-x;
+        y: (parent.height - self.height) / 2;
+        height: 20px;
+        max-width: col-type-w;
+        border-radius: 4px;
+        background: item.is-dead ? Theme.danger-soft : (item.is-protected ? Theme.warning-bg : Theme.badge-bg);
         HorizontalLayout {
-            width: 48px;
-            alignment: end;
-            VerticalLayout {
-                alignment: center;
-                ToggleSwitch {
-                    checked: item.enabled;
-                    disabled: !item.can-toggle || item.is-protected;
-                    compact: true;
-                    toggled => { root.toggled(item.id); }
-                }
+            padding-left: 7px;
+            padding-right: 7px;
+            Text {
+                text: item.kind-label;
+                font-size: 10.5px;
+                color: item.is-dead ? Theme.danger : (item.is-protected ? Theme.warning-fg : Theme.badge-fg);
+                vertical-alignment: center;
+                overflow: elide;
             }
         }
     }
 
+    // Column 5: Toggle Switch (right-aligned)
+    ToggleSwitch {
+        x: col-toggle-x + (col-toggle-w - self.width);
+        y: (parent.height - self.height) / 2;
+        checked: item.enabled;
+        disabled: !item.can-toggle || item.is-protected;
+        compact: true;
+        toggled => { root.toggled(item.id); }
+    }
+
     Rectangle {
+        x: 0px;
         y: parent.height - 1px;
+        width: parent.width;
         height: 1px;
         background: Theme.border-subtle;
     }
@@ -915,18 +933,20 @@ export component AppWindow inherits Window {
                         }
                     }
 
-                    // Mode 0: Multi-column Small Cards Grid (2-3 cols adaptive, corner switch)
+                    // Mode 0: Multi-column Small Cards Grid (pixel-aligned 2-3 cols adaptive, corner switch)
                     if filtered-count > 0 && density-mode == 0 : ListView {
                         vertical-stretch: 1;
-                        for row in grid-rows : HorizontalLayout {
-                            padding-left: 16px;
-                            padding-right: 16px;
-                            padding-top: 5px;
-                            padding-bottom: 5px;
-                            spacing: 10px;
+                        for row in grid-rows : Rectangle {
+                            height: 118px;
+                            property <length> pad-l: 16px;
+                            property <length> pad-r: 16px;
+                            property <length> gap: 10px;
+                            property <length> card-w: max(180px, (self.width - pad-l - pad-r - (row.cols - 1) * gap) / row.cols);
 
                             SmallGridCard {
-                                horizontal-stretch: 1;
+                                x: pad-l;
+                                y: 5px;
+                                width: card-w;
                                 item: row.c0;
                                 selected: drawer-open && selected-id == row.c0.id;
                                 clicked(id) => { root.item-selected(id); }
@@ -934,25 +954,23 @@ export component AppWindow inherits Window {
                             }
 
                             if row.has-c1 : SmallGridCard {
-                                horizontal-stretch: 1;
+                                x: pad-l + card-w + gap;
+                                y: 5px;
+                                width: card-w;
                                 item: row.c1;
                                 selected: drawer-open && selected-id == row.c1.id;
                                 clicked(id) => { root.item-selected(id); }
                                 toggled(id) => { root.item-toggled(id); }
                             }
-                            if !row.has-c1 : Rectangle {
-                                horizontal-stretch: 1;
-                            }
 
                             if row.cols >= 3 && row.has-c2 : SmallGridCard {
-                                horizontal-stretch: 1;
+                                x: pad-l + 2 * (card-w + gap);
+                                y: 5px;
+                                width: card-w;
                                 item: row.c2;
                                 selected: drawer-open && selected-id == row.c2.id;
                                 clicked(id) => { root.item-selected(id); }
                                 toggled(id) => { root.item-toggled(id); }
-                            }
-                            if row.cols >= 3 && !row.has-c2 : Rectangle {
-                                horizontal-stretch: 1;
                             }
                         }
                     }
@@ -960,14 +978,12 @@ export component AppWindow inherits Window {
                     // Mode 1: Spacious Single-Column Fluent Cards
                     if filtered-count > 0 && density-mode == 1 : ListView {
                         vertical-stretch: 1;
-                        for item in flat-items : HorizontalLayout {
-                            padding-left: 16px;
-                            padding-right: 16px;
-                            padding-top: 4px;
-                            padding-bottom: 4px;
-
+                        for item in flat-items : Rectangle {
+                            height: 76px;
                             SpaciousCardRow {
-                                horizontal-stretch: 1;
+                                x: 16px;
+                                y: 4px;
+                                width: max(300px, parent.width - 38px);
                                 item: item;
                                 selected: drawer-open && selected-id == item.id;
                                 clicked(id) => { root.item-selected(id); }
@@ -976,59 +992,93 @@ export component AppWindow inherits Window {
                         }
                     }
 
-                    // Mode 2: High-Density Compact Table List
+                    // Mode 2: High-Density Compact Table List (exact shared column geometry)
                     if filtered-count > 0 && density-mode == 2 : VerticalLayout {
                         vertical-stretch: 1;
 
                         Rectangle {
-                            height: 30px;
+                            height: 32px;
                             background: Theme.bg-subtle;
-                            HorizontalLayout {
-                                padding-left: 14px;
-                                padding-right: 14px;
-                                spacing: 10px;
-                                Text {
-                                    horizontal-stretch: 5;
-                                    text: I18n.col-name;
-                                    font-size: 11px;
-                                    font-weight: 600;
-                                    color: Theme.text-muted;
-                                    vertical-alignment: center;
-                                }
-                                Text {
-                                    horizontal-stretch: 2;
-                                    text: I18n.col-scope;
-                                    font-size: 11px;
-                                    font-weight: 600;
-                                    color: Theme.text-muted;
-                                    vertical-alignment: center;
-                                }
-                                Text {
-                                    horizontal-stretch: 2;
-                                    text: I18n.col-type;
-                                    font-size: 11px;
-                                    font-weight: 600;
-                                    color: Theme.text-muted;
-                                    vertical-alignment: center;
-                                }
-                                Text {
-                                    width: 48px;
-                                    text: I18n.col-status;
-                                    font-size: 11px;
-                                    font-weight: 600;
-                                    color: Theme.text-muted;
-                                    horizontal-alignment: right;
-                                    vertical-alignment: center;
-                                }
+                            property <length> row-w: compact-list.visible-width > 100px ? compact-list.visible-width : self.width;
+                            property <length> pad-l: 16px;
+                            property <length> pad-r: 16px;
+                            property <length> gap: 12px;
+                            property <length> col-toggle-w: 44px;
+                            property <length> col-type-w: 102px;
+                            property <length> col-scope-w: 112px;
+                            property <length> col-source-w: 168px;
+                            property <length> col-toggle-x: row-w - pad-r - col-toggle-w;
+                            property <length> col-type-x: col-toggle-x - gap - col-type-w;
+                            property <length> col-scope-x: col-type-x - gap - col-scope-w;
+                            property <length> col-source-x: col-scope-x - gap - col-source-w;
+                            property <length> col-name-w: max(80px, col-source-x - gap - pad-l);
+
+                            Text {
+                                x: pad-l;
+                                y: 0px;
+                                width: col-name-w;
+                                height: parent.height;
+                                text: I18n.col-name;
+                                font-size: 11px;
+                                font-weight: 600;
+                                color: Theme.text-muted;
+                                vertical-alignment: center;
+                            }
+                            Text {
+                                x: col-source-x;
+                                y: 0px;
+                                width: col-source-w;
+                                height: parent.height;
+                                text: I18n.col-source;
+                                font-size: 11px;
+                                font-weight: 600;
+                                color: Theme.text-muted;
+                                vertical-alignment: center;
+                            }
+                            Text {
+                                x: col-scope-x;
+                                y: 0px;
+                                width: col-scope-w;
+                                height: parent.height;
+                                text: I18n.col-scope;
+                                font-size: 11px;
+                                font-weight: 600;
+                                color: Theme.text-muted;
+                                vertical-alignment: center;
+                            }
+                            Text {
+                                x: col-type-x;
+                                y: 0px;
+                                width: col-type-w;
+                                height: parent.height;
+                                text: I18n.col-type;
+                                font-size: 11px;
+                                font-weight: 600;
+                                color: Theme.text-muted;
+                                vertical-alignment: center;
+                            }
+                            Text {
+                                x: col-toggle-x;
+                                y: 0px;
+                                width: col-toggle-w;
+                                height: parent.height;
+                                text: I18n.col-status;
+                                font-size: 11px;
+                                font-weight: 600;
+                                color: Theme.text-muted;
+                                horizontal-alignment: right;
+                                vertical-alignment: center;
                             }
                             Rectangle {
+                                x: 0px;
                                 y: parent.height - 1px;
+                                width: parent.width;
                                 height: 1px;
                                 background: Theme.border;
                             }
                         }
 
-                        ListView {
+                        compact-list := ListView {
                             vertical-stretch: 1;
                             for item in flat-items : CompactListRow {
                                 item: item;
