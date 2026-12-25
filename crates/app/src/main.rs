@@ -4,8 +4,8 @@ mod ui_state;
 
 use frcm_core::{
     resolve_portable_data_dir, AppConfig, ContextMenuScanner, DensityMode, FileSnapshotStore,
-    LanguagePreference, MenuEntry, MenuKind, MutationEngine, ProtectionLevel, ScanReport,
-    SnapshotRecord, SnapshotStore, SortMode, ThemePreference,
+    ItemStatus, LanguagePreference, MenuEntry, MenuKind, MutationEngine, MutationOutcome,
+    ProtectionLevel, ScanReport, SnapshotRecord, SnapshotStore, SortMode, ThemePreference,
 };
 use frcm_win_backend::{
     collect_probe_targets, copy_text_to_clipboard, detect_windows_dark_theme,
@@ -16,12 +16,12 @@ use frcm_win_backend::{
 };
 use slint::{Color, ComponentHandle, Model, ModelRc, SharedString, VecModel};
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::rc::Rc;
-use std::sync::{Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex};
 use ui_state::{
     badge_initials_from_text, badge_rgb, effective_display_name, filter_entries, filter_history,
     kind_label, scope_label, status_label, NavCategory, QuickFilter,
@@ -463,6 +463,113 @@ impl Controller {
     }
 }
 
+enum WorkerJob {
+    ToggleEntry {
+        entry: Box<MenuEntry>,
+        target_enable: bool,
+    },
+    RollbackSnapshot {
+        snapshot_id: String,
+    },
+}
+
+enum WorkerResult {
+    ToggleDone {
+        display_name: String,
+        result: Result<MutationOutcome, String>,
+        snapshots: Option<Vec<SnapshotRecord>>,
+        fallback_report: Option<ScanReport>,
+    },
+    RollbackDone {
+        result: Result<SnapshotRecord, String>,
+        snapshots: Vec<SnapshotRecord>,
+        report: ScanReport,
+    },
+}
+
+/// Spawns a single FIFO background worker thread so registry writes, snapshot I/O,
+/// `SHChangeNotify`, and rescans never block Slint's UI render/animation frames.
+fn spawn_mutation_worker(
+    backups_dir: PathBuf,
+    results: Arc<Mutex<VecDeque<WorkerResult>>>,
+    ui_weak: slint::Weak<AppWindow>,
+) -> mpsc::Sender<WorkerJob> {
+    let (tx, rx) = mpsc::channel::<WorkerJob>();
+    std::thread::spawn(move || {
+        while let Ok(job) = rx.recv() {
+            let outcome = match job {
+                WorkerJob::ToggleEntry {
+                    entry,
+                    target_enable,
+                } => {
+                    let mut store = WinRegistryStore::new();
+                    let mut snaps = FileSnapshotStore::new(backups_dir.clone());
+                    let mut engine = MutationEngine::new(&mut store, &mut snaps);
+                    let res = if target_enable {
+                        engine.enable_entry(&entry)
+                    } else {
+                        engine.disable_entry(&entry)
+                    };
+                    match res {
+                        Ok(out) => {
+                            notify_shell_assoc_changed();
+                            let list = FileSnapshotStore::new(backups_dir.clone())
+                                .list()
+                                .unwrap_or_default();
+                            WorkerResult::ToggleDone {
+                                display_name: entry.display_name,
+                                result: Ok(out),
+                                snapshots: Some(list),
+                                fallback_report: None,
+                            }
+                        }
+                        Err(err) => {
+                            let reg = WinRegistryView::new();
+                            let env = WinSystemEnv::new();
+                            let report = ContextMenuScanner::new(&reg, &env).scan_all();
+                            WorkerResult::ToggleDone {
+                                display_name: entry.display_name,
+                                result: Err(err.to_string()),
+                                snapshots: None,
+                                fallback_report: Some(report),
+                            }
+                        }
+                    }
+                }
+                WorkerJob::RollbackSnapshot { snapshot_id } => {
+                    let mut store = WinRegistryStore::new();
+                    let mut snaps = FileSnapshotStore::new(backups_dir.clone());
+                    let res = MutationEngine::new(&mut store, &mut snaps)
+                        .rollback_snapshot(&snapshot_id)
+                        .map_err(|e| e.to_string());
+                    if res.is_ok() {
+                        notify_shell_assoc_changed();
+                    }
+                    let reg = WinRegistryView::new();
+                    let env = WinSystemEnv::new();
+                    let report = ContextMenuScanner::new(&reg, &env).scan_all();
+                    let list = FileSnapshotStore::new(backups_dir.clone())
+                        .list()
+                        .unwrap_or_default();
+                    WorkerResult::RollbackDone {
+                        result: res,
+                        snapshots: list,
+                        report,
+                    }
+                }
+            };
+
+            if let Ok(mut queue) = results.lock() {
+                queue.push_back(outcome);
+            }
+            let _ = ui_weak.upgrade_in_event_loop(|ui| {
+                ui.invoke_worker_result_ready();
+            });
+        }
+    });
+    tx
+}
+
 /// Runs the isolated child-process COM title prober without initializing Slint UI.
 fn run_internal_title_probe_worker() {
     let mut input = String::new();
@@ -568,6 +675,98 @@ fn main() {
                 c.probed_titles.extend(map);
                 if let Some(ui) = ui_weak.upgrade() {
                     c.sync_ui(&ui);
+                }
+            }
+        });
+    }
+
+    // Background FIFO worker for zero-jank optimistic toggle & rollback animations
+    let worker_results: Arc<Mutex<VecDeque<WorkerResult>>> =
+        Arc::new(Mutex::new(VecDeque::new()));
+    let worker_tx = spawn_mutation_worker(
+        ctrl.borrow().backups_dir.clone(),
+        Arc::clone(&worker_results),
+        ui.as_weak(),
+    );
+    {
+        let ctrl = Rc::clone(&ctrl);
+        let results = Arc::clone(&worker_results);
+        let ui_weak = ui.as_weak();
+        ui.on_worker_result_ready(move || {
+            let drained: Vec<WorkerResult> = results
+                .lock()
+                .map(|mut q| q.drain(..).collect())
+                .unwrap_or_default();
+            if drained.is_empty() {
+                return;
+            }
+            let Some(ui) = ui_weak.upgrade() else {
+                return;
+            };
+            let mut c = ctrl.borrow_mut();
+            for item in drained {
+                match item {
+                    WorkerResult::ToggleDone {
+                        display_name,
+                        result,
+                        snapshots,
+                        fallback_report,
+                    } => match result {
+                        Ok(out) => {
+                            if let Some(list) = snapshots {
+                                c.snapshots_cache = list;
+                            }
+                            c.sync_meta_counts(&ui);
+                            if c.nav == NavCategory::History {
+                                c.sync_ui(&ui);
+                            }
+                            let msg = if c.zh {
+                                format!("已自动备份并{}（快照 {}）", out.action, out.snapshot_id)
+                            } else {
+                                format!(
+                                    "Saved snapshot {} — updated {}",
+                                    out.snapshot_id, display_name
+                                )
+                            };
+                            c.show_toast(&ui, msg, false, out.requires_explorer_restart);
+                        }
+                        Err(err) => {
+                            if let Some(report) = fallback_report {
+                                c.report = report;
+                            }
+                            c.sync_ui(&ui);
+                            c.show_toast(&ui, err, true, false);
+                        }
+                    },
+                    WorkerResult::RollbackDone {
+                        result,
+                        snapshots,
+                        report,
+                    } => {
+                        c.report = report;
+                        c.snapshots_cache = snapshots;
+                        match result {
+                            Ok(rec) => {
+                                c.sync_meta_counts(&ui);
+                                if c.nav == NavCategory::History {
+                                    let updated = c.to_history_item_data(&rec);
+                                    c.patch_single_item_in_place(&ui, &updated);
+                                } else {
+                                    c.sync_ui(&ui);
+                                }
+                                let msg = if c.zh {
+                                    format!("已回滚记录：{}（{}）", rec.action, rec.id)
+                                } else {
+                                    format!("Rolled back snapshot {}", rec.id)
+                                };
+                                c.show_toast(&ui, msg, false, true);
+                            }
+                            Err(err) => {
+                                c.sync_ui(&ui);
+                                c.show_toast(&ui, err, true, false);
+                            }
+                        }
+                    }
                 }
             }
         });
@@ -696,9 +895,10 @@ fn main() {
         });
     }
 
-    // Toggle Enable / Disable (or Rollback in History view) — IN-PLACE for silky smooth animation
+    // Toggle Enable / Disable (or Rollback in History view) — 0ms optimistic UI + async worker
     {
         let ctrl = Rc::clone(&ctrl);
+        let worker_tx = worker_tx.clone();
         let ui_weak = ui.as_weak();
         ui.on_item_toggled(move |id| {
             let mut c = ctrl.borrow_mut();
@@ -707,24 +907,18 @@ fn main() {
             };
 
             if c.nav == NavCategory::History {
-                let mut store = WinRegistryStore::new();
-                let mut snaps = FileSnapshotStore::new(c.backups_dir.clone());
-                let res = MutationEngine::new(&mut store, &mut snaps).rollback_snapshot(id.as_str());
-                match res {
-                    Ok(rec) => {
-                        notify_shell_assoc_changed();
-                        c.rescan();
-                        let updated = c.to_history_item_data(&rec);
-                        c.patch_single_item_in_place(&ui, &updated);
-                        c.sync_meta_counts(&ui);
-                        let msg = if c.zh {
-                            format!("已回滚记录：{}（{}）", rec.action, rec.id)
-                        } else {
-                            format!("Rolled back snapshot {}", rec.id)
-                        };
-                        c.show_toast(&ui, msg, false, true);
-                    }
-                    Err(err) => c.show_toast(&ui, err.to_string(), true, false),
+                if let Some(rec) = c
+                    .snapshots_cache
+                    .iter_mut()
+                    .find(|r| r.id == id.as_str() && !r.rolled_back)
+                {
+                    rec.rolled_back = true;
+                    let rec_clone = rec.clone();
+                    let updated = c.to_history_item_data(&rec_clone);
+                    c.patch_single_item_in_place(&ui, &updated);
+                    let _ = worker_tx.send(WorkerJob::RollbackSnapshot {
+                        snapshot_id: id.to_string(),
+                    });
                 }
                 return;
             }
@@ -738,77 +932,89 @@ fn main() {
             else {
                 return;
             };
-            // Store authentic friendly name inside the snapshot record!
-            entry.display_name = effective_display_name(&entry, &c.probed_titles, c.zh);
+            if entry.protection == ProtectionLevel::SystemCritical
+                || !matches!(
+                    entry.kind,
+                    MenuKind::ClassicShell | MenuKind::ClassicCom | MenuKind::Win11ModernCom
+                )
+            {
+                return;
+            }
 
-            let mut store = WinRegistryStore::new();
-            let mut snaps = FileSnapshotStore::new(c.backups_dir.clone());
-            let mut engine = MutationEngine::new(&mut store, &mut snaps);
-            let res = if entry.status.is_enabled() {
-                engine.disable_entry(&entry)
+            // Store authentic friendly name inside the snapshot record
+            entry.display_name = effective_display_name(&entry, &c.probed_titles, c.zh);
+            let target_enable = !entry.status.is_enabled();
+            let optimistic_status = if target_enable {
+                ItemStatus::Enabled
             } else {
-                engine.enable_entry(&entry)
+                match entry.kind {
+                    MenuKind::ClassicShell => ItemStatus::DisabledByLegacyFlag,
+                    MenuKind::ClassicCom | MenuKind::Win11ModernCom => {
+                        ItemStatus::DisabledByBlockedClsid
+                    }
+                    _ => ItemStatus::DisabledHidden,
+                }
             };
 
-            match res {
-                Ok(out) => {
-                    notify_shell_assoc_changed();
-                    c.rescan();
-                    c.sync_meta_counts(&ui);
-                    // Update the toggled card IN PLACE so the ToggleSwitch animation glides smoothly!
-                    if let Some(fresh_entry) = c
-                        .report
-                        .entries
-                        .iter()
-                        .find(|e| e.id == id.as_str())
-                        .cloned()
-                    {
-                        let updated = c.to_item_data(&fresh_entry);
-                        c.patch_single_item_in_place(&ui, &updated);
-                    } else {
-                        c.sync_ui(&ui);
-                    }
-                    let msg = if c.zh {
-                        format!("已自动备份并{}（快照 {}）", out.action, out.snapshot_id)
-                    } else {
-                        format!("Saved snapshot {} — updated {}", out.snapshot_id, entry.display_name)
-                    };
-                    c.show_toast(&ui, msg, false, out.requires_explorer_restart);
-                }
-                Err(err) => {
-                    c.show_toast(&ui, err.to_string(), true, false);
+            // Apply optimistic state immediately (<0.2ms) so ToggleSwitch glides at full 60/120fps
+            let shared_clsid = if matches!(
+                entry.kind,
+                MenuKind::ClassicCom | MenuKind::Win11ModernCom
+            ) {
+                entry.clsid.clone()
+            } else {
+                None
+            };
+
+            let mut patched_entries: Vec<MenuEntry> = Vec::new();
+            for item in &mut c.report.entries {
+                let matched = item.id == entry.id
+                    || shared_clsid.as_deref().is_some_and(|clsid| {
+                        item.clsid.as_deref() == Some(clsid)
+                            && matches!(
+                                item.kind,
+                                MenuKind::ClassicCom | MenuKind::Win11ModernCom
+                            )
+                    });
+                if matched && item.protection != ProtectionLevel::SystemCritical {
+                    item.status = optimistic_status;
+                    patched_entries.push(item.clone());
                 }
             }
+            for pe in &patched_entries {
+                let updated = c.to_item_data(pe);
+                c.patch_single_item_in_place(&ui, &updated);
+            }
+
+            let _ = worker_tx.send(WorkerJob::ToggleEntry {
+                entry: Box::new(entry),
+                target_enable,
+            });
         });
     }
 
-    // Rollback specific snapshot from History detail drawer
+    // Rollback specific snapshot from History detail drawer (also async & non-blocking)
     {
         let ctrl = Rc::clone(&ctrl);
+        let worker_tx = worker_tx.clone();
         let ui_weak = ui.as_weak();
         ui.on_rollback_snapshot_clicked(move |id| {
             let mut c = ctrl.borrow_mut();
             let Some(ui) = ui_weak.upgrade() else {
                 return;
             };
-            let mut store = WinRegistryStore::new();
-            let mut snaps = FileSnapshotStore::new(c.backups_dir.clone());
-            let res = MutationEngine::new(&mut store, &mut snaps).rollback_snapshot(id.as_str());
-            match res {
-                Ok(rec) => {
-                    notify_shell_assoc_changed();
-                    c.rescan();
-                    let updated = c.to_history_item_data(&rec);
-                    c.patch_single_item_in_place(&ui, &updated);
-                    c.sync_meta_counts(&ui);
-                    let msg = if c.zh {
-                        format!("已回滚记录：{}（{}）", rec.action, rec.id)
-                    } else {
-                        format!("Rolled back snapshot {}", rec.id)
-                    };
-                    c.show_toast(&ui, msg, false, true);
-                }
-                Err(err) => c.show_toast(&ui, err.to_string(), true, false),
+            if let Some(rec) = c
+                .snapshots_cache
+                .iter_mut()
+                .find(|r| r.id == id.as_str() && !r.rolled_back)
+            {
+                rec.rolled_back = true;
+                let rec_clone = rec.clone();
+                let updated = c.to_history_item_data(&rec_clone);
+                c.patch_single_item_in_place(&ui, &updated);
+                let _ = worker_tx.send(WorkerJob::RollbackSnapshot {
+                    snapshot_id: id.to_string(),
+                });
             }
         });
     }

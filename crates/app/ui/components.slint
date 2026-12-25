@@ -7,7 +7,9 @@ export component ToggleSwitch inherits Rectangle {
     callback toggled();
 
     property <length> thumb-h: compact ? 12px : 15px;
-    property <length> thumb-w: (!disabled && touch.pressed) ? (thumb-h + 3px) : thumb-h;
+    property <bool> is-pressed: !disabled && touch.pressed;
+    // Discrete press-stretch target so `x` never depends on animated `self.width`
+    property <length> stretch: is-pressed ? 2.5px : 0px;
 
     width: compact ? 36px : 42px;
     height: compact ? 18px : 21px;
@@ -15,20 +17,20 @@ export component ToggleSwitch inherits Rectangle {
     background: disabled ? Theme.toggle-off : (checked ? Theme.accent : Theme.toggle-off);
     opacity: disabled ? 0.45 : (touch.has-hover ? 0.92 : 1.0);
 
-    animate background { duration: Theme.reduced-motion ? 0ms : 210ms; easing: ease-out; }
+    animate background { duration: Theme.reduced-motion ? 0ms : 200ms; easing: ease-out; }
     animate opacity { duration: Theme.dur-fast; easing: ease-out; }
 
     Rectangle {
-        width: root.thumb-w;
+        width: root.thumb-h + root.stretch;
         height: root.thumb-h;
         border-radius: root.thumb-h / 2;
         y: (parent.height - self.height) / 2;
-        x: checked ? (parent.width - self.width - 3px) : 3px;
+        x: checked ? (parent.width - root.thumb-h - root.stretch - 3px) : 3px;
         background: (checked && !disabled) ? Theme.accent-fg : Theme.toggle-thumb-off;
 
-        animate x { duration: Theme.reduced-motion ? 0ms : 230ms; easing: cubic-bezier(0.22, 1.0, 0.36, 1.0); }
-        animate width { duration: Theme.reduced-motion ? 0ms : 110ms; easing: ease-out; }
-        animate background { duration: Theme.reduced-motion ? 0ms : 200ms; easing: ease-out; }
+        animate x { duration: Theme.reduced-motion ? 0ms : 220ms; easing: cubic-bezier(0.22, 1.0, 0.36, 1.0); }
+        animate width { duration: Theme.reduced-motion ? 0ms : 120ms; easing: ease-out; }
+        animate background { duration: Theme.reduced-motion ? 0ms : 180ms; easing: ease-out; }
     }
 
     touch := TouchArea {
@@ -38,6 +40,40 @@ export component ToggleSwitch inherits Rectangle {
                 root.toggled();
             }
         }
+    }
+}
+
+export component CloseIconButton inherits Rectangle {
+    callback clicked();
+
+    width: 30px;
+    height: 30px;
+    border-radius: 6px;
+    border-width: 1px;
+    border-color: Theme.border;
+    background: touch.has-hover ? Theme.bg-card-hover : Theme.bg-card;
+
+    animate background { duration: Theme.dur-fast; easing: ease-out; }
+
+    Path {
+        width: 10px;
+        height: 10px;
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        viewbox-width: 10;
+        viewbox-height: 10;
+        stroke: Theme.text-primary;
+        stroke-width: 1.5px;
+        stroke-line-cap: round;
+        MoveTo { x: 1.5; y: 1.5; }
+        LineTo { x: 8.5; y: 8.5; }
+        MoveTo { x: 8.5; y: 1.5; }
+        LineTo { x: 1.5; y: 8.5; }
+    }
+
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
     }
 }
 

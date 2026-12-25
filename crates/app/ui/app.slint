@@ -1,7 +1,7 @@
 import { ListView } from "std-widgets.slint";
 import { Theme } from "theme.slint";
 import { I18n } from "i18n.slint";
-import { ToggleSwitch, NavItem, FilterPill, ActionButton, DensitySwitcher, SortSwitcher } from "components.slint";
+import { ToggleSwitch, CloseIconButton, NavItem, FilterPill, ActionButton, DensitySwitcher, SortSwitcher } from "components.slint";
 
 export { Theme, I18n }
 
@@ -517,6 +517,7 @@ export component AppWindow inherits Window {
     callback toggle-language-clicked();
     callback dismiss-toast();
     callback probed-titles-ready();
+    callback worker-result-ready();
 
     VerticalLayout {
         // Top Header Bar
@@ -1558,8 +1559,7 @@ export component AppWindow inherits Window {
                             }
                             VerticalLayout {
                                 alignment: center;
-                                ActionButton {
-                                    label: "✕";
+                                CloseIconButton {
                                     clicked => { root.dismiss-toast(); }
                                 }
                             }
