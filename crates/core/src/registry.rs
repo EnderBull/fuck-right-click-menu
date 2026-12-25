@@ -1,14 +1,69 @@
 use crate::model::{RegistryHive, SendToEntryInfo};
+use crate::mutation::MutationError;
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
-/// Strictly read-only registry view used by the Phase 1 scanner.
-/// Mutating methods will be introduced in Phase 2 behind the snapshot guard.
+/// Lossless typed registry value representation supporting safe backup & rollback.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RegistryValue {
+    Sz(String),
+    ExpandSz(String),
+    Dword(u32),
+    Qword(u64),
+    MultiSz(Vec<String>),
+    Binary { reg_type: u32, bytes: Vec<u8> },
+}
+
+impl RegistryValue {
+    pub fn as_string_lossy(&self) -> Option<String> {
+        match self {
+            Self::Sz(s) | Self::ExpandSz(s) => Some(s.clone()),
+            Self::MultiSz(v) => Some(v.join("\n")),
+            Self::Dword(n) => Some(n.to_string()),
+            Self::Qword(n) => Some(n.to_string()),
+            Self::Binary { .. } => None,
+        }
+    }
+}
+
+/// Complete recursive snapshot of a registry key and all its descendants.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeyTreeSnapshot {
+    pub hive: RegistryHive,
+    pub path: String,
+    pub values: BTreeMap<String, RegistryValue>,
+    pub subkeys: BTreeMap<String, KeyTreeSnapshot>,
+}
+
+/// Strictly read-only registry view used by scanners.
 pub trait RegistryView {
     fn key_exists(&self, hive: RegistryHive, path: &str) -> bool;
     fn subkeys(&self, hive: RegistryHive, path: &str) -> Vec<String>;
     fn value_string(&self, hive: RegistryHive, path: &str, name: &str) -> Option<String>;
     fn value_exists(&self, hive: RegistryHive, path: &str, name: &str) -> bool;
     fn value_names(&self, hive: RegistryHive, path: &str) -> Vec<String>;
+}
+
+/// Mutable registry store used strictly behind `MutationEngine` and snapshot guards.
+pub trait RegistryStore: RegistryView {
+    fn get_value(&self, hive: RegistryHive, path: &str, name: &str) -> Option<RegistryValue>;
+    fn create_key(&mut self, hive: RegistryHive, path: &str) -> Result<(), MutationError>;
+    fn set_value(
+        &mut self,
+        hive: RegistryHive,
+        path: &str,
+        name: &str,
+        value: &RegistryValue,
+    ) -> Result<(), MutationError>;
+    fn delete_value(
+        &mut self,
+        hive: RegistryHive,
+        path: &str,
+        name: &str,
+    ) -> Result<(), MutationError>;
+    fn delete_key_tree(&mut self, hive: RegistryHive, path: &str) -> Result<(), MutationError>;
+    fn snapshot_key_tree(&self, hive: RegistryHive, path: &str) -> Option<KeyTreeSnapshot>;
+    fn restore_key_tree(&mut self, snapshot: &KeyTreeSnapshot) -> Result<(), MutationError>;
 }
 
 /// Strictly read-only system environment view for string localization,
@@ -24,7 +79,7 @@ pub trait SystemEnvView {
 #[derive(Debug, Default, Clone)]
 pub struct MemoryRegistry {
     keys: BTreeSet<(RegistryHive, String)>,
-    values: BTreeMap<(RegistryHive, String, String), String>,
+    values: BTreeMap<(RegistryHive, String, String), (String, RegistryValue)>,
 }
 
 impl MemoryRegistry {
@@ -51,16 +106,20 @@ impl MemoryRegistry {
                 acc.push('\\');
             }
             acc.push_str(part);
-            self.keys.insert((hive, acc.clone()));
+            // Avoid duplicate case variants
+            let lower = acc.to_ascii_lowercase();
+            let exists = self
+                .keys
+                .iter()
+                .any(|(h, k)| *h == hive && k.to_ascii_lowercase() == lower);
+            if !exists {
+                self.keys.insert((hive, acc.clone()));
+            }
         }
     }
 
     pub fn set_string(&mut self, hive: RegistryHive, path: &str, name: &str, value: &str) {
-        self.add_key(hive, path);
-        self.values.insert(
-            (hive, Self::normalize_path(path), Self::normalize_name(name)),
-            value.to_string(),
-        );
+        self.set_named_value(hive, path, name, RegistryValue::Sz(value.to_string()));
     }
 
     /// Stores value preserving original name casing for `value_names()` inspection
@@ -72,10 +131,29 @@ impl MemoryRegistry {
         original_name: &str,
         value: &str,
     ) {
+        self.set_named_value(
+            hive,
+            path,
+            original_name,
+            RegistryValue::Sz(value.to_string()),
+        );
+    }
+
+    pub fn set_named_value(
+        &mut self,
+        hive: RegistryHive,
+        path: &str,
+        original_name: &str,
+        value: RegistryValue,
+    ) {
         self.add_key(hive, path);
         self.values.insert(
-            (hive, Self::normalize_path(path), original_name.to_string()),
-            value.to_string(),
+            (
+                hive,
+                Self::normalize_path(path),
+                Self::normalize_name(original_name),
+            ),
+            (original_name.to_string(), value),
         );
     }
 }
@@ -83,6 +161,9 @@ impl MemoryRegistry {
 impl RegistryView for MemoryRegistry {
     fn key_exists(&self, hive: RegistryHive, path: &str) -> bool {
         let target = Self::normalize_path(path);
+        if target.is_empty() {
+            return true;
+        }
         self.keys
             .iter()
             .any(|(h, k)| *h == hive && k.to_ascii_lowercase() == target)
@@ -111,25 +192,123 @@ impl RegistryView for MemoryRegistry {
     }
 
     fn value_string(&self, hive: RegistryHive, path: &str, name: &str) -> Option<String> {
-        let p = Self::normalize_path(path);
-        let n = Self::normalize_name(name);
-        self.values
-            .iter()
-            .find(|((h, kp, kn), _)| *h == hive && *kp == p && kn.to_ascii_lowercase() == n)
-            .map(|(_, v)| v.clone())
+        self.get_value(hive, path, name)
+            .and_then(|v| v.as_string_lossy())
     }
 
     fn value_exists(&self, hive: RegistryHive, path: &str, name: &str) -> bool {
-        self.value_string(hive, path, name).is_some()
+        self.get_value(hive, path, name).is_some()
     }
 
     fn value_names(&self, hive: RegistryHive, path: &str) -> Vec<String> {
         let p = Self::normalize_path(path);
         self.values
-            .keys()
-            .filter(|(h, kp, _)| *h == hive && *kp == p)
-            .map(|(_, _, kn)| kn.clone())
+            .iter()
+            .filter(|((h, kp, _), _)| *h == hive && *kp == p)
+            .map(|(_, (orig, _))| orig.clone())
             .collect()
+    }
+}
+
+impl RegistryStore for MemoryRegistry {
+    fn get_value(&self, hive: RegistryHive, path: &str, name: &str) -> Option<RegistryValue> {
+        let p = Self::normalize_path(path);
+        let n = Self::normalize_name(name);
+        self.values.get(&(hive, p, n)).map(|(_, v)| v.clone())
+    }
+
+    fn create_key(&mut self, hive: RegistryHive, path: &str) -> Result<(), MutationError> {
+        self.add_key(hive, path);
+        Ok(())
+    }
+
+    fn set_value(
+        &mut self,
+        hive: RegistryHive,
+        path: &str,
+        name: &str,
+        value: &RegistryValue,
+    ) -> Result<(), MutationError> {
+        self.set_named_value(hive, path, name, value.clone());
+        Ok(())
+    }
+
+    fn delete_value(
+        &mut self,
+        hive: RegistryHive,
+        path: &str,
+        name: &str,
+    ) -> Result<(), MutationError> {
+        let p = Self::normalize_path(path);
+        let n = Self::normalize_name(name);
+        self.values.remove(&(hive, p, n));
+        Ok(())
+    }
+
+    fn delete_key_tree(&mut self, hive: RegistryHive, path: &str) -> Result<(), MutationError> {
+        let target = Self::normalize_path(path);
+        if target.is_empty() {
+            return Err(MutationError::ProtectedRootKey {
+                path: path.to_string(),
+            });
+        }
+        let prefix = format!("{target}\\");
+        self.keys.retain(|(h, k)| {
+            if *h != hive {
+                return true;
+            }
+            let lower = k.to_ascii_lowercase();
+            lower != target && !lower.starts_with(&prefix)
+        });
+        self.values.retain(|(h, kp, _), _| {
+            if *h != hive {
+                return true;
+            }
+            kp != &target && !kp.starts_with(&prefix)
+        });
+        Ok(())
+    }
+
+    fn snapshot_key_tree(&self, hive: RegistryHive, path: &str) -> Option<KeyTreeSnapshot> {
+        let trimmed = path.trim_matches('\\');
+        if !self.key_exists(hive, trimmed) {
+            return None;
+        }
+        let norm = Self::normalize_path(trimmed);
+        let mut values = BTreeMap::new();
+        for ((h, kp, _), (orig_name, val)) in &self.values {
+            if *h == hive && *kp == norm {
+                values.insert(orig_name.clone(), val.clone());
+            }
+        }
+        let mut subkeys = BTreeMap::new();
+        for child in self.subkeys(hive, trimmed) {
+            let child_path = if trimmed.is_empty() {
+                child.clone()
+            } else {
+                format!(r"{trimmed}\{child}")
+            };
+            if let Some(child_tree) = self.snapshot_key_tree(hive, &child_path) {
+                subkeys.insert(child, child_tree);
+            }
+        }
+        Some(KeyTreeSnapshot {
+            hive,
+            path: trimmed.to_string(),
+            values,
+            subkeys,
+        })
+    }
+
+    fn restore_key_tree(&mut self, snapshot: &KeyTreeSnapshot) -> Result<(), MutationError> {
+        self.create_key(snapshot.hive, &snapshot.path)?;
+        for (name, val) in &snapshot.values {
+            self.set_value(snapshot.hive, &snapshot.path, name, val)?;
+        }
+        for child in snapshot.subkeys.values() {
+            self.restore_key_tree(child)?;
+        }
+        Ok(())
     }
 }
 
@@ -168,7 +347,6 @@ impl SystemEnvView for MemoryEnv {
         for (k, v) in &self.env_vars {
             let token = format!("%{k}%");
             if out.to_ascii_lowercase().contains(&token.to_ascii_lowercase()) {
-                // Case-insensitive replace for test determinism
                 let mut result = String::new();
                 let mut rest = out.as_str();
                 let token_lower = token.to_ascii_lowercase();
