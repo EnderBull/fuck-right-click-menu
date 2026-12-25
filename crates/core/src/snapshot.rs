@@ -32,6 +32,13 @@ pub enum RevertOp {
         existed_before: bool,
         bytes: Option<Vec<u8>>,
     },
+    /// Safely restores or removes a portable template helper script inside `<data_dir>/scripts/`.
+    /// Stores only a validated bare filename (`frcm_tpl_*.ps1`) to prevent path traversal.
+    RestoreScriptFile {
+        file_name: String,
+        existed_before: bool,
+        content: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -154,6 +161,28 @@ impl SnapshotRecord {
                 (true, true) => ("原发送到文件存在".to_string(), format!("已备份并删除发送到项 ({path})")),
                 (true, false) => ("SendTo file existed".to_string(), format!("Backed up & removed ({path})")),
             },
+            RevertOp::RestoreScriptFile {
+                existed_before,
+                file_name,
+                ..
+            } => match (*existed_before, zh) {
+                (false, true) => (
+                    "尚未生成模板脚本".to_string(),
+                    format!("已生成防注入模板脚本 ({file_name})"),
+                ),
+                (false, false) => (
+                    "Template script absent".to_string(),
+                    format!("Created safe template script ({file_name})"),
+                ),
+                (true, true) => (
+                    "模板脚本存在".to_string(),
+                    format!("已备份并移除模板脚本 ({file_name})"),
+                ),
+                (true, false) => (
+                    "Template script existed".to_string(),
+                    format!("Backed up & removed template script ({file_name})"),
+                ),
+            },
         }
     }
 
@@ -189,6 +218,9 @@ impl SnapshotRecord {
                 RevertOp::RestoreFileHiddenAttr { path, .. }
                 | RevertOp::RestoreSendToFile { path, .. } => {
                     lines.push(path.clone());
+                }
+                RevertOp::RestoreScriptFile { file_name, .. } => {
+                    lines.push(format!("data\\scripts\\{file_name}"));
                 }
             }
         }
@@ -292,13 +324,50 @@ impl FileSnapshotStore {
     }
 }
 
+/// Validates that a snapshot identifier contains only safe filename characters
+/// (`[A-Za-z0-9_-]`) so caller-supplied IDs (e.g., via MCP) can never traverse
+/// outside the backups directory.
+pub fn validate_snapshot_id(id: &str) -> Result<(), MutationError> {
+    if id.is_empty()
+        || id.len() > 128
+        || !id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Err(MutationError::SnapshotNotFound(format!(
+            "非法快照 ID（仅允许字母、数字、连字符与下划线）: {id}"
+        )));
+    }
+    Ok(())
+}
+
+impl FileSnapshotStore {
+    fn safe_snapshot_path(&self, id: &str, ext: &str) -> Result<PathBuf, MutationError> {
+        validate_snapshot_id(id)?;
+        let candidate = self.backups_dir.join(format!("{id}.{ext}"));
+        if self.backups_dir.exists() && candidate.exists() {
+            let base = std::fs::canonicalize(&self.backups_dir)
+                .map_err(|e| MutationError::SnapshotFailed(format!("校验备份目录失败: {e}")))?;
+            let resolved = std::fs::canonicalize(&candidate)
+                .map_err(|_| MutationError::SnapshotNotFound(id.to_string()))?;
+            if !resolved.starts_with(&base) {
+                return Err(MutationError::SnapshotNotFound(format!(
+                    "拒绝访问备份目录之外的快照路径: {id}"
+                )));
+            }
+        }
+        Ok(candidate)
+    }
+}
+
 impl SnapshotStore for FileSnapshotStore {
     fn save(&mut self, record: &mut SnapshotRecord) -> Result<(), MutationError> {
+        validate_snapshot_id(&record.id)?;
         std::fs::create_dir_all(&self.backups_dir)
             .map_err(|e| MutationError::SnapshotFailed(format!("无法创建备份目录: {e}")))?;
 
         let reg_file_name = format!("{}.reg", record.id);
-        let reg_path = self.backups_dir.join(&reg_file_name);
+        let reg_path = self.safe_snapshot_path(&record.id, "reg")?;
         let reg_script = render_revert_reg_script(&record.action, &record.operations);
         // Write UTF-16LE with BOM so Windows Registry Editor handles Chinese characters natively.
         let mut utf16_bytes = Vec::with_capacity(2 + reg_script.len() * 2);
@@ -310,7 +379,7 @@ impl SnapshotStore for FileSnapshotStore {
             .map_err(|e| MutationError::SnapshotFailed(format!("写入 .reg 备份失败: {e}")))?;
 
         record.reg_backup_file = Some(reg_file_name);
-        let json_path = self.backups_dir.join(format!("{}.json", record.id));
+        let json_path = self.safe_snapshot_path(&record.id, "json")?;
         let json = serde_json::to_string_pretty(record)
             .map_err(|e| MutationError::SnapshotFailed(format!("序列化快照失败: {e}")))?;
         std::fs::write(&json_path, json)
@@ -346,7 +415,7 @@ impl SnapshotStore for FileSnapshotStore {
     }
 
     fn load(&self, id: &str) -> Result<SnapshotRecord, MutationError> {
-        let json_path = self.backups_dir.join(format!("{id}.json"));
+        let json_path = self.safe_snapshot_path(id, "json")?;
         let content = std::fs::read_to_string(&json_path)
             .map_err(|_| MutationError::SnapshotNotFound(id.to_string()))?;
         serde_json::from_str(&content)
@@ -356,7 +425,7 @@ impl SnapshotStore for FileSnapshotStore {
     fn mark_rolled_back(&mut self, id: &str) -> Result<(), MutationError> {
         let mut rec = self.load(id)?;
         rec.rolled_back = true;
-        let json_path = self.backups_dir.join(format!("{id}.json"));
+        let json_path = self.safe_snapshot_path(id, "json")?;
         let json = serde_json::to_string_pretty(&rec)
             .map_err(|e| MutationError::SnapshotFailed(format!("序列化快照失败: {e}")))?;
         std::fs::write(&json_path, json)

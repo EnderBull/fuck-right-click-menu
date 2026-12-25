@@ -10,12 +10,32 @@ fn full_hive_name(hive: RegistryHive) -> &'static str {
     }
 }
 
+fn sanitize_reg_comment(s: &str) -> String {
+    s.chars()
+        .map(|c| if c == '\r' || c == '\n' { ' ' } else { c })
+        .collect()
+}
+
+fn sanitize_reg_key_path(s: &str) -> String {
+    s.chars()
+        .filter(|&c| c != '\r' && c != '\n' && c != '\0')
+        .collect()
+}
+
+fn is_shared_system_key(path: &str) -> bool {
+    let norm = path.trim_matches('\\').to_ascii_lowercase();
+    norm.ends_with(r"shell extensions\blocked")
+        || norm == "software\\classes"
+        || norm == "software\\classes\\clsid"
+}
+
 fn escape_reg_string(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for ch in s.chars() {
         match ch {
             '\\' => out.push_str(r"\\"),
             '"' => out.push_str(r#"\""#),
+            '\r' | '\n' | '\0' => out.push(' '),
             other => out.push(other),
         }
     }
@@ -45,7 +65,14 @@ fn format_reg_value_assignment(name: &str, value: &RegistryValue) -> String {
         format!("\"{}\"", escape_reg_string(name))
     };
     let rhs = match value {
-        RegistryValue::Sz(s) => format!("\"{}\"", escape_reg_string(s)),
+        RegistryValue::Sz(s) => {
+            if s.contains('\r') || s.contains('\n') || s.contains('\0') {
+                // Encode multi-line REG_SZ as hex(1) UTF-16LE so .reg lines can never break/inject
+                format!("hex(1):{}", format_hex_bytes(&encode_utf16le_nul(s)))
+            } else {
+                format!("\"{}\"", escape_reg_string(s))
+            }
+        }
         RegistryValue::ExpandSz(s) => format!("hex(2):{}", format_hex_bytes(&encode_utf16le_nul(s))),
         RegistryValue::Dword(n) => format!("dword:{n:08x}"),
         RegistryValue::Qword(n) => {
@@ -71,7 +98,8 @@ fn format_reg_value_assignment(name: &str, value: &RegistryValue) -> String {
 }
 
 fn append_key_tree(out: &mut String, tree: &KeyTreeSnapshot) {
-    out.push_str(&format!("[{}\\{}]\r\n", full_hive_name(tree.hive), tree.path));
+    let safe_path = sanitize_reg_key_path(&tree.path);
+    out.push_str(&format!("[{}\\{safe_path}]\r\n", full_hive_name(tree.hive)));
     for (name, val) in &tree.values {
         out.push_str(&format_reg_value_assignment(name, val));
         out.push_str("\r\n");
@@ -87,7 +115,10 @@ fn append_key_tree(out: &mut String, tree: &KeyTreeSnapshot) {
 pub fn render_revert_reg_script(action_summary: &str, ops: &[RevertOp]) -> String {
     let mut out = String::new();
     out.push_str("Windows Registry Editor Version 5.00\r\n");
-    out.push_str(&format!("; Fuck Right-Click Menu automatic backup: {action_summary}\r\n\r\n"));
+    out.push_str(&format!(
+        "; Fuck Right-Click Menu automatic backup: {}\r\n\r\n",
+        sanitize_reg_comment(action_summary)
+    ));
 
     for op in ops.iter().rev() {
         match op {
@@ -98,10 +129,11 @@ pub fn render_revert_reg_script(action_summary: &str, ops: &[RevertOp]) -> Strin
                 previous,
                 key_existed_before,
             } => {
-                if !key_existed_before && previous.is_none() {
-                    out.push_str(&format!("[-{}\\{}]\r\n\r\n", full_hive_name(*hive), path));
+                let safe_path = sanitize_reg_key_path(path);
+                if !key_existed_before && previous.is_none() && !is_shared_system_key(&safe_path) {
+                    out.push_str(&format!("[-{}\\{safe_path}]\r\n\r\n", full_hive_name(*hive)));
                 } else {
-                    out.push_str(&format!("[{}\\{}]\r\n", full_hive_name(*hive), path));
+                    out.push_str(&format!("[{}\\{safe_path}]\r\n", full_hive_name(*hive)));
                     match previous {
                         Some(val) => {
                             out.push_str(&format_reg_value_assignment(name, val));
@@ -122,15 +154,24 @@ pub fn render_revert_reg_script(action_summary: &str, ops: &[RevertOp]) -> Strin
                 hive,
                 path,
                 previous,
-            } => match previous {
-                Some(tree) => append_key_tree(&mut out, tree),
-                None => {
-                    out.push_str(&format!("[-{}\\{}]\r\n\r\n", full_hive_name(*hive), path));
+            } => {
+                let safe_path = sanitize_reg_key_path(path);
+                match previous {
+                    Some(tree) => append_key_tree(&mut out, tree),
+                    None => {
+                        if !is_shared_system_key(&safe_path) {
+                            out.push_str(&format!(
+                                "[-{}\\{safe_path}]\r\n\r\n",
+                                full_hive_name(*hive)
+                            ));
+                        }
+                    }
                 }
-            },
+            }
             RevertOp::RestoreFileHiddenAttr { path, was_hidden } => {
                 out.push_str(&format!(
-                    "; SendTo file attribute rollback (handled by app snapshot): {path} -> hidden={was_hidden}\r\n\r\n"
+                    "; SendTo file attribute rollback (handled by app snapshot): {} -> hidden={was_hidden}\r\n\r\n",
+                    sanitize_reg_comment(path)
                 ));
             }
             RevertOp::RestoreSendToFile {
@@ -139,7 +180,18 @@ pub fn render_revert_reg_script(action_summary: &str, ops: &[RevertOp]) -> Strin
                 ..
             } => {
                 out.push_str(&format!(
-                    "; SendTo file rollback (handled by app snapshot): {path} -> existed_before={existed_before}\r\n\r\n"
+                    "; SendTo file rollback (handled by app snapshot): {} -> existed_before={existed_before}\r\n\r\n",
+                    sanitize_reg_comment(path)
+                ));
+            }
+            RevertOp::RestoreScriptFile {
+                file_name,
+                existed_before,
+                ..
+            } => {
+                out.push_str(&format!(
+                    "; Portable template script rollback (handled by app snapshot): {} -> existed_before={existed_before}\r\n\r\n",
+                    sanitize_reg_comment(file_name)
                 ));
             }
         }

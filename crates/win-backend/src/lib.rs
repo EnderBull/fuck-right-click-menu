@@ -234,33 +234,66 @@ impl RegistryStore for WinRegistryStore {
         }
     }
 
-    fn snapshot_key_tree(&self, hive: RegistryHive, path: &str) -> Option<KeyTreeSnapshot> {
+    fn snapshot_key_tree(
+        &self,
+        hive: RegistryHive,
+        path: &str,
+    ) -> Result<Option<KeyTreeSnapshot>, MutationError> {
         let trimmed = path.trim_matches('\\');
-        let key = WinRegistryView::open_readonly(hive, trimmed)?;
+        let root = Self::root_key(hive);
+        let key = if trimmed.is_empty() {
+            root
+        } else {
+            match root.open_subkey_with_flags(trimmed, KEY_READ) {
+                Ok(k) => k,
+                Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+                Err(e) => {
+                    return Err(MutationError::RegistryError(format!(
+                        "备份读取注册表键失败 {}\\{}: {e}",
+                        hive.prefix(),
+                        trimmed
+                    )));
+                }
+            }
+        };
 
         let mut values = BTreeMap::new();
-        for (name, raw) in key.enum_values().filter_map(Result::ok) {
+        for item in key.enum_values() {
+            let (name, raw) = item.map_err(|e| {
+                MutationError::RegistryError(format!(
+                    "备份枚举键值失败 {}\\{}: {e}",
+                    hive.prefix(),
+                    trimmed
+                ))
+            })?;
             values.insert(name, raw_to_registry_value(&raw));
         }
 
         let mut subkeys = BTreeMap::new();
-        for child in key.enum_keys().filter_map(Result::ok) {
+        for child_res in key.enum_keys() {
+            let child = child_res.map_err(|e| {
+                MutationError::RegistryError(format!(
+                    "备份枚举子键失败 {}\\{}: {e}",
+                    hive.prefix(),
+                    trimmed
+                ))
+            })?;
             let child_path = if trimmed.is_empty() {
                 child.clone()
             } else {
                 format!(r"{trimmed}\{child}")
             };
-            if let Some(child_tree) = self.snapshot_key_tree(hive, &child_path) {
+            if let Some(child_tree) = self.snapshot_key_tree(hive, &child_path)? {
                 subkeys.insert(child, child_tree);
             }
         }
 
-        Some(KeyTreeSnapshot {
+        Ok(Some(KeyTreeSnapshot {
             hive,
             path: trimmed.to_string(),
             values,
             subkeys,
-        })
+        }))
     }
 
     fn restore_key_tree(&mut self, snapshot: &KeyTreeSnapshot) -> Result<(), MutationError> {
@@ -826,6 +859,63 @@ impl SystemEnvView for WinSystemEnv {
     }
 }
 
+/// Generates a cryptographically strong 256-bit (64 hex chars) Bearer token using
+/// Windows native `BCryptGenRandom` (`BCRYPT_USE_SYSTEM_PREFERRED_RNG`).
+pub fn generate_secure_token_hex() -> String {
+    let mut buf = [0u8; 32];
+    #[cfg(windows)]
+    {
+        #[link(name = "bcrypt")]
+        extern "system" {
+            fn BCryptGenRandom(
+                h_algorithm: *mut std::ffi::c_void,
+                pb_buffer: *mut u8,
+                cb_buffer: u32,
+                dw_flags: u32,
+            ) -> i32;
+        }
+        const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 0x0000_0002;
+        let status = unsafe {
+            BCryptGenRandom(
+                std::ptr::null_mut(),
+                buf.as_mut_ptr(),
+                buf.len() as u32,
+                BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+            )
+        };
+        if status != 0 {
+            fallback_fill_random(&mut buf);
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        fallback_fill_random(&mut buf);
+    }
+    let mut hex = String::with_capacity(64);
+    for b in buf {
+        hex.push_str(&format!("{b:02x}"));
+    }
+    hex
+}
+
+fn fallback_fill_random(buf: &mut [u8]) {
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher, Hasher};
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let seed = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    for (i, chunk) in buf.chunks_mut(8).enumerate() {
+        let mut h = RandomState::new().build_hasher();
+        h.write_u128(seed ^ ((i as u128) << 64) ^ u128::from(std::process::id()));
+        let v = h.finish().to_le_bytes();
+        for (dst, src) in chunk.iter_mut().zip(v.iter()) {
+            *dst = *src;
+        }
+    }
+}
+
 #[cfg(all(test, windows))]
 mod tests {
     use super::*;
@@ -900,7 +990,8 @@ mod tests {
 
         let before = store
             .snapshot_key_tree(RegistryHive::Hkcu, &item_path)
-            .expect("snapshot key tree");
+            .expect("snapshot key tree ok")
+            .expect("snapshot key tree exists");
 
         // Persist real JSON + UTF-16LE .reg into temp dir
         let backup_dir = std::env::temp_dir().join(format!("frcm_test_backups_{ts}"));
@@ -945,7 +1036,8 @@ mod tests {
 
         let after = store
             .snapshot_key_tree(RegistryHive::Hkcu, &item_path)
-            .expect("after snapshot");
+            .expect("after snapshot ok")
+            .expect("after snapshot exists");
         assert_eq!(before, after);
 
         let _ = std::fs::remove_dir_all(&backup_dir);

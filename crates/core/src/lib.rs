@@ -16,7 +16,10 @@ pub mod templates;
 pub use config::{
     AppConfig, DensityMode, LanguagePreference, SortMode, ThemePreference, DEFAULT_MCP_PORT,
 };
-pub use mcp::{handle_mcp_request, mcp_tool_definitions, McpDispatchOutput, MCP_SERVER_NAME};
+pub use mcp::{
+    handle_mcp_request, handle_mcp_request_with_scripts_dir, mcp_tool_definitions,
+    McpDispatchOutput, MCP_SERVER_NAME,
+};
 pub use model::{
     CustomMenuPosition, CustomMenuSpec, ItemStatus, MenuEntry, MenuKind, MenuScope,
     ProtectionLevel, RegistryHive, ScanReport, ScanSummary, SendToEntryInfo,
@@ -33,11 +36,11 @@ pub use registry::{
 pub use scanner::ContextMenuScanner;
 pub use sendto::{MemorySendToStore, SendToStore};
 pub use snapshot::{
-    resolve_portable_data_dir, DataDirResolution, FileSnapshotStore, MemorySnapshotStore, RevertOp,
-    SnapshotRecord, SnapshotStore,
+    resolve_portable_data_dir, validate_snapshot_id, DataDirResolution, FileSnapshotStore,
+    MemorySnapshotStore, RevertOp, SnapshotRecord, SnapshotStore,
 };
 pub use templates::{
-    builtin_templates, find_template, installed_template_ids, template_id_from_key_name,
-    template_install_state, MenuTemplate, TemplateCategory, TemplateEntrySpec,
-    TemplateInstallState, TEMPLATE_KEY_PREFIX,
+    builtin_templates, find_template, installed_template_ids, is_safe_template_script_name,
+    template_id_from_key_name, template_install_state, MenuTemplate, TemplateCategory,
+    TemplateEntrySpec, TemplateInstallState, TEMPLATE_KEY_PREFIX,
 };

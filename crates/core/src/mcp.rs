@@ -6,6 +6,7 @@ use crate::scanner::ContextMenuScanner;
 use crate::sendto::SendToStore;
 use crate::snapshot::SnapshotStore;
 use serde_json::{json, Value};
+use std::path::Path;
 
 pub const MCP_PROTOCOL_VERSION: &str = "2025-03-26";
 pub const MCP_SERVER_NAME: &str = "fuck-right-click-menu";
@@ -31,6 +32,25 @@ pub fn handle_mcp_request<R, E, S, T>(
     env: &E,
     snapshots: &mut S,
     sendto: &mut T,
+) -> McpDispatchOutput
+where
+    R: RegistryStore,
+    E: SystemEnvView,
+    S: SnapshotStore,
+    T: SendToStore,
+{
+    handle_mcp_request_with_scripts_dir(raw, reg, env, snapshots, sendto, None)
+}
+
+/// Processes a single MCP JSON-RPC 2.0 request with an optional portable `scripts_dir`
+/// for writing and rolling back injection-safe PowerShell `-File` template scripts.
+pub fn handle_mcp_request_with_scripts_dir<R, E, S, T>(
+    raw: &Value,
+    reg: &mut R,
+    env: &E,
+    snapshots: &mut S,
+    sendto: &mut T,
+    scripts_dir: Option<&Path>,
 ) -> McpDispatchOutput
 where
     R: RegistryStore,
@@ -108,7 +128,7 @@ where
             };
             let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
             let (tool_res, mutated_action, requires_explorer_restart) =
-                execute_tool(name, &args, reg, env, snapshots, sendto);
+                execute_tool(name, &args, reg, env, snapshots, sendto, scripts_dir);
             McpDispatchOutput {
                 response: Some(jsonrpc_ok(id, tool_res)),
                 mutated_action,
@@ -321,6 +341,7 @@ fn execute_tool<R, E, S, T>(
     env: &E,
     snapshots: &mut S,
     sendto: &mut T,
+    scripts_dir: Option<&Path>,
 ) -> (Value, Option<String>, bool)
 where
     R: RegistryStore,
@@ -684,6 +705,9 @@ where
         }
         "rollback_snapshot" => {
             let mut engine = MutationEngine::new(reg, snapshots).with_sendto(sendto);
+            if let Some(dir) = scripts_dir {
+                engine = engine.with_scripts_dir(dir.to_path_buf());
+            }
             let res = match args.get("snapshot_id").and_then(Value::as_str) {
                 Some(id) if !id.trim().is_empty() => engine.rollback_snapshot(id.trim()),
                 _ => engine.rollback_latest(),
@@ -739,6 +763,9 @@ where
                 return (tool_err(&format!("Unknown template_id: {tid}")), None, false);
             };
             let mut engine = MutationEngine::new(reg, snapshots).with_sendto(sendto);
+            if let Some(dir) = scripts_dir {
+                engine = engine.with_scripts_dir(dir.to_path_buf());
+            }
             let res = if install {
                 engine.install_template(&tpl, zh)
             } else {
