@@ -247,13 +247,17 @@ pub fn preview_preset_import(bundle: &PresetBundle, report: &ScanReport) -> Pres
         if name.is_empty() || cmd.is_empty() {
             continue;
         }
+        if to_create_custom.contains(spec) {
+            continue;
+        }
         let exists = report.entries.iter().any(|e| {
             e.kind == MenuKind::ClassicShell
                 && e.scope == spec.scope
                 && e.display_name.eq_ignore_ascii_case(name)
-                && e.command
-                    .as_deref()
-                    .is_some_and(|c| c.trim().eq_ignore_ascii_case(cmd))
+                && e.extended_shift_only == spec.extended_shift_only
+                && e.icon_location == spec.icon_location
+                && CustomMenuPosition::from_reg_value(e.position.as_deref()) == spec.position
+                && e.command.as_deref().is_some_and(|c| c.trim() == cmd)
         });
         if exists {
             already_satisfied.push(PresetPlanItem {
@@ -292,13 +296,17 @@ fn find_matching_entry<'a>(
     entries: &'a [MenuEntry],
 ) -> Option<&'a MenuEntry> {
     // 1. Exact stable ID match
-    if let Some(found) = entries.iter().find(|e| e.id == rule.id) {
+    if let Some(found) = entries
+        .iter()
+        .find(|e| e.id == rule.id && e.scope == rule.scope && e.kind == rule.kind)
+    {
         return Some(found);
     }
     // 2. Normalized CLSID + scope match (portable across machines with different key casing)
     if let Some(target_clsid) = rule.clsid.as_deref().and_then(normalize_clsid) {
         if let Some(found) = entries.iter().find(|e| {
             e.scope == rule.scope
+                && e.kind == rule.kind
                 && e.clsid
                     .as_deref()
                     .and_then(normalize_clsid)
@@ -313,4 +321,50 @@ fn find_matching_entry<'a>(
             && e.scope == rule.scope
             && e.raw_name.eq_ignore_ascii_case(&rule.raw_name)
     })
+}
+
+impl PresetBundle {
+    pub fn validate(&self) -> Result<(), String> {
+        let valid = |s: &str| s.len() <= 8192 && !s.chars().any(char::is_control);
+        if self.schema_version != PRESET_SCHEMA_VERSION
+            || self.disabled_rules.len() > 2048
+            || self.custom_menus.len() > 256
+            || self.installed_templates.len() > 64
+            || self.custom_menus.iter().any(|m| {
+                !matches!(
+                    m.scope,
+                    MenuScope::AllFiles
+                        | MenuScope::Directory
+                        | MenuScope::DirectoryBackground
+                        | MenuScope::DesktopBackground
+                ) || m.display_name.trim().is_empty()
+                    || m.command.trim().is_empty()
+                    || !valid(&m.display_name)
+                    || !valid(&m.command)
+                    || m.icon_location.as_deref().is_some_and(|i| !valid(i))
+            })
+            || self.disabled_rules.iter().any(|r| {
+                ![&r.id, &r.display_name, &r.raw_name, &r.source_app]
+                    .iter()
+                    .all(|v| valid(v))
+            })
+            || self.installed_templates.iter().any(|t| !valid(t))
+        {
+            return Err("无效或过大的预设 / Invalid or oversized preset".into());
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn reject_invalid_presets_before_preview() {
+    let mut bundle = export_preset(&ScanReport::default(), "test");
+    assert!(bundle.validate().is_ok());
+    bundle.installed_templates = vec!["unknown".into(); 65];
+    assert!(bundle.validate().is_err());
+    bundle.installed_templates = vec!["invalid\0name".into()];
+    assert!(bundle.validate().is_err());
+    bundle.installed_templates.clear();
+    bundle.schema_version += 1;
+    assert!(bundle.validate().is_err());
 }

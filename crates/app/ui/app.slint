@@ -590,6 +590,13 @@ export component AppWindow inherits Window {
     callback item-selected(string);
     callback item-toggled(string);
     callback item-deleted(string);
+    in-out property <bool> cleanup-armed: false;
+changed active-nav => {if (active-nav != 0) {cleanup-armed=false;}}
+changed active-filter => {if (active-filter != 3) {cleanup-armed=false;}}
+changed search-query => {if (search-query != "") {cleanup-armed=false;}}
+changed dead-count => {cleanup-armed=false;}
+property <bool> restart-armed:false;
+changed toast-visible => {restart-armed=false;}
     callback clean-dead-clicked();
     callback toggle-win11-style();
     callback undo-latest-clicked();
@@ -1061,10 +1068,10 @@ export component AppWindow inherits Window {
                                     if dead-count > 0 : VerticalLayout {
                                         alignment: center;
                                         ActionButton {
-                                            label: I18n.clean-dead-prefix + " (" + dead-count + ")";
+                                            label: root.cleanup-armed ? (I18n.zh ? "确认清理可删除项" : "Confirm cleanup") : I18n.clean-dead-prefix + " (" + dead-count + ")";
                                             danger: true;
                                             fit-content: true;
-                                            clicked => { sort-menu-open = false; root.clean-dead-clicked(); }
+                                            clicked => { sort-menu-open = false; if (root.cleanup-armed) { root.cleanup-armed=false; root.clean-dead-clicked(); } else { root.active-nav=0; root.active-filter=3; root.search-query=""; root.search-changed(""); root.nav-changed(0); root.filter-changed(3); root.cleanup-armed=true; } }
                                         }
                                     }
                                 }
@@ -2856,12 +2863,12 @@ export component AppWindow inherits Window {
                                 alignment: center;
                                 horizontal-stretch: 0;
                                 ActionButton {
-                                    label: I18n.restart-explorer-btn;
+                                    label: root.restart-armed ? (I18n.zh ? "确认强制重启？请先结束文件传输" : "Force restart? Finish transfers first") : I18n.restart-explorer-btn;
                                     primary: true;
                                     fit-content: true;
                                     min-width: self.preferred-width;
                                     horizontal-stretch: 0;
-                                    clicked => { root.restart-explorer-clicked(); }
+                                    clicked => {if(root.restart-armed){root.restart-armed=false;root.restart-explorer-clicked();}else{root.restart-armed=true;}}
                                 }
                             }
                             VerticalLayout {

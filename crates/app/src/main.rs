@@ -12,13 +12,13 @@ use frcm_core::{
     TemplateInstallState, ThemePreference, MCP_SERVER_NAME, PRESET_SCHEMA_VERSION,
 };
 use frcm_win_backend::{
-    apply_win11_frameless_style, browse_file_dialog, collect_probe_targets,
-    copy_text_to_clipboard, detect_windows_dark_theme, detect_windows_prefers_chinese,
-    detect_windows_reduced_motion, extract_icons_for_entries, generate_secure_token_hex,
-    is_process_elevated, notify_shell_assoc_changed, open_folder_in_explorer, open_in_regedit,
-    open_url_in_browser, probe_com_metadata_in_current_process, restart_explorer,
-    save_file_dialog, ComProbeResult, ComTitleProbeTarget, IconPayload, WinRegistryStore,
-    WinRegistryView, WinSendToStore, WinSystemEnv,
+    apply_win11_frameless_style, browse_file_dialog, collect_probe_targets, copy_text_to_clipboard,
+    detect_windows_dark_theme, detect_windows_prefers_chinese, detect_windows_reduced_motion,
+    extract_icons_for_entries, generate_secure_token_hex, is_process_elevated,
+    notify_shell_assoc_changed, open_folder_in_explorer, open_in_regedit, open_url_in_browser,
+    probe_com_metadata_in_current_process, restart_explorer, save_file_dialog, ComProbeResult,
+    ComTitleProbeTarget, IconPayload, WinRegistryStore, WinRegistryView, WinSendToStore,
+    WinSystemEnv,
 };
 use mcp_http::{McpHttpServer, McpMutationNotice};
 use slint::{
@@ -40,7 +40,7 @@ use ui_state::{
 slint::include_modules!();
 
 const PROBE_ARG: &str = "--internal-probe-titles";
-const LOCAL_TZ_OFFSET_SECS: i64 = 8 * 3600;
+
 const GITHUB_REPO_URL: &str = "https://github.com/EnderBull/fuck-right-click-menu";
 
 struct Controller {
@@ -49,6 +49,9 @@ struct Controller {
     scripts_dir: PathBuf,
     mutation_lock: Arc<Mutex<()>>,
     config: AppConfig,
+    refresh_tx: Option<mpsc::Sender<WorkerJob>>,
+    pending: bool,
+    generation: u64,
     report: ScanReport,
     snapshots_cache: Vec<SnapshotRecord>,
     probed_titles: BTreeMap<String, String>,
@@ -61,6 +64,7 @@ struct Controller {
     zh: bool,
     dark_mode: bool,
     selected_id: String,
+    retired: Vec<std::thread::JoinHandle<()>>,
     mcp_server: Option<McpHttpServer>,
     mcp_error: String,
     loaded_preset: Option<(String, PresetBundle)>,
@@ -84,8 +88,11 @@ impl Controller {
         let mutation_lock = Arc::new(Mutex::new(()));
 
         let mut config = AppConfig::load_or_default(&data_dir);
-        if config.ensure_mcp_token(generate_secure_token_hex) {
-            let _ = config.save(&data_dir);
+        if config.ensure_mcp_token(generate_secure_token_hex)
+            && (config.mcp_auth_token.is_empty() || config.save(&data_dir).is_err())
+        {
+            config.mcp_enabled = false;
+            config.mcp_auth_token.clear();
         }
         let dark_mode = match config.theme {
             ThemePreference::System => detect_windows_dark_theme(),
@@ -98,21 +105,17 @@ impl Controller {
             LanguagePreference::EnUs => false,
         };
 
-        let reg = WinRegistryView::new();
-        let env = WinSystemEnv::new();
-        let report = ContextMenuScanner::new(&reg, &env).scan_all();
-        let snapshots_cache = FileSnapshotStore::new(backups_dir.clone())
-            .list()
-            .unwrap_or_default();
-
         Self {
             data_dir,
             backups_dir,
             scripts_dir,
             mutation_lock,
             config,
-            report,
-            snapshots_cache,
+            pending: false,
+            generation: 0,
+            refresh_tx: None,
+            report: ScanReport::default(),
+            snapshots_cache: Vec::new(),
             probed_titles: BTreeMap::new(),
             probed_icons: BTreeMap::new(),
             entry_icons: HashMap::new(),
@@ -123,6 +126,7 @@ impl Controller {
             zh,
             dark_mode,
             selected_id: String::new(),
+            retired: Vec::new(),
             mcp_server: None,
             mcp_error: String::new(),
             loaded_preset: None,
@@ -132,22 +136,55 @@ impl Controller {
         }
     }
 
-    fn rescan(&mut self) {
-        let reg = WinRegistryView::new();
-        let env = WinSystemEnv::new();
-        self.report = ContextMenuScanner::new(&reg, &env).scan_all();
-        self.refresh_snapshots_cache();
+    fn submit(
+        &mut self,
+        ui: &AppWindow,
+        kind: ChangeKind,
+        apply: impl FnOnce(&mut GuiEngine<'_>) -> Result<MutationOutcome, frcm_core::MutationError>
+            + Send
+            + 'static,
+    ) {
+        if self.pending {
+            self.show_toast(
+                ui,
+                if self.zh {
+                    "请等待上次修改完成"
+                } else {
+                    "A change is still in progress"
+                }
+                .into(),
+                false,
+                false,
+            );
+            return;
+        }
+        self.pending = self
+            .refresh_tx
+            .as_ref()
+            .is_some_and(|tx| tx.send(WorkerJob::Change(kind, Box::new(apply))).is_ok());
+        if !self.pending {
+            self.show_toast(
+                ui,
+                "后台任务不可用 / Worker unavailable".into(),
+                true,
+                false,
+            );
+        }
     }
 
-    fn refresh_snapshots_cache(&mut self) {
-        self.snapshots_cache = FileSnapshotStore::new(self.backups_dir.clone())
-            .list()
-            .unwrap_or_default();
+    fn rescan(&mut self) {
+        self.generation += 1;
+        if let Some(tx) = &self.refresh_tx {
+            let _ = tx.send(WorkerJob::Refresh(self.generation));
+        }
     }
 
     fn snapshot_stats(&self) -> (i32, bool) {
         let total = self.snapshots_cache.len() as i32;
-        let has_undoable = self.snapshots_cache.iter().any(|r| !r.rolled_back);
+        let has_undoable = self
+            .snapshots_cache
+            .iter()
+            .any(|r| !r.rolled_back && r.expected.is_some());
         (total, has_undoable)
     }
 
@@ -181,17 +218,11 @@ impl Controller {
             source_app: SharedString::from(entry.source_app.as_str()),
             scope_label: SharedString::from(scope_label(entry.scope, self.zh)),
             kind_label: SharedString::from(kind_label(entry.kind, entry.is_dead_entry, self.zh)),
-            status_label: SharedString::from(status_label(
-                entry.status,
-                entry.protection,
-                self.zh,
-            )),
+            status_label: SharedString::from(status_label(entry.status, entry.protection, self.zh)),
             enabled: entry.status.is_enabled(),
             is_dead: entry.is_dead_entry,
             is_protected: entry.protection == ProtectionLevel::SystemCritical,
-            protection_reason: SharedString::from(
-                entry.protection_reason.as_deref().unwrap_or(""),
-            ),
+            protection_reason: SharedString::from(entry.protection_reason.as_deref().unwrap_or("")),
             registry_path: SharedString::from(entry.registry_path.as_str()),
             command_or_target: SharedString::from(command_or_target.as_str()),
             item_type_filter: SharedString::from(entry.item_type_filter.as_deref().unwrap_or("")),
@@ -202,11 +233,7 @@ impl Controller {
             )),
             badge_color: Color::from_rgb_u8(r, g, b),
             has_icon: self.entry_icons.contains_key(&entry.id),
-            icon_image: self
-                .entry_icons
-                .get(&entry.id)
-                .cloned()
-                .unwrap_or_default(),
+            icon_image: self.entry_icons.get(&entry.id).cloned().unwrap_or_default(),
             can_toggle,
             can_edit,
             can_delete,
@@ -222,11 +249,13 @@ impl Controller {
 
     fn to_history_item_data(&self, rec: &SnapshotRecord) -> MenuItemData {
         let (before, after) = rec.resolved_before_after(self.zh);
-        let ts = rec.format_timestamp(LOCAL_TZ_OFFSET_SECS);
+        let ts = rec.format_timestamp(frcm_core::snapshot::local_offset(rec.created_unix_secs));
         let short_ts = ts.get(5..).unwrap_or(&ts);
-        let active = !rec.rolled_back;
+        let active = !rec.rolled_back && rec.expected.is_some();
         let diff_preview = format!("{before} → {after}");
-        let title = if !rec.target_name.is_empty() {
+        let title = if !self.zh {
+            format!("Snapshot {}", rec.id)
+        } else if !rec.target_name.is_empty() {
             format!("{} · {}", rec.target_name, rec.action)
         } else {
             rec.action.clone()
@@ -242,15 +271,35 @@ impl Controller {
             display_name: SharedString::from(title.as_str()),
             source_app: SharedString::from(diff_preview.as_str()),
             scope_label: SharedString::from(short_ts),
-            kind_label: SharedString::from(if active {
-                if self.zh { "可回滚" } else { "Undoable" }
+            kind_label: SharedString::from(if rec.expected.is_none() {
+                if self.zh {
+                    "仅供核对"
+                } else {
+                    "Archive"
+                }
+            } else if active {
+                if self.zh {
+                    "可回滚"
+                } else {
+                    "Undoable"
+                }
             } else if self.zh {
                 "已回滚"
             } else {
                 "Rolled Back"
             }),
-            status_label: SharedString::from(if active {
-                if self.zh { "生效中（关闭即回滚）" } else { "Active (Toggle to Undo)" }
+            status_label: SharedString::from(if rec.expected.is_none() {
+                if self.zh {
+                    "不可自动回放"
+                } else {
+                    "Manual review"
+                }
+            } else if active {
+                if self.zh {
+                    "生效中（关闭即回滚）"
+                } else {
+                    "Active (Toggle to Undo)"
+                }
             } else if self.zh {
                 "已还原"
             } else {
@@ -263,7 +312,19 @@ impl Controller {
             registry_path: SharedString::from(rec.touched_paths_summary()),
             command_or_target: SharedString::default(),
             item_type_filter: SharedString::default(),
-            badge_text: SharedString::from(if active { "改" } else { "还" }),
+            badge_text: SharedString::from(if rec.expected.is_none() {
+                "—"
+            } else if !self.zh {
+                if active {
+                    "A"
+                } else {
+                    "R"
+                }
+            } else if active {
+                "改"
+            } else {
+                "还"
+            }),
             badge_color: Color::from_rgb_u8(badge_r, badge_g, badge_b),
             has_icon: false,
             icon_image: Image::default(),
@@ -289,7 +350,10 @@ impl Controller {
                 self.config.sort,
                 self.zh,
             );
-            filtered.iter().map(|r| self.to_history_item_data(r)).collect()
+            filtered
+                .iter()
+                .map(|r| self.to_history_item_data(r))
+                .collect()
         } else {
             let filtered = filter_entries(
                 &self.report.entries,
@@ -474,7 +538,7 @@ impl Controller {
             .iter()
             .filter(|e| {
                 e.is_dead_entry
-                    && e.protection != ProtectionLevel::SystemCritical
+                    && e.protection == ProtectionLevel::ThirdParty
                     && matches!(e.kind, MenuKind::ClassicShell | MenuKind::ClassicCom)
             })
             .count() as i32;
@@ -500,7 +564,11 @@ impl Controller {
                     TemplateInstallState::Partial => 1,
                     TemplateInstallState::Installed => 2,
                 };
-                let scopes_prefix = if self.zh { "生效位置：" } else { "Scopes: " };
+                let scopes_prefix = if self.zh {
+                    "生效位置："
+                } else {
+                    "Scopes: "
+                };
                 TemplateItemData {
                     id: SharedString::from(t.id.as_str()),
                     title: SharedString::from(t.display_name(self.zh)),
@@ -638,7 +706,7 @@ impl Controller {
                     label: SharedString::from(spec.display_name.as_str()),
                     detail: SharedString::from(format!(
                         "{} · {}",
-                        spec.scope.label_zh(),
+                        scope_label(spec.scope, self.zh),
                         spec.command
                     )),
                 });
@@ -684,7 +752,10 @@ impl Controller {
         ui.set_filtered_count(ui_items.len() as i32);
 
         if !self.selected_id.is_empty() {
-            if let Some(found) = ui_items.iter().find(|item| item.id == self.selected_id.as_str()) {
+            if let Some(found) = ui_items
+                .iter()
+                .find(|item| item.id == self.selected_id.as_str())
+            {
                 ui.set_selected_item(found.clone());
             } else if self.nav == NavCategory::History {
                 if let Some(rec) = self
@@ -739,7 +810,7 @@ impl Controller {
     ) {
         if !self.config.mcp_enabled {
             if let Some(mut srv) = self.mcp_server.take() {
-                srv.stop();
+                self.retired.extend(srv.retire());
             }
             self.mcp_error.clear();
             return;
@@ -747,13 +818,14 @@ impl Controller {
         let target_port = self.config.mcp_port;
         let target_token = self.config.mcp_auth_token.clone();
         if let Some(ref srv) = self.mcp_server {
-            if srv.port() == target_port && srv.token() == target_token {
+            if srv.port() == target_port && target_token.len() == 64 {
+                srv.rotate(target_token);
                 self.mcp_error.clear();
                 return;
             }
         }
         if let Some(mut old) = self.mcp_server.take() {
-            old.stop();
+            self.retired.extend(old.retire());
         }
         match McpHttpServer::start(
             target_port,
@@ -781,7 +853,25 @@ impl Controller {
     }
 }
 
+type GuiEngine<'a> = MutationEngine<'a, WinRegistryStore, FileSnapshotStore>;
+type ApplyChange =
+    Box<dyn FnOnce(&mut GuiEngine<'_>) -> Result<MutationOutcome, frcm_core::MutationError> + Send>;
+enum ChangeKind {
+    Editor,
+    Delete,
+    Other,
+}
+fn fresh_report() -> ScanReport {
+    ContextMenuScanner::new(&WinRegistryView::new(), &WinSystemEnv::new()).scan_all()
+}
+fn stale() -> frcm_core::MutationError {
+    frcm_core::MutationError::UnsupportedAction {
+        reason: "目标已改变，请重新扫描 / Target changed, please refresh".into(),
+    }
+}
 enum WorkerJob {
+    Change(ChangeKind, ApplyChange),
+    Refresh(u64),
     ToggleEntry {
         entry: Box<MenuEntry>,
         target_enable: bool,
@@ -792,6 +882,8 @@ enum WorkerJob {
 }
 
 enum WorkerResult {
+    Changed(ChangeKind, Result<MutationOutcome, String>),
+    Refreshed(u64, ScanReport, Vec<SnapshotRecord>),
     ToggleDone {
         display_name: String,
         result: Result<MutationOutcome, String>,
@@ -819,6 +911,32 @@ fn spawn_mutation_worker(
     let handle = std::thread::spawn(move || {
         while let Ok(job) = rx.recv() {
             let outcome = match job {
+                WorkerJob::Change(kind, apply) => {
+                    let res = {
+                        let _guard = mutation_lock.lock().expect("mutation lock poisoned");
+                        let mut store = WinRegistryStore::new();
+                        let mut snaps = FileSnapshotStore::new(backups_dir.clone());
+                        let mut sendto = WinSendToStore::new();
+                        let mut engine = MutationEngine::new(&mut store, &mut snaps)
+                            .with_sendto(&mut sendto)
+                            .with_scripts_dir(scripts_dir.clone());
+                        apply(&mut engine).map_err(|e| e.to_string())
+                    };
+                    if res.is_ok() {
+                        notify_shell_assoc_changed();
+                    }
+                    WorkerResult::Changed(kind, res)
+                }
+                WorkerJob::Refresh(generation) => {
+                    let _guard = mutation_lock.lock().unwrap_or_else(|p| p.into_inner());
+                    let report =
+                        ContextMenuScanner::new(&WinRegistryView::new(), &WinSystemEnv::new())
+                            .scan_all();
+                    let list = FileSnapshotStore::new(backups_dir.clone())
+                        .list()
+                        .unwrap_or_default();
+                    WorkerResult::Refreshed(generation, report, list)
+                }
                 WorkerJob::ToggleEntry {
                     entry,
                     target_enable,
@@ -831,10 +949,15 @@ fn spawn_mutation_worker(
                         let mut engine = MutationEngine::new(&mut store, &mut snaps)
                             .with_sendto(&mut sendto)
                             .with_scripts_dir(scripts_dir.clone());
-                        if target_enable {
-                            engine.enable_entry(&entry)
-                        } else {
-                            engine.disable_entry(&entry)
+                        match fresh_report().entries.into_iter().find(|now| {
+                            now.id == entry.id
+                                && now.registry_path == entry.registry_path
+                                && now.clsid == entry.clsid
+                                && now.command == entry.command
+                        }) {
+                            Some(current) if target_enable => engine.enable_entry(&current),
+                            Some(current) => engine.disable_entry(&current),
+                            None => Err(stale()),
                         }
                     };
                     match res {
@@ -925,7 +1048,7 @@ fn spawn_async_title_probe(
     slot: Arc<Mutex<Option<BTreeMap<String, ComProbeResult>>>>,
     ui_weak: slint::Weak<AppWindow>,
 ) {
-    if targets.is_empty() {
+    if targets.is_empty() || is_process_elevated() {
         return;
     }
     let Ok(exe_path) = std::env::current_exe() else {
@@ -951,38 +1074,48 @@ fn spawn_async_title_probe(
         let Ok(mut child) = cmd.spawn() else {
             return;
         };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(6);
         if let Some(mut stdin) = child.stdin.take() {
-            let _ = stdin.write_all(payload.as_bytes());
+            std::thread::spawn(move || {
+                let _ = stdin.write_all(payload.as_bytes());
+            });
         }
         // Drain stdout on a helper thread so we can enforce a hard 6s timeout on misbehaving COM DLLs
         let stdout_pipe = child.stdout.take();
         let reader_handle = std::thread::spawn(move || {
             let mut out_bytes = Vec::new();
-            if let Some(mut pipe) = stdout_pipe {
-                let _ = pipe.read_to_end(&mut out_bytes);
+            if let Some(pipe) = stdout_pipe {
+                let _ = pipe.take(2 * 1024 * 1024).read_to_end(&mut out_bytes);
             }
             out_bytes
         });
 
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(6);
         let exited_ok = loop {
             match child.try_wait() {
                 Ok(Some(status)) => break status.success(),
                 Ok(None) => {
                     if std::time::Instant::now() >= deadline {
-                        let _ = child.kill();
-                        let _ = child.wait();
+                        if child.kill().is_ok() {
+                            let _ = child.wait();
+                        }
                         break false;
                     }
                     std::thread::sleep(std::time::Duration::from_millis(40));
                 }
                 Err(_) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    if child.kill().is_ok() {
+                        let _ = child.wait();
+                    }
                     break false;
                 }
             }
         };
+        while !reader_handle.is_finished() {
+            if std::time::Instant::now() >= deadline {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
         let stdout_bytes = reader_handle.join().unwrap_or_default();
         if !exited_ok {
             return;
@@ -1053,11 +1186,18 @@ fn main() {
         return;
     }
 
+    let Ok(_lease) = frcm_win_backend::writer_lease() else {
+        eprintln!("Another writer is active or profile unavailable");
+        return;
+    };
     let ui = AppWindow::new().expect("Failed to initialize Slint UI window");
     ui.global::<Theme>()
         .set_reduced_motion(detect_windows_reduced_motion());
     ui.set_is_admin(is_process_elevated());
-    ui.set_app_version(SharedString::from(format!("v{}", env!("CARGO_PKG_VERSION"))));
+    ui.set_app_version(SharedString::from(format!(
+        "v{}",
+        env!("CARGO_PKG_VERSION")
+    )));
     ui.set_github_repo_url(SharedString::from(GITHUB_REPO_URL));
 
     let mcp_notices: Arc<Mutex<VecDeque<McpMutationNotice>>> =
@@ -1162,8 +1302,7 @@ fn main() {
     }
 
     // Background FIFO worker for zero-jank optimistic toggle & rollback animations
-    let worker_results: Arc<Mutex<VecDeque<WorkerResult>>> =
-        Arc::new(Mutex::new(VecDeque::new()));
+    let worker_results: Arc<Mutex<VecDeque<WorkerResult>>> = Arc::new(Mutex::new(VecDeque::new()));
     let (worker_tx, worker_handle) = spawn_mutation_worker(
         ctrl.borrow().backups_dir.clone(),
         ctrl.borrow().scripts_dir.clone(),
@@ -1174,6 +1313,8 @@ fn main() {
     {
         let ctrl = Rc::clone(&ctrl);
         let results = Arc::clone(&worker_results);
+        let icons = Arc::clone(&icon_slot);
+        let titles = Arc::clone(&probed_slot);
         let ui_weak = ui.as_weak();
         ui.on_worker_result_ready(move || {
             let drained: Vec<WorkerResult> = results
@@ -1189,6 +1330,60 @@ fn main() {
             let mut c = ctrl.borrow_mut();
             for item in drained {
                 match item {
+                    WorkerResult::Changed(kind, res) => {
+                        c.pending = false;
+                        c.rescan();
+                        match res {
+                            Ok(out) => {
+                                match kind {
+                                    ChangeKind::Editor => {
+                                        ui.set_editor_open(false);
+                                        ui.set_editor_error(SharedString::default());
+                                    }
+                                    ChangeKind::Delete => {
+                                        c.selected_id.clear();
+                                        ui.set_drawer_open(false);
+                                    }
+                                    ChangeKind::Other => {}
+                                }
+                                let msg = if c.zh {
+                                    format!("已备份并{}（快照 {}）", out.action, out.snapshot_id)
+                                } else {
+                                    format!(
+                                        "Updated {} item(s) · Snapshot {}",
+                                        out.affected_count, out.snapshot_id
+                                    )
+                                };
+                                c.show_toast(&ui, msg, false, out.requires_explorer_restart);
+                            }
+                            Err(err) => {
+                                if matches!(kind, ChangeKind::Editor) {
+                                    ui.set_editor_error(err.clone().into());
+                                }
+                                c.show_toast(&ui, err, true, false);
+                            }
+                        }
+                    }
+                    WorkerResult::Refreshed(generation, report, list) => {
+                        if generation != c.generation {
+                            continue;
+                        }
+                        ui.set_cleanup_armed(false);
+                        c.report = report;
+                        c.snapshots_cache = list;
+                        c.sync_ui(&ui);
+                        spawn_async_icon_extraction(
+                            c.report.entries.clone(),
+                            c.probed_icons.clone(),
+                            Arc::clone(&icons),
+                            ui_weak.clone(),
+                        );
+                        spawn_async_title_probe(
+                            collect_probe_targets(&c.report.entries),
+                            Arc::clone(&titles),
+                            ui_weak.clone(),
+                        );
+                    }
                     WorkerResult::ToggleDone {
                         display_name,
                         result,
@@ -1199,6 +1394,7 @@ fn main() {
                             if let Some(list) = snapshots {
                                 c.snapshots_cache = list;
                             }
+                            c.rescan();
                             c.sync_meta_counts(&ui);
                             if c.nav == NavCategory::History {
                                 c.sync_ui(&ui);
@@ -1215,6 +1411,7 @@ fn main() {
                         }
                         Err(err) => {
                             if let Some(report) = fallback_report {
+                                ui.set_cleanup_armed(false);
                                 c.report = report;
                             }
                             c.sync_ui(&ui);
@@ -1226,6 +1423,7 @@ fn main() {
                         snapshots,
                         report,
                     } => {
+                        ui.set_cleanup_armed(false);
                         c.report = report;
                         c.snapshots_cache = snapshots;
                         match result {
@@ -1255,18 +1453,8 @@ fn main() {
         });
     }
 
-    // Kick off non-blocking authentic icon extraction & isolated COM probing after first paint
-    spawn_async_icon_extraction(
-        ctrl.borrow().report.entries.clone(),
-        BTreeMap::new(),
-        Arc::clone(&icon_slot),
-        ui.as_weak(),
-    );
-    spawn_async_title_probe(
-        collect_probe_targets(&ctrl.borrow().report.entries),
-        Arc::clone(&probed_slot),
-        ui.as_weak(),
-    );
+    ctrl.borrow_mut().refresh_tx = Some(worker_tx.clone());
+    ctrl.borrow_mut().rescan();
 
     // Navigation & Filter & Search & Density & Sort
     {
@@ -1276,7 +1464,7 @@ fn main() {
             let mut c = ctrl.borrow_mut();
             c.nav = NavCategory::from_index(idx);
             if c.nav == NavCategory::History {
-                c.refresh_snapshots_cache();
+                c.rescan();
             }
             if let Some(ui) = ui_weak.upgrade() {
                 ui.set_drawer_open(false);
@@ -1399,7 +1587,7 @@ fn main() {
                 if let Some(rec) = c
                     .snapshots_cache
                     .iter_mut()
-                    .find(|r| r.id == id.as_str() && !r.rolled_back)
+                    .find(|r| r.id == id.as_str() && !r.rolled_back && r.expected.is_some())
                 {
                     rec.rolled_back = true;
                     let rec_clone = rec.clone();
@@ -1450,24 +1638,19 @@ fn main() {
             };
 
             // Apply optimistic state immediately (<0.2ms) so ToggleSwitch glides at full 60/120fps
-            let shared_clsid = if matches!(
-                entry.kind,
-                MenuKind::ClassicCom | MenuKind::Win11ModernCom
-            ) {
-                entry.clsid.clone()
-            } else {
-                None
-            };
+            let shared_clsid =
+                if matches!(entry.kind, MenuKind::ClassicCom | MenuKind::Win11ModernCom) {
+                    entry.clsid.clone()
+                } else {
+                    None
+                };
 
             let mut patched_entries: Vec<MenuEntry> = Vec::new();
             for item in &mut c.report.entries {
                 let matched = item.id == entry.id
                     || shared_clsid.as_deref().is_some_and(|clsid| {
                         item.clsid.as_deref() == Some(clsid)
-                            && matches!(
-                                item.kind,
-                                MenuKind::ClassicCom | MenuKind::Win11ModernCom
-                            )
+                            && matches!(item.kind, MenuKind::ClassicCom | MenuKind::Win11ModernCom)
                     });
                 if matched && item.protection != ProtectionLevel::SystemCritical {
                     item.status = optimistic_status;
@@ -1509,7 +1692,7 @@ fn main() {
             if let Some(rec) = c
                 .snapshots_cache
                 .iter_mut()
-                .find(|r| r.id == id.as_str() && !r.rolled_back)
+                .find(|r| r.id == id.as_str() && !r.rolled_back && r.expected.is_some())
             {
                 rec.rolled_back = true;
                 let rec_clone = rec.clone();
@@ -1528,7 +1711,8 @@ fn main() {
         let ui_weak = ui.as_weak();
         ui.on_item_deleted(move |id| {
             let mut c = ctrl.borrow_mut();
-            let Some(mut entry) = c
+            let Some(ui) = ui_weak.upgrade() else { return };
+            let Some(entry) = c
                 .report
                 .entries
                 .iter()
@@ -1537,39 +1721,12 @@ fn main() {
             else {
                 return;
             };
-            entry.display_name = effective_display_name(&entry, &c.probed_titles, c.zh);
-
-            let res = {
-                let _guard = c.mutation_lock.lock().unwrap_or_else(|p| p.into_inner());
-                let mut store = WinRegistryStore::new();
-                let mut snaps = FileSnapshotStore::new(c.backups_dir.clone());
-                let mut sendto = WinSendToStore::new();
-                MutationEngine::new(&mut store, &mut snaps)
-                    .with_sendto(&mut sendto)
-                    .with_scripts_dir(c.scripts_dir.clone())
-                    .delete_entry(&entry)
-            };
-
-            if let Some(ui) = ui_weak.upgrade() {
-                match res {
-                    Ok(out) => {
-                        notify_shell_assoc_changed();
-                        c.selected_id.clear();
-                        ui.set_drawer_open(false);
-                        c.rescan();
-                        c.sync_ui(&ui);
-                        let msg = if c.zh {
-                            format!("已备份 .reg 并删除（可一键撤销，快照 {}）", out.snapshot_id)
-                        } else {
-                            format!("Backed up .reg & deleted (snapshot {})", out.snapshot_id)
-                        };
-                        c.show_toast(&ui, msg, false, out.requires_explorer_restart);
-                    }
-                    Err(err) => {
-                        c.show_toast(&ui, err.to_string(), true, false);
-                    }
+            c.submit(&ui, ChangeKind::Delete, move |engine| {
+                if !fresh_report().entries.contains(&entry) {
+                    return Err(stale());
                 }
-            }
+                engine.delete_entry(&entry)
+            });
         });
     }
 
@@ -1579,36 +1736,16 @@ fn main() {
         let ui_weak = ui.as_weak();
         ui.on_clean_dead_clicked(move || {
             let mut c = ctrl.borrow_mut();
+            let Some(ui) = ui_weak.upgrade() else { return };
             let entries = c.report.entries.clone();
-            let res = {
-                let _guard = c.mutation_lock.lock().unwrap_or_else(|p| p.into_inner());
-                let mut store = WinRegistryStore::new();
-                let mut snaps = FileSnapshotStore::new(c.backups_dir.clone());
-                MutationEngine::new(&mut store, &mut snaps).clean_dead_entries(&entries)
-            };
-
-            if let Some(ui) = ui_weak.upgrade() {
-                match res {
-                    Ok(out) => {
-                        notify_shell_assoc_changed();
-                        c.rescan();
-                        c.sync_ui(&ui);
-                        let msg = if c.zh {
-                            format!(
-                                "已备份并清理 {} 个失效残余（快照 {}）",
-                                out.affected_count, out.snapshot_id
-                            )
-                        } else {
-                            format!(
-                                "Cleaned {} dead entries (snapshot {})",
-                                out.affected_count, out.snapshot_id
-                            )
-                        };
-                        c.show_toast(&ui, msg, false, out.requires_explorer_restart);
-                    }
-                    Err(err) => c.show_toast(&ui, err.to_string(), true, false),
-                }
-            }
+            c.submit(&ui, ChangeKind::Other, move |engine| {
+                let verified: Vec<_> = fresh_report()
+                    .entries
+                    .into_iter()
+                    .filter(|e| entries.contains(e))
+                    .collect();
+                engine.clean_dead_entries(&verified)
+            });
         });
     }
 
@@ -1619,28 +1756,10 @@ fn main() {
         ui.on_toggle_win11_style(move || {
             let mut c = ctrl.borrow_mut();
             let target_classic = !c.report.summary.win11_classic_menu_enabled;
-            let res = {
-                let _guard = c.mutation_lock.lock().unwrap_or_else(|p| p.into_inner());
-                let mut store = WinRegistryStore::new();
-                let mut snaps = FileSnapshotStore::new(c.backups_dir.clone());
-                MutationEngine::new(&mut store, &mut snaps).set_win11_classic_menu(target_classic)
-            };
-
-            if let Some(ui) = ui_weak.upgrade() {
-                match res {
-                    Ok(out) => {
-                        c.rescan();
-                        c.sync_ui(&ui);
-                        let msg = if c.zh {
-                            format!("{} — 请点击右侧按钮重启资源管理器生效", out.action)
-                        } else {
-                            format!("Switched Win11 menu style (snapshot {}) — restart Explorer to apply", out.snapshot_id)
-                        };
-                        c.show_toast(&ui, msg, false, true);
-                    }
-                    Err(err) => c.show_toast(&ui, err.to_string(), true, false),
-                }
-            }
+            let Some(ui) = ui_weak.upgrade() else { return };
+            c.submit(&ui, ChangeKind::Other, move |engine| {
+                engine.set_win11_classic_menu(target_classic)
+            });
         });
     }
 
@@ -1649,33 +1768,24 @@ fn main() {
         let ctrl = Rc::clone(&ctrl);
         let ui_weak = ui.as_weak();
         ui.on_undo_latest_clicked(move || {
-            let mut c = ctrl.borrow_mut();
-            let res = {
-                let _guard = c.mutation_lock.lock().unwrap_or_else(|p| p.into_inner());
-                let mut store = WinRegistryStore::new();
-                let mut snaps = FileSnapshotStore::new(c.backups_dir.clone());
-                let mut sendto = WinSendToStore::new();
-                MutationEngine::new(&mut store, &mut snaps)
-                    .with_sendto(&mut sendto)
-                    .with_scripts_dir(c.scripts_dir.clone())
-                    .rollback_latest()
-            };
-
-            if let Some(ui) = ui_weak.upgrade() {
-                match res {
-                    Ok(rec) => {
-                        notify_shell_assoc_changed();
-                        c.rescan();
-                        c.sync_ui(&ui);
-                        let msg = if c.zh {
-                            format!("已一键撤销：{}（{}）", rec.action, rec.id)
-                        } else {
-                            format!("Rolled back snapshot {}", rec.id)
-                        };
-                        c.show_toast(&ui, msg, false, true);
-                    }
-                    Err(err) => c.show_toast(&ui, err.to_string(), true, false),
+            let c = ctrl.borrow();
+            if let Some(rec) = c
+                .snapshots_cache
+                .iter()
+                .find(|r| !r.rolled_back && r.expected.is_some())
+            {
+                if let Some(tx) = &c.refresh_tx {
+                    let _ = tx.send(WorkerJob::RollbackSnapshot {
+                        snapshot_id: rec.id.clone(),
+                    });
                 }
+            } else if let Some(ui) = ui_weak.upgrade() {
+                c.show_toast(
+                    &ui,
+                    "没有可撤销的记录 / Nothing to undo".into(),
+                    false,
+                    false,
+                );
             }
         });
     }
@@ -1694,39 +1804,9 @@ fn main() {
         });
     }
 
-    // Rescan
     {
         let ctrl = Rc::clone(&ctrl);
-        let slot = Arc::clone(&probed_slot);
-        let icon_slot = Arc::clone(&icon_slot);
-        let ui_weak = ui.as_weak();
-        ui.on_rescan_clicked(move || {
-            let (entries, probed_icons, targets) = {
-                let mut c = ctrl.borrow_mut();
-                c.rescan();
-                if let Some(ui) = ui_weak.upgrade() {
-                    c.sync_ui(&ui);
-                    let msg = if c.zh {
-                        format!("重新扫描完成，共发现 {} 个右键菜单项", c.report.summary.total)
-                    } else {
-                        format!("Rescan complete: {} entries found", c.report.summary.total)
-                    };
-                    c.show_toast(&ui, msg, false, false);
-                }
-                (
-                    c.report.entries.clone(),
-                    c.probed_icons.clone(),
-                    collect_probe_targets(&c.report.entries),
-                )
-            };
-            spawn_async_icon_extraction(
-                entries,
-                probed_icons,
-                Arc::clone(&icon_slot),
-                ui_weak.clone(),
-            );
-            spawn_async_title_probe(targets, Arc::clone(&slot), ui_weak.clone());
-        });
+        ui.on_rescan_clicked(move || ctrl.borrow_mut().rescan());
     }
 
     // Restart Explorer
@@ -1739,9 +1819,9 @@ fn main() {
                 match restart_explorer() {
                     Ok(()) => {
                         let msg = if c.zh {
-                            "已安全重启资源管理器，最新右键菜单设置已生效".to_string()
+                            "已请求重启，请核对菜单".to_string()
                         } else {
-                            "Explorer restarted — context menu changes are now active".to_string()
+                            "Restart requested. Verify the menu.".to_string()
                         };
                         c.show_toast(&ui, msg, false, false);
                     }
@@ -1761,9 +1841,9 @@ fn main() {
                 match open_in_regedit(path.as_str()) {
                     Ok(()) => {
                         let msg = if c.zh {
-                            "已启动注册表编辑器并尝试定位该路径".to_string()
+                            "已打开注册表编辑器，请复制路径手动定位".to_string()
                         } else {
-                            "Opened Registry Editor at target path".to_string()
+                            "Opened Registry Editor. Copy the path to navigate.".to_string()
                         };
                         c.show_toast(&ui, msg, false, false);
                     }
@@ -1850,8 +1930,20 @@ fn main() {
         let ui_weak = ui.as_weak();
         ui.on_mcp_toggle_clicked(move || {
             let mut c = ctrl.borrow_mut();
-            c.config.mcp_enabled = !c.config.mcp_enabled;
-            c.save_config();
+            let mut updated = c.config.clone();
+            updated.mcp_enabled = !updated.mcp_enabled;
+            if updated.save(&c.data_dir).is_err() {
+                if let Some(ui) = ui_weak.upgrade() {
+                    c.show_toast(
+                        &ui,
+                        "设置保存失败 / Cannot save settings".into(),
+                        true,
+                        false,
+                    )
+                }
+                return;
+            }
+            c.config = updated;
             c.apply_mcp_server_state(Arc::clone(&notices), ui_weak.clone());
             if let Some(ui) = ui_weak.upgrade() {
                 c.sync_meta_counts(&ui);
@@ -1860,9 +1952,15 @@ fn main() {
                 } else {
                     let msg = if c.config.mcp_enabled {
                         if c.zh {
-                            format!("本地 MCP 服务已启动：http://127.0.0.1:{}/mcp", c.config.mcp_port)
+                            format!(
+                                "本地 MCP 服务已启动：http://127.0.0.1:{}/mcp",
+                                c.config.mcp_port
+                            )
                         } else {
-                            format!("MCP server listening on http://127.0.0.1:{}/mcp", c.config.mcp_port)
+                            format!(
+                                "MCP server listening on http://127.0.0.1:{}/mcp",
+                                c.config.mcp_port
+                            )
                         }
                     } else if c.zh {
                         "本地 MCP 服务已停止".to_string()
@@ -1886,8 +1984,18 @@ fn main() {
             };
             match port_str.trim().parse::<u16>() {
                 Ok(p) if p >= 1024 => {
-                    c.config.mcp_port = p;
-                    c.save_config();
+                    let mut updated = c.config.clone();
+                    updated.mcp_port = p;
+                    if updated.save(&c.data_dir).is_err() {
+                        c.show_toast(
+                            &ui,
+                            "设置保存失败 / Cannot save settings".into(),
+                            true,
+                            false,
+                        );
+                        return;
+                    }
+                    c.config = updated;
                     c.apply_mcp_server_state(Arc::clone(&notices), ui_weak.clone());
                     c.sync_meta_counts(&ui);
                     if !c.mcp_error.is_empty() {
@@ -1921,11 +2029,27 @@ fn main() {
         let ui_weak = ui.as_weak();
         ui.on_mcp_rotate_token_clicked(move || {
             let mut c = ctrl.borrow_mut();
-            c.config.mcp_auth_token = generate_secure_token_hex();
-            c.save_config();
+            let mut updated = c.config.clone();
+            updated.mcp_auth_token = generate_secure_token_hex();
+            if updated.mcp_auth_token.len() != 64 || updated.save(&c.data_dir).is_err() {
+                if let Some(ui) = ui_weak.upgrade() {
+                    c.show_toast(
+                        &ui,
+                        "令牌更新失败 / Token rotation failed".into(),
+                        true,
+                        false,
+                    )
+                }
+                return;
+            }
+            c.config = updated;
             c.apply_mcp_server_state(Arc::clone(&notices), ui_weak.clone());
             if let Some(ui) = ui_weak.upgrade() {
                 c.sync_meta_counts(&ui);
+                if !c.mcp_error.is_empty() {
+                    c.show_toast(&ui, c.mcp_error.clone(), true, false);
+                    return;
+                }
                 let msg = if c.zh {
                     "已重置 MCP 安全访问令牌，请重新复制客户端配置 JSON".to_string()
                 } else {
@@ -1940,7 +2064,6 @@ fn main() {
     {
         let ctrl = Rc::clone(&ctrl);
         let notices = Arc::clone(&mcp_notices);
-        let icon_slot = Arc::clone(&icon_slot);
         let ui_weak = ui.as_weak();
         ui.on_mcp_mutation_ready(move || {
             let drained: Vec<McpMutationNotice> = notices
@@ -1953,7 +2076,7 @@ fn main() {
             let Some(ui) = ui_weak.upgrade() else {
                 return;
             };
-            let (entries, probed_icons) = {
+            {
                 let mut c = ctrl.borrow_mut();
                 c.rescan();
                 c.sync_ui(&ui);
@@ -1961,18 +2084,16 @@ fn main() {
                     let msg = if c.zh {
                         format!("AI (MCP) 已执行：{}", last.action)
                     } else {
-                        format!("MCP Agent executed: {}", last.action)
+                        "MCP changes saved. Refreshing menus…".to_string()
                     };
-                    c.show_toast(&ui, msg, false, last.requires_explorer_restart);
+                    c.show_toast(
+                        &ui,
+                        msg,
+                        false,
+                        drained.iter().any(|n| n.requires_explorer_restart),
+                    );
                 }
-                (c.report.entries.clone(), c.probed_icons.clone())
-            };
-            spawn_async_icon_extraction(
-                entries,
-                probed_icons,
-                Arc::clone(&icon_slot),
-                ui_weak.clone(),
-            );
+            }
         });
     }
 
@@ -2132,9 +2253,7 @@ fn main() {
                 ui.set_editor_edit_id(id);
                 ui.set_editor_scope(scope_idx);
                 ui.set_editor_name(SharedString::from(shown_name));
-                ui.set_editor_command(SharedString::from(
-                    entry.command.as_deref().unwrap_or(""),
-                ));
+                ui.set_editor_command(SharedString::from(entry.command.as_deref().unwrap_or("")));
                 ui.set_editor_icon(SharedString::from(
                     entry.icon_location.as_deref().unwrap_or(""),
                 ));
@@ -2171,7 +2290,11 @@ fn main() {
             };
             if let Some(path) = browse_file_dialog(title, &filters) {
                 if let Some(ui) = ui_weak.upgrade() {
-                    let arg = if ui.get_editor_scope() >= 2 { "%V" } else { "%1" };
+                    let arg = if ui.get_editor_scope() >= 2 {
+                        "%V"
+                    } else {
+                        "%1"
+                    };
                     ui.set_editor_command(SharedString::from(format!("\"{path}\" \"{arg}\"")));
                     if ui.get_editor_icon().trim().is_empty() {
                         ui.set_editor_icon(SharedString::from(format!("{path},0")));
@@ -2263,7 +2386,6 @@ fn main() {
 
     {
         let ctrl = Rc::clone(&ctrl);
-        let icon_slot = Arc::clone(&icon_slot);
         let ui_weak = ui.as_weak();
         ui.on_editor_submit_clicked(move || {
             let Some(ui) = ui_weak.upgrade() else {
@@ -2273,85 +2395,45 @@ fn main() {
             let tab = ui.get_editor_tab();
             let is_edit = ui.get_editor_is_edit();
 
-            let res = {
-                let _guard = c.mutation_lock.lock().unwrap_or_else(|p| p.into_inner());
-                let mut store = WinRegistryStore::new();
-                let mut snaps = FileSnapshotStore::new(c.backups_dir.clone());
-                let mut sendto = WinSendToStore::new();
-                let mut engine = MutationEngine::new(&mut store, &mut snaps)
-                    .with_sendto(&mut sendto)
-                    .with_scripts_dir(c.scripts_dir.clone());
-
-                if tab == 1 && !is_edit {
-                    engine.add_sendto_shortcut(
-                        ui.get_editor_name().as_str(),
-                        ui.get_editor_sendto_target().as_str(),
-                        ui.get_editor_sendto_args().as_str(),
-                    )
-                } else {
-                    let scope = match ui.get_editor_scope() {
-                        1 => MenuScope::Directory,
-                        2 => MenuScope::DirectoryBackground,
-                        3 => MenuScope::DesktopBackground,
-                        _ => MenuScope::AllFiles,
-                    };
-                    let icon_raw = ui.get_editor_icon().to_string();
-                    let spec = CustomMenuSpec {
-                        scope,
-                        display_name: ui.get_editor_name().to_string(),
-                        command: ui.get_editor_command().to_string(),
-                        icon_location: (!icon_raw.trim().is_empty()).then_some(icon_raw),
-                        extended_shift_only: ui.get_editor_shift_only(),
-                        position: CustomMenuPosition::from_index(ui.get_editor_position()),
-                    };
-                    if is_edit {
-                        let edit_id = ui.get_editor_edit_id().to_string();
-                        if let Some(mut entry) = c
-                            .report
-                            .entries
-                            .iter()
-                            .find(|e| e.id == edit_id)
-                            .cloned()
-                        {
-                            entry.display_name =
-                                effective_display_name(&entry, &c.probed_titles, c.zh);
-                            engine.update_custom_shell_entry(&entry, &spec)
-                        } else {
-                            Err(frcm_core::MutationError::UnsupportedAction {
-                                reason: "未找到待编辑的原始菜单项".to_string(),
-                            })
-                        }
-                    } else {
-                        engine.create_custom_shell_entry(&spec)
-                    }
-                }
+            if tab == 1 && !is_edit {
+                let name = ui.get_editor_name().to_string();
+                let target = ui.get_editor_sendto_target().to_string();
+                let args = ui.get_editor_sendto_args().to_string();
+                c.submit(&ui, ChangeKind::Editor, move |engine| {
+                    engine.add_sendto_shortcut(&name, &target, &args)
+                });
+                return;
+            }
+            let scope = match ui.get_editor_scope() {
+                1 => MenuScope::Directory,
+                2 => MenuScope::DirectoryBackground,
+                3 => MenuScope::DesktopBackground,
+                _ => MenuScope::AllFiles,
+            };
+            let icon_raw = ui.get_editor_icon().to_string();
+            let spec = CustomMenuSpec {
+                scope,
+                display_name: ui.get_editor_name().to_string(),
+                command: ui.get_editor_command().to_string(),
+                icon_location: (!icon_raw.trim().is_empty()).then_some(icon_raw),
+                extended_shift_only: ui.get_editor_shift_only(),
+                position: CustomMenuPosition::from_index(ui.get_editor_position()),
             };
 
-            match res {
-                Ok(out) => {
-                    notify_shell_assoc_changed();
-                    ui.set_editor_open(false);
-                    ui.set_editor_error(SharedString::default());
-                    c.rescan();
-                    c.sync_ui(&ui);
-                    let entries_clone = c.report.entries.clone();
-                    let probed_icons = c.probed_icons.clone();
-                    spawn_async_icon_extraction(
-                        entries_clone,
-                        probed_icons,
-                        Arc::clone(&icon_slot),
-                        ui_weak.clone(),
-                    );
-                    let msg = if c.zh {
-                        format!("已自动备份并保存：{}（快照 {}）", out.action, out.snapshot_id)
-                    } else {
-                        format!("Saved with snapshot {} — {}", out.snapshot_id, out.action)
-                    };
-                    c.show_toast(&ui, msg, false, out.requires_explorer_restart);
-                }
-                Err(err) => {
-                    ui.set_editor_error(SharedString::from(err.to_string()));
-                }
+            if is_edit {
+                let id = ui.get_editor_edit_id().to_string();
+                let entry = c.report.entries.iter().find(|e| e.id == id).cloned();
+                c.submit(&ui, ChangeKind::Editor, move |engine| {
+                    let entry = entry.ok_or_else(stale)?;
+                    if !fresh_report().entries.contains(&entry) {
+                        return Err(stale());
+                    }
+                    engine.update_custom_shell_entry(&entry, &spec)
+                });
+            } else {
+                c.submit(&ui, ChangeKind::Editor, move |engine| {
+                    engine.create_custom_shell_entry(&spec)
+                });
             }
         });
     }
@@ -2359,7 +2441,6 @@ fn main() {
     // Phase 5 Practical Templates Library & Portable JSON Preset callbacks
     {
         let ctrl = Rc::clone(&ctrl);
-        let icon_slot = Arc::clone(&icon_slot);
         let ui_weak = ui.as_weak();
         ui.on_template_action_clicked(move |tpl_id, install| {
             let Some(ui) = ui_weak.upgrade() else {
@@ -2369,42 +2450,14 @@ fn main() {
                 return;
             };
             let mut c = ctrl.borrow_mut();
-            let res = {
-                let _guard = c.mutation_lock.lock().unwrap_or_else(|p| p.into_inner());
-                let mut store = WinRegistryStore::new();
-                let mut snaps = FileSnapshotStore::new(c.backups_dir.clone());
-                let mut engine = MutationEngine::new(&mut store, &mut snaps)
-                    .with_scripts_dir(c.scripts_dir.clone());
+            let zh = c.zh;
+            c.submit(&ui, ChangeKind::Other, move |engine| {
                 if install {
-                    engine.install_template(&tpl, c.zh)
+                    engine.install_template(&tpl, zh)
                 } else {
-                    engine.uninstall_template(&tpl, c.zh)
+                    engine.uninstall_template(&tpl, zh)
                 }
-            };
-            match res {
-                Ok(out) => {
-                    notify_shell_assoc_changed();
-                    c.rescan();
-                    c.sync_ui(&ui);
-                    let entries_clone = c.report.entries.clone();
-                    let probed_icons = c.probed_icons.clone();
-                    spawn_async_icon_extraction(
-                        entries_clone,
-                        probed_icons,
-                        Arc::clone(&icon_slot),
-                        ui_weak.clone(),
-                    );
-                    let msg = if c.zh {
-                        format!("已自动备份并{}（快照 {}）", out.action, out.snapshot_id)
-                    } else {
-                        format!("Saved snapshot {} — {}", out.snapshot_id, out.action)
-                    };
-                    c.show_toast(&ui, msg, false, out.requires_explorer_restart);
-                }
-                Err(err) => {
-                    c.show_toast(&ui, err.to_string(), true, false);
-                }
-            }
+            });
         });
     }
 
@@ -2422,9 +2475,15 @@ fn main() {
                 "Export Context Menu Preset (JSON)"
             };
             let filters = if c.zh {
-                [("JSON 方案文件 (*.json)", "*.json"), ("所有文件 (*.*)", "*.*")]
+                [
+                    ("JSON 方案文件 (*.json)", "*.json"),
+                    ("所有文件 (*.*)", "*.*"),
+                ]
             } else {
-                [("JSON Preset (*.json)", "*.json"), ("All Files (*.*)", "*.*")]
+                [
+                    ("JSON Preset (*.json)", "*.json"),
+                    ("All Files (*.*)", "*.*"),
+                ]
             };
             if let Some(path) = save_file_dialog(title, "frcm-preset.json", "json", &filters) {
                 let bundle = export_preset(&c.report, env!("CARGO_PKG_VERSION"));
@@ -2486,15 +2545,37 @@ fn main() {
                 "Select Preset JSON File to Import"
             };
             let filters = if zh {
-                [("JSON 方案文件 (*.json)", "*.json"), ("所有文件 (*.*)", "*.*")]
+                [
+                    ("JSON 方案文件 (*.json)", "*.json"),
+                    ("所有文件 (*.*)", "*.*"),
+                ]
             } else {
-                [("JSON Preset (*.json)", "*.json"), ("All Files (*.*)", "*.*")]
+                [
+                    ("JSON Preset (*.json)", "*.json"),
+                    ("All Files (*.*)", "*.*"),
+                ]
             };
             let Some(path) = browse_file_dialog(title, &filters) else {
                 return;
             };
             let mut c = ctrl.borrow_mut();
-            let raw = match std::fs::read_to_string(&path) {
+            if std::fs::metadata(&path).map_or(true, |m| m.len() > 2 * 1024 * 1024) {
+                c.show_toast(
+                    &ui,
+                    "预设不可读或超过 2 MiB / Invalid preset size".into(),
+                    true,
+                    false,
+                );
+                return;
+            }
+            let raw = match std::fs::File::open(&path).and_then(|file| {
+                let mut raw = String::new();
+                file.take(2 * 1024 * 1024 + 1).read_to_string(&mut raw)?;
+                if raw.len() > 2 * 1024 * 1024 {
+                    return Err(std::io::Error::other("Preset exceeds 2 MiB"));
+                }
+                Ok(raw)
+            }) {
                 Ok(s) => s,
                 Err(err) => {
                     c.show_toast(&ui, format!("读取方案文件失败: {err}"), true, false);
@@ -2521,6 +2602,10 @@ fn main() {
                     )
                 };
                 c.show_toast(&ui, msg, true, false);
+                return;
+            }
+            if let Err(e) = bundle.validate() {
+                c.show_toast(&ui, e, true, false);
                 return;
             }
             let file_label = std::path::Path::new(&path)
@@ -2553,7 +2638,6 @@ fn main() {
 
     {
         let ctrl = Rc::clone(&ctrl);
-        let icon_slot = Arc::clone(&icon_slot);
         let ui_weak = ui.as_weak();
         ui.on_preset_apply_clicked(move || {
             let Some(ui) = ui_weak.upgrade() else {
@@ -2573,46 +2657,14 @@ fn main() {
                 c.show_toast(&ui, msg, false, false);
                 return;
             }
-            let apply_res = {
-                let _guard = c.mutation_lock.lock().unwrap_or_else(|p| p.into_inner());
-                let mut store = WinRegistryStore::new();
-                let mut snaps = FileSnapshotStore::new(c.backups_dir.clone());
-                let mut sendto = WinSendToStore::new();
-                let mut engine = MutationEngine::new(&mut store, &mut snaps)
-                    .with_sendto(&mut sendto)
-                    .with_scripts_dir(c.scripts_dir.clone());
-                engine.apply_preset_plan(&plan, &c.report, c.zh)
-            };
-            match apply_res {
-                Ok(out) => {
-                    notify_shell_assoc_changed();
-                    c.rescan();
-                    c.sync_ui(&ui);
-                    let entries_clone = c.report.entries.clone();
-                    let probed_icons = c.probed_icons.clone();
-                    spawn_async_icon_extraction(
-                        entries_clone,
-                        probed_icons,
-                        Arc::clone(&icon_slot),
-                        ui_weak.clone(),
-                    );
-                    let msg = if c.zh {
-                        format!(
-                            "已原子应用方案（快照 {}），点左下角可一键整体撤销",
-                            out.snapshot_id
-                        )
-                    } else {
-                        format!(
-                            "Applied preset atomically (snapshot {}); undo anytime in one click",
-                            out.snapshot_id
-                        )
-                    };
-                    c.show_toast(&ui, msg, false, out.requires_explorer_restart);
+            let zh = c.zh;
+            let report = c.report.clone();
+            c.submit(&ui, ChangeKind::Other, move |engine| {
+                if report != fresh_report() {
+                    return Err(stale());
                 }
-                Err(err) => {
-                    c.show_toast(&ui, err.to_string(), true, false);
-                }
-            }
+                engine.apply_preset_plan(&plan, &report, zh)
+            });
         });
     }
 
@@ -2629,10 +2681,16 @@ fn main() {
     ui.run().expect("Slint event loop failed");
 
     // Graceful shutdown (P1 #8): stop MCP immediately and drain any in-flight FIFO worker writes
-    if let Some(mut srv) = ctrl.borrow_mut().mcp_server.take() {
-        srv.stop();
+    let mut state = ctrl.borrow_mut();
+    if let Some(mut srv) = state.mcp_server.take() {
+        state.retired.extend(srv.retire());
     }
+    for thread in state.retired.drain(..) {
+        thread.join().expect("HTTP shutdown failed");
+    }
+    state.refresh_tx.take();
+    drop(state);
     drop(worker_tx);
     drop(ui);
-    let _ = worker_handle.join();
+    worker_handle.join().expect("Worker failed");
 }

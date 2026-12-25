@@ -46,6 +46,21 @@ pub trait RegistryView {
 
 /// Mutable registry store used strictly behind `MutationEngine` and snapshot guards.
 pub trait RegistryStore: RegistryView {
+    fn checked_value(
+        &self,
+        h: RegistryHive,
+        p: &str,
+        n: &str,
+    ) -> Result<Option<RegistryValue>, MutationError> {
+        Ok(self.get_value(h, p, n))
+    }
+    fn checked_exists(&self, h: RegistryHive, p: &str) -> Result<bool, MutationError> {
+        Ok(self.key_exists(h, p))
+    }
+    fn merged_fallback(&self) -> bool {
+        false
+    }
+
     fn get_value(&self, hive: RegistryHive, path: &str, name: &str) -> Option<RegistryValue>;
     fn create_key(&mut self, hive: RegistryHive, path: &str) -> Result<(), MutationError>;
     fn set_value(
@@ -217,6 +232,9 @@ impl RegistryView for MemoryRegistry {
 }
 
 impl RegistryStore for MemoryRegistry {
+    fn merged_fallback(&self) -> bool {
+        true
+    }
     fn get_value(&self, hive: RegistryHive, path: &str, name: &str) -> Option<RegistryValue> {
         let p = Self::normalize_path(path);
         let n = Self::normalize_name(name);
@@ -367,7 +385,10 @@ impl SystemEnvView for MemoryEnv {
         let mut out = input.to_string();
         for (k, v) in &self.env_vars {
             let token = format!("%{k}%");
-            if out.to_ascii_lowercase().contains(&token.to_ascii_lowercase()) {
+            if out
+                .to_ascii_lowercase()
+                .contains(&token.to_ascii_lowercase())
+            {
                 let mut result = String::new();
                 let mut rest = out.as_str();
                 let token_lower = token.to_ascii_lowercase();

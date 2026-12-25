@@ -8,6 +8,8 @@ repository.workspace = true
 [[bin]]
 name = "fuck-right-click-menu"
 path = "src/main.rs"
+# UAC applies to the GUI harness. Shared UI and HTTP tests run from frcm.
+test = false
 
 [[bin]]
 name = "frcm"

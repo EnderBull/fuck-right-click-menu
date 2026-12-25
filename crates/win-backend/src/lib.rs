@@ -139,6 +139,29 @@ impl RegistryView for WinRegistryStore {
 }
 
 impl RegistryStore for WinRegistryStore {
+    fn checked_exists(&self, h: RegistryHive, p: &str) -> Result<bool, MutationError> {
+        match Self::root_key(h).open_subkey_with_flags(p, KEY_READ) {
+            Ok(_) => Ok(true),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(MutationError::RegistryError(e.to_string())),
+        }
+    }
+    fn checked_value(
+        &self,
+        h: RegistryHive,
+        p: &str,
+        n: &str,
+    ) -> Result<Option<RegistryValue>, MutationError> {
+        match Self::root_key(h)
+            .open_subkey_with_flags(p, KEY_READ)
+            .and_then(|k| k.get_raw_value(n))
+        {
+            Ok(v) => Ok(Some(raw_to_registry_value(&v))),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(MutationError::RegistryError(e.to_string())),
+        }
+    }
+
     fn get_value(&self, hive: RegistryHive, path: &str, name: &str) -> Option<RegistryValue> {
         let key = WinRegistryView::open_readonly(hive, path)?;
         let raw = key.get_raw_value(name).ok()?;
@@ -201,7 +224,7 @@ impl RegistryStore for WinRegistryStore {
     ) -> Result<(), MutationError> {
         let key = match Self::open_write(hive, path) {
             Ok(k) => k,
-            Err(_) if !self.key_exists(hive, path) => return Ok(()),
+            Err(_) if !self.checked_exists(hive, path)? => return Ok(()),
             Err(e) => return Err(e),
         };
         match key.delete_value(name) {
@@ -363,6 +386,17 @@ fn u32_to_reg_type(code: u32) -> RegType {
 }
 
 fn raw_to_registry_value(raw: &RegValue) -> RegistryValue {
+    let v = decode_raw(raw);
+    if registry_value_to_raw(&v).bytes == raw.bytes {
+        v
+    } else {
+        RegistryValue::Binary {
+            reg_type: reg_type_to_u32(&raw.vtype),
+            bytes: raw.bytes.clone(),
+        }
+    }
+}
+fn decode_raw(raw: &RegValue) -> RegistryValue {
     match &raw.vtype {
         RegType::REG_SZ => RegistryValue::Sz(decode_utf16le_nul_trimmed(&raw.bytes)),
         RegType::REG_EXPAND_SZ => RegistryValue::ExpandSz(decode_utf16le_nul_trimmed(&raw.bytes)),
@@ -430,6 +464,9 @@ fn registry_value_to_raw(val: &RegistryValue) -> RegValue {
         },
         RegistryValue::MultiSz(lines) => {
             let mut bytes = Vec::new();
+            if lines.is_empty() {
+                bytes.extend_from_slice(&[0, 0]);
+            }
             for line in lines {
                 bytes.extend_from_slice(&encode_utf16le_nul(line));
             }
@@ -464,11 +501,36 @@ pub fn notify_shell_assoc_changed() {
     }
 }
 
-/// Gracefully restarts `explorer.exe` so Win11 Classic/Modern menu switches and
-/// newly blocked COM extensions take effect immediately.
+fn system_windows_dir() -> Result<std::path::PathBuf, MutationError> {
+    let mut buf = [0u16; 32768];
+    let n = unsafe {
+        windows_sys::Win32::System::SystemInformation::GetSystemWindowsDirectoryW(
+            buf.as_mut_ptr(),
+            buf.len() as u32,
+        )
+    } as usize;
+    if n == 0 || n >= buf.len() {
+        return Err(MutationError::RegistryError(
+            "Windows directory unavailable".into(),
+        ));
+    }
+    Ok(std::path::PathBuf::from(String::from_utf16_lossy(
+        &buf[..n],
+    )))
+}
+
+/// Force restart only the current desktop's shell, after explicit confirmation.
 pub fn restart_explorer() -> Result<(), MutationError> {
-    let kill_status = Command::new("taskkill")
-        .args(["/F", "/IM", "explorer.exe"])
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetShellWindow, GetWindowThreadProcessId};
+    let mut pid = 0;
+    unsafe {
+        GetWindowThreadProcessId(GetShellWindow(), &mut pid);
+    }
+    if pid == 0 {
+        return Err(MutationError::RegistryError("Shell unavailable".into()));
+    }
+    let kill_status = Command::new(system_windows_dir()?.join(r"System32\taskkill.exe"))
+        .args(["/F", "/PID", &pid.to_string()])
         .status()
         .map_err(|e| MutationError::RegistryError(format!("无法结束 explorer.exe: {e}")))?;
 
@@ -478,7 +540,7 @@ pub fn restart_explorer() -> Result<(), MutationError> {
         ));
     }
 
-    Command::new("explorer.exe")
+    Command::new(system_windows_dir()?.join("explorer.exe"))
         .spawn()
         .map_err(|e| MutationError::RegistryError(format!("重新启动 explorer.exe 失败: {e}")))?;
 
@@ -542,33 +604,36 @@ pub fn detect_windows_prefers_chinese() -> bool {
     }
 }
 
-/// Checks whether the current process holds administrative write rights to HKLM Classes.
+/// Fail closed for COM probing when token inspection fails.
 pub fn is_process_elevated() -> bool {
-    let hklm = RegKey::predef(winreg::enums::HKEY_LOCAL_MACHINE);
-    hklm.open_subkey_with_flags(r"SOFTWARE\Classes", KEY_WRITE)
-        .is_ok()
+    use windows_sys::Win32::{
+        Foundation::CloseHandle,
+        Security::{GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY},
+        System::Threading::{GetCurrentProcess, OpenProcessToken},
+    };
+    unsafe {
+        let mut token = std::ptr::null_mut();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+            return true;
+        }
+        let mut elevation = TOKEN_ELEVATION { TokenIsElevated: 0 };
+        let mut size = 0;
+        let result = GetTokenInformation(
+            token,
+            TokenElevation,
+            (&mut elevation as *mut TOKEN_ELEVATION).cast(),
+            std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+            &mut size,
+        );
+        CloseHandle(token);
+        result == 0 || elevation.TokenIsElevated != 0
+    }
 }
 
-/// Opens `regedit.exe` navigated directly to the given registry path (e.g. `HKCR\*\shell\...`).
+/// Do not write Regedit's LastKey preference.
 pub fn open_in_regedit(reg_path: &str) -> Result<(), MutationError> {
-    let normalized = reg_path
-        .replace("HKCR\\", "HKEY_CLASSES_ROOT\\")
-        .replace("HKCU\\", "HKEY_CURRENT_USER\\")
-        .replace("HKLM\\", "HKEY_LOCAL_MACHINE\\");
-    let full_key = if normalized.starts_with("Computer\\") || normalized.starts_with("计算机\\") {
-        normalized
-    } else {
-        format!("Computer\\{normalized}")
-    };
-
-    let hkcu = RegKey::predef(winreg::enums::HKEY_CURRENT_USER);
-    let (key, _) = hkcu
-        .create_subkey(r"Software\Microsoft\Windows\CurrentVersion\Applets\Regedit")
-        .map_err(|e| MutationError::RegistryError(format!("无法写入 Regedit LastKey: {e}")))?;
-    key.set_value("LastKey", &full_key)
-        .map_err(|e| MutationError::RegistryError(format!("无法设置 Regedit 定位路径: {e}")))?;
-
-    Command::new("regedit.exe")
+    let _ = reg_path;
+    Command::new(system_windows_dir()?.join("regedit.exe"))
         .arg("-m")
         .spawn()
         .map_err(|e| MutationError::RegistryError(format!("启动 regedit.exe 失败: {e}")))?;
@@ -578,7 +643,7 @@ pub fn open_in_regedit(reg_path: &str) -> Result<(), MutationError> {
 /// Opens a local folder in Windows Explorer (or default file manager).
 pub fn open_folder_in_explorer(path: &Path) -> Result<(), MutationError> {
     let _ = std::fs::create_dir_all(path);
-    Command::new("explorer.exe")
+    Command::new(system_windows_dir()?.join("explorer.exe"))
         .arg(path)
         .spawn()
         .map_err(|e| MutationError::RegistryError(format!("打开目录失败: {e}")))?;
@@ -705,23 +770,38 @@ pub fn copy_text_to_clipboard(text: &str) -> Result<(), MutationError> {
 
         // SAFETY: Standard Win32 clipboard sequence; GlobalAlloc memory ownership transfers to OS on SetClipboardData success.
         unsafe {
-            if OpenClipboard(std::ptr::null_mut()) == 0 {
-                return Err(MutationError::RegistryError("无法打开系统剪贴板".to_string()));
+            #[link(name = "user32")]
+            extern "system" {
+                fn GetActiveWindow() -> *mut std::ffi::c_void;
             }
-            let _ = EmptyClipboard();
+            #[link(name = "kernel32")]
+            extern "system" {
+                fn GlobalFree(mem: *mut std::ffi::c_void) -> *mut std::ffi::c_void;
+            }
+            let owner = GetActiveWindow();
+            if owner.is_null() || OpenClipboard(owner) == 0 {
+                return Err(MutationError::RegistryError(
+                    "无法打开系统剪贴板".to_string(),
+                ));
+            }
+
             let hmem = GlobalAlloc(GMEM_MOVEABLE, byte_len);
             if hmem.is_null() {
                 let _ = CloseClipboard();
-                return Err(MutationError::RegistryError("剪贴板内存分配失败".to_string()));
+                return Err(MutationError::RegistryError(
+                    "剪贴板内存分配失败".to_string(),
+                ));
             }
             let ptr = GlobalLock(hmem);
             if ptr.is_null() {
+                GlobalFree(hmem);
                 let _ = CloseClipboard();
                 return Err(MutationError::RegistryError("剪贴板锁定失败".to_string()));
             }
             std::ptr::copy_nonoverlapping(wide.as_ptr(), ptr.cast::<u16>(), wide.len());
             GlobalUnlock(hmem);
-            if SetClipboardData(CF_UNICODETEXT as u32, hmem).is_null() {
+            if EmptyClipboard() == 0 || SetClipboardData(CF_UNICODETEXT as u32, hmem).is_null() {
+                GlobalFree(hmem);
                 let _ = CloseClipboard();
                 return Err(MutationError::RegistryError("写入剪贴板失败".to_string()));
             }
@@ -796,9 +876,8 @@ impl SystemEnvView for WinSystemEnv {
             }
             let mut buffer = vec![0u16; needed as usize];
             // SAFETY: `buffer` has at least `needed` UTF-16 code units.
-            let written = unsafe {
-                ExpandEnvironmentStringsW(wide_in.as_ptr(), buffer.as_mut_ptr(), needed)
-            };
+            let written =
+                unsafe { ExpandEnvironmentStringsW(wide_in.as_ptr(), buffer.as_mut_ptr(), needed) };
             if written == 0 || written > needed {
                 return input.to_string();
             }
@@ -812,7 +891,7 @@ impl SystemEnvView for WinSystemEnv {
     }
 
     fn path_exists(&self, path: &str) -> bool {
-        Path::new(path).exists()
+        Path::new(path).try_exists().unwrap_or(true)
     }
 
     fn read_text_file(&self, path: &str) -> Option<String> {
@@ -820,13 +899,9 @@ impl SystemEnvView for WinSystemEnv {
     }
 
     fn list_sendto_entries(&self) -> Vec<SendToEntryInfo> {
-        let Ok(appdata) = std::env::var("APPDATA") else {
+        let Ok(sendto_dir) = frcm_core::SendToStore::sendto_dir(&WinSendToStore::new()) else {
             return Vec::new();
         };
-        let sendto_dir = Path::new(&appdata)
-            .join("Microsoft")
-            .join("Windows")
-            .join("SendTo");
         let Ok(read_dir) = std::fs::read_dir(sendto_dir) else {
             return Vec::new();
         };
@@ -834,6 +909,9 @@ impl SystemEnvView for WinSystemEnv {
         let mut out = Vec::new();
         for entry in read_dir.flatten() {
             let path = entry.path();
+            if !path.is_file() || frcm_core::snapshot::reject_links(&path).is_err() {
+                continue;
+            }
             let Some(file_name) = path.file_name().and_then(|s| s.to_str()) else {
                 continue;
             };
@@ -884,36 +962,18 @@ pub fn generate_secure_token_hex() -> String {
             )
         };
         if status != 0 {
-            fallback_fill_random(&mut buf);
+            return String::new();
         }
     }
     #[cfg(not(windows))]
     {
-        fallback_fill_random(&mut buf);
+        return String::new();
     }
     let mut hex = String::with_capacity(64);
     for b in buf {
         hex.push_str(&format!("{b:02x}"));
     }
     hex
-}
-
-fn fallback_fill_random(buf: &mut [u8]) {
-    use std::collections::hash_map::RandomState;
-    use std::hash::{BuildHasher, Hasher};
-    use std::time::{SystemTime, UNIX_EPOCH};
-    let seed = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    for (i, chunk) in buf.chunks_mut(8).enumerate() {
-        let mut h = RandomState::new().build_hasher();
-        h.write_u128(seed ^ ((i as u128) << 64) ^ u128::from(std::process::id()));
-        let v = h.finish().to_le_bytes();
-        for (dst, src) in chunk.iter_mut().zip(v.iter()) {
-            *dst = *src;
-        }
-    }
 }
 
 #[cfg(all(test, windows))]
@@ -934,6 +994,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "writes HKCU; disposable VM only"]
     fn isolated_real_win32_registry_snapshot_delete_and_restore_roundtrip() {
         let ts = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -1010,6 +1071,7 @@ mod tests {
                 previous: Some(before.clone()),
             }],
             reg_backup_file: None,
+            expected: None,
             rolled_back: false,
         };
         snap_store.save(&mut rec).expect("save snapshot files");
@@ -1041,5 +1103,41 @@ mod tests {
         assert_eq!(before, after);
 
         let _ = std::fs::remove_dir_all(&backup_dir);
+    }
+}
+
+/// Cross-process exclusion for the lifetime of an interactive writer.
+pub fn writer_lease() -> std::io::Result<std::fs::File> {
+    let path = std::env::var_os("LOCALAPPDATA")
+        .map(std::path::PathBuf::from)
+        .ok_or_else(|| std::io::Error::other("Missing profile"))?
+        .join("FuckRightClickMenu.writer.lock");
+    frcm_core::snapshot::reject_links(&path)?;
+    let f = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(path)?;
+    f.try_lock()?;
+    Ok(f)
+}
+
+#[test]
+fn raw_registry_values_preserve_type_and_bytes() {
+    for (vtype, bytes) in [
+        (RegType::REG_SZ, vec![0xff]),
+        (RegType::REG_EXPAND_SZ, vec![65, 0, 0, 0, 0, 0]),
+        (RegType::REG_MULTI_SZ, vec![65, 0, 0, 0, 66, 0, 0, 0, 0, 0]),
+        (RegType::REG_MULTI_SZ, vec![0, 0, 0, 0]),
+        (RegType::REG_BINARY, vec![0, 255, 3]),
+        (RegType::REG_QWORD, u64::MAX.to_le_bytes().to_vec()),
+    ] {
+        let raw = RegValue { vtype, bytes };
+        let restored = registry_value_to_raw(&raw_to_registry_value(&raw));
+        assert_eq!(
+            reg_type_to_u32(&restored.vtype),
+            reg_type_to_u32(&raw.vtype)
+        );
+        assert_eq!(restored.bytes, raw.bytes);
     }
 }

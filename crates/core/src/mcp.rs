@@ -61,7 +61,11 @@ where
     let id = raw.get("id").cloned();
     let Some(method) = raw.get("method").and_then(Value::as_str) else {
         return McpDispatchOutput {
-            response: Some(jsonrpc_error(id, -32600, "Invalid JSON-RPC request: missing method")),
+            response: Some(jsonrpc_error(
+                id,
+                -32600,
+                "Invalid JSON-RPC request: missing method",
+            )),
             mutated_action: None,
             requires_explorer_restart: false,
         };
@@ -126,7 +130,10 @@ where
                     requires_explorer_restart: false,
                 };
             };
-            let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+            let args = params
+                .get("arguments")
+                .cloned()
+                .unwrap_or_else(|| json!({}));
             let (tool_res, mutated_action, requires_explorer_restart) =
                 execute_tool(name, &args, reg, env, snapshots, sendto, scripts_dir);
             McpDispatchOutput {
@@ -349,11 +356,14 @@ where
     S: SnapshotStore,
     T: SendToStore,
 {
+    if !valid_arguments(name, args) {
+        return (tool_err("Invalid tool parameters"), None, false);
+    }
     match name {
         "list_context_menus" => {
             let report = ContextMenuScanner::new(reg, env).scan_all();
             let scope_filter = match args.get("scope").and_then(Value::as_str).map(str::trim) {
-                None | Some("") => None,
+                None | Some("") | Some("all") => None,
                 Some(raw) => match parse_scope_arg(raw) {
                     Some(sc) => Some(sc),
                     None => {
@@ -480,13 +490,21 @@ where
         }
         "create_custom_menu" => {
             let Some(display_name) = args.get("display_name").and_then(Value::as_str) else {
-                return (tool_err("Missing required parameter: display_name"), None, false);
+                return (
+                    tool_err("Missing required parameter: display_name"),
+                    None,
+                    false,
+                );
             };
             let Some(scope_raw) = args.get("scope").and_then(Value::as_str) else {
                 return (tool_err("Missing required parameter: scope"), None, false);
             };
             let Some(scope) = parse_scope_arg(scope_raw) else {
-                return (tool_err(&format!("Unsupported scope: {scope_raw}")), None, false);
+                return (
+                    tool_err(&format!("Unsupported scope: {scope_raw}")),
+                    None,
+                    false,
+                );
             };
             let Some(command) = args.get("command").and_then(Value::as_str) else {
                 return (tool_err("Missing required parameter: command"), None, false);
@@ -499,9 +517,8 @@ where
                 .get("extended_shift_only")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
-            let position = CustomMenuPosition::from_reg_value(
-                args.get("position").and_then(Value::as_str),
-            );
+            let position =
+                CustomMenuPosition::from_reg_value(args.get("position").and_then(Value::as_str));
             let spec = CustomMenuSpec {
                 scope,
                 display_name: display_name.to_string(),
@@ -529,7 +546,11 @@ where
                 return (tool_err("Missing required parameter: id"), None, false);
             };
             let Some(display_name) = args.get("display_name").and_then(Value::as_str) else {
-                return (tool_err("Missing required parameter: display_name"), None, false);
+                return (
+                    tool_err("Missing required parameter: display_name"),
+                    None,
+                    false,
+                );
             };
             let Some(command) = args.get("command").and_then(Value::as_str) else {
                 return (tool_err("Missing required parameter: command"), None, false);
@@ -574,10 +595,18 @@ where
         }
         "add_sendto_shortcut" => {
             let Some(display_name) = args.get("display_name").and_then(Value::as_str) else {
-                return (tool_err("Missing required parameter: display_name"), None, false);
+                return (
+                    tool_err("Missing required parameter: display_name"),
+                    None,
+                    false,
+                );
             };
             let Some(target_path) = args.get("target_path").and_then(Value::as_str) else {
-                return (tool_err("Missing required parameter: target_path"), None, false);
+                return (
+                    tool_err("Missing required parameter: target_path"),
+                    None,
+                    false,
+                );
             };
             let arguments = args.get("arguments").and_then(Value::as_str).unwrap_or("");
             let mut engine = MutationEngine::new(reg, snapshots).with_sendto(sendto);
@@ -688,7 +717,7 @@ where
                             let (before, after) = r.resolved_before_after(true);
                             json!({
                                 "id": r.id,
-                                "timestamp": r.format_timestamp(8 * 3600),
+                                "timestamp": r.format_timestamp(crate::snapshot::local_offset(r.created_unix_secs)),
                                 "action": r.action,
                                 "target_name": r.target_name,
                                 "before": before,
@@ -707,6 +736,12 @@ where
             let mut engine = MutationEngine::new(reg, snapshots).with_sendto(sendto);
             if let Some(dir) = scripts_dir {
                 engine = engine.with_scripts_dir(dir.to_path_buf());
+            }
+            if args
+                .get("snapshot_id")
+                .is_some_and(|id| id.as_str().is_none_or(|v| v.trim().is_empty()))
+            {
+                return (tool_err("Invalid snapshot_id"), None, false);
             }
             let res = match args.get("snapshot_id").and_then(Value::as_str) {
                 Some(id) if !id.trim().is_empty() => engine.rollback_snapshot(id.trim()),
@@ -749,7 +784,11 @@ where
         }
         "apply_template" => {
             let Some(tid) = args.get("template_id").and_then(Value::as_str) else {
-                return (tool_err("Missing required parameter: template_id"), None, false);
+                return (
+                    tool_err("Missing required parameter: template_id"),
+                    None,
+                    false,
+                );
             };
             let Some(install) = args.get("install").and_then(Value::as_bool) else {
                 return (tool_err("Missing required parameter: install"), None, false);
@@ -760,7 +799,11 @@ where
                 .map(|s| !s.eq_ignore_ascii_case("en"))
                 .unwrap_or(true);
             let Some(tpl) = crate::templates::find_template(tid) else {
-                return (tool_err(&format!("Unknown template_id: {tid}")), None, false);
+                return (
+                    tool_err(&format!("Unknown template_id: {tid}")),
+                    None,
+                    false,
+                );
             };
             let mut engine = MutationEngine::new(reg, snapshots).with_sendto(sendto);
             if let Some(dir) = scripts_dir {
@@ -789,22 +832,34 @@ where
             let bundle = crate::preset::export_preset(&report, env!("CARGO_PKG_VERSION"));
             match serde_json::to_value(&bundle) {
                 Ok(val) => (tool_ok_json(&val), None, false),
-                Err(e) => (tool_err(&format!("Serialize preset failed: {e}")), None, false),
+                Err(e) => (
+                    tool_err(&format!("Serialize preset failed: {e}")),
+                    None,
+                    false,
+                ),
             }
         }
         "preview_preset" => {
             let Some(preset_val) = args.get("preset") else {
                 return (tool_err("Missing required parameter: preset"), None, false);
             };
-            let bundle: crate::preset::PresetBundle = match serde_json::from_value(preset_val.clone()) {
-                Ok(b) => b,
-                Err(e) => return (tool_err(&format!("Invalid preset JSON: {e}")), None, false),
-            };
+            let bundle: crate::preset::PresetBundle =
+                match serde_json::from_value(preset_val.clone()) {
+                    Ok(b) => b,
+                    Err(e) => return (tool_err(&format!("Invalid preset JSON: {e}")), None, false),
+                };
             let report = ContextMenuScanner::new(reg, env).scan_all();
+            if let Err(e) = bundle.validate() {
+                return (tool_err(&e), None, false);
+            }
             let plan = crate::preset::preview_preset_import(&bundle, &report);
             match serde_json::to_value(&plan) {
                 Ok(val) => (tool_ok_json(&val), None, false),
-                Err(e) => (tool_err(&format!("Serialize plan failed: {e}")), None, false),
+                Err(e) => (
+                    tool_err(&format!("Serialize plan failed: {e}")),
+                    None,
+                    false,
+                ),
             }
         }
         other => (tool_err(&format!("Unknown tool: {other}")), None, false),
@@ -815,7 +870,10 @@ fn parse_scope_arg(raw: &str) -> Option<MenuScope> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "file" | "all_files" | "allfiles" | "*" => Some(MenuScope::AllFiles),
         "directory" | "dir" => Some(MenuScope::Directory),
-        "directory_bg" | "directory_background" | "directorybackground" | "dir_bg"
+        "directory_bg"
+        | "directory_background"
+        | "directorybackground"
+        | "dir_bg"
         | "background" => Some(MenuScope::DirectoryBackground),
         "folder" => Some(MenuScope::Folder),
         "drive" => Some(MenuScope::Drive),
@@ -867,6 +925,57 @@ fn tool_err(msg: &str) -> Value {
     })
 }
 
+fn valid_arguments(name: &str, args: &Value) -> bool {
+    let Some(fields) = args.as_object() else {
+        return false;
+    };
+    let defs = mcp_tool_definitions();
+    let Some(def) = defs.as_array().unwrap().iter().find(|d| d["name"] == name) else {
+        return false;
+    };
+    let schema = &def["inputSchema"];
+    if schema["required"]
+        .as_array()
+        .is_some_and(|r| r.iter().any(|k| !fields.contains_key(k.as_str().unwrap())))
+    {
+        return false;
+    }
+    fields.iter().all(|(k, v)| {
+        let rule = &schema["properties"][k];
+        if rule["enum"]
+            .as_array()
+            .is_some_and(|choices| !choices.contains(v))
+        {
+            return false;
+        }
+        match rule["type"].as_str() {
+            Some("string") => v
+                .as_str()
+                .is_some_and(|s| s.len() <= 8192 && !s.chars().any(char::is_control)),
+            Some("integer") => v.as_u64().is_some_and(|n| n > 0),
+            Some("boolean") => v.is_boolean(),
+            Some("object") => v.is_object(),
+            _ => false,
+        }
+    })
+}
+#[test]
+fn schemas_reject_wrong_types() {
+    for d in mcp_tool_definitions().as_array().unwrap() {
+        assert!(!valid_arguments(
+            d["name"].as_str().unwrap(),
+            &json!({"unknown":true})
+        ))
+    }
+    assert!(!valid_arguments(
+        "rollback_snapshot",
+        &json!({"snapshot_id":42})
+    ));
+    assert!(!valid_arguments(
+        "delete_context_menu",
+        &json!({"id":"test","confirm":"true"})
+    ));
+}
 #[cfg(test)]
 mod tests {
     use super::*;

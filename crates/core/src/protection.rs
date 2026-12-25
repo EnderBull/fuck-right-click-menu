@@ -111,12 +111,6 @@ pub fn classify_protection(
                 Some("Windows 系统核心右键组件，默认锁定防止破坏基础操作".to_string()),
             );
         }
-        if SYSTEM_OPTIONAL_CLSIDS.iter().any(|c| *c == id) {
-            return (
-                ProtectionLevel::SystemOptional,
-                Some("Windows 系统自带可选右键功能，可谨慎禁用".to_string()),
-            );
-        }
     }
 
     if kind == MenuKind::ClassicShell {
@@ -137,6 +131,14 @@ pub fn classify_protection(
         }
     }
 
+    if let Some(id) = clsid.and_then(normalize_clsid) {
+        if SYSTEM_OPTIONAL_CLSIDS.iter().any(|c| *c == id) {
+            return (
+                ProtectionLevel::SystemOptional,
+                Some("Windows 系统自带可选右键功能，可谨慎禁用".to_string()),
+            );
+        }
+    }
     if let Some(pkg) = package_full_name {
         let lower = pkg.to_ascii_lowercase();
         if lower.starts_with("microsoft.windows.")
@@ -187,7 +189,10 @@ mod tests {
             Some("{23170F69-40C1-278A-1000-000100020000}")
         );
         assert_eq!(normalize_clsid("not-a-guid"), None);
-        assert_eq!(normalize_clsid("{23170F69-40C1-278A-1000-00010002000Z}"), None);
+        assert_eq!(
+            normalize_clsid("{23170F69-40C1-278A-1000-00010002000Z}"),
+            None
+        );
     }
 
     #[test]
