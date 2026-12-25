@@ -15,6 +15,7 @@ pub enum NavCategory {
     SendTo,
     History,
     Settings,
+    TemplatesPresets,
 }
 
 impl NavCategory {
@@ -28,6 +29,7 @@ impl NavCategory {
             6 => Self::SendTo,
             7 => Self::History,
             8 => Self::Settings,
+            9 => Self::TemplatesPresets,
             _ => Self::All,
         }
     }
@@ -47,7 +49,7 @@ impl NavCategory {
             Self::Win11Modern => scope == MenuScope::Win11Modern,
             Self::ShellNew => scope == MenuScope::ShellNew,
             Self::SendTo => scope == MenuScope::SendTo,
-            Self::History | Self::Settings => false,
+            Self::History | Self::Settings | Self::TemplatesPresets => false,
         }
     }
 
@@ -71,6 +73,8 @@ impl NavCategory {
             (Self::History, false) => "Operation & Snapshot History",
             (Self::Settings, true) => "设置与关于",
             (Self::Settings, false) => "Settings & About",
+            (Self::TemplatesPresets, true) => "实用模板与方案中心",
+            (Self::TemplatesPresets, false) => "Templates & Presets",
         }
     }
 }

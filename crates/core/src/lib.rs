@@ -4,12 +4,14 @@ pub mod manifest;
 pub mod mcp;
 pub mod model;
 pub mod mutation;
+pub mod preset;
 pub mod protection;
 pub mod reg_export;
 pub mod registry;
 pub mod scanner;
 pub mod sendto;
 pub mod snapshot;
+pub mod templates;
 
 pub use config::{
     AppConfig, DensityMode, LanguagePreference, SortMode, ThemePreference, DEFAULT_MCP_PORT,
@@ -20,6 +22,10 @@ pub use model::{
     ProtectionLevel, RegistryHive, ScanReport, ScanSummary, SendToEntryInfo,
 };
 pub use mutation::{MutationEngine, MutationError, MutationOutcome};
+pub use preset::{
+    export_preset, preview_preset_import, PresetBundle, PresetDisableRule, PresetImportPlan,
+    PresetPlanItem, PRESET_SCHEMA_VERSION,
+};
 pub use registry::{
     KeyTreeSnapshot, MemoryEnv, MemoryRegistry, RegistryStore, RegistryValue, RegistryView,
     SystemEnvView,
@@ -29,4 +35,9 @@ pub use sendto::{MemorySendToStore, SendToStore};
 pub use snapshot::{
     resolve_portable_data_dir, DataDirResolution, FileSnapshotStore, MemorySnapshotStore, RevertOp,
     SnapshotRecord, SnapshotStore,
+};
+pub use templates::{
+    builtin_templates, find_template, installed_template_ids, template_id_from_key_name,
+    template_install_state, MenuTemplate, TemplateCategory, TemplateEntrySpec,
+    TemplateInstallState, TEMPLATE_KEY_PREFIX,
 };

@@ -7,7 +7,7 @@ pub use com_probe::{
     probe_com_titles_in_current_process, ComProbeResult, ComTitleProbeTarget,
 };
 pub use icon_extract::{extract_icons_for_entries, IconPayload};
-pub use sendto_win::{browse_file_dialog, WinSendToStore};
+pub use sendto_win::{browse_file_dialog, save_file_dialog, WinSendToStore};
 
 use frcm_core::{
     KeyTreeSnapshot, MutationError, RegistryHive, RegistryStore, RegistryValue, RegistryView,

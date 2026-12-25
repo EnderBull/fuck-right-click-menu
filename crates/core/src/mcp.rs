@@ -270,6 +270,46 @@ pub fn mcp_tool_definitions() -> Value {
                     "snapshot_id": { "type": "string", "description": "Optional snapshot ID; omit to roll back the latest change" }
                 }
             }
+        },
+        {
+            "name": "list_templates",
+            "description": "List all built-in practical Windows context menu templates (Copy Full Path, Open Terminal, SHA-256 Hash, etc.) and their current install state.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {}
+            }
+        },
+        {
+            "name": "apply_template",
+            "description": "Install or uninstall a built-in practical template atomically with an automatic rollback snapshot.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "template_id": { "type": "string", "description": "Template ID from list_templates (e.g. 'copy_full_path', 'compute_sha256')" },
+                    "install": { "type": "boolean", "description": "true to install, false to uninstall" },
+                    "lang": { "type": "string", "enum": ["zh", "en"], "description": "Menu caption language when installing (default 'zh')" }
+                },
+                "required": ["template_id", "install"]
+            }
+        },
+        {
+            "name": "export_preset",
+            "description": "Export the current machine's disabled context menu rules, Win11 menu style, installed templates, and custom menus as a portable JSON preset bundle.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {}
+            }
+        },
+        {
+            "name": "preview_preset",
+            "description": "Preview what changes a JSON preset bundle would apply to this machine without writing anything (shows disables, template installs, custom creations, missing skips, and protected blocks).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "preset": { "type": "object", "description": "PresetBundle JSON object previously produced by export_preset" }
+                },
+                "required": ["preset"]
+            }
         }
     ])
 }
@@ -661,6 +701,85 @@ where
                 Err(e) => (tool_err(&e.to_string()), None, false),
             }
         }
+        "list_templates" => {
+            let report = ContextMenuScanner::new(reg, env).scan_all();
+            let items: Vec<Value> = crate::templates::builtin_templates()
+                .into_iter()
+                .map(|t| {
+                    let state = crate::templates::template_install_state(&t, &report);
+                    json!({
+                        "id": t.id,
+                        "name_zh": t.name_zh,
+                        "name_en": t.name_en,
+                        "desc_zh": t.desc_zh,
+                        "desc_en": t.desc_en,
+                        "category": t.category,
+                        "scopes": t.scopes_summary(true),
+                        "shift_only": t.shift_only_by_default,
+                        "state": state,
+                        "installed": state.is_installed(),
+                    })
+                })
+                .collect();
+            (tool_ok_json(&json!({ "templates": items })), None, false)
+        }
+        "apply_template" => {
+            let Some(tid) = args.get("template_id").and_then(Value::as_str) else {
+                return (tool_err("Missing required parameter: template_id"), None, false);
+            };
+            let Some(install) = args.get("install").and_then(Value::as_bool) else {
+                return (tool_err("Missing required parameter: install"), None, false);
+            };
+            let zh = args
+                .get("lang")
+                .and_then(Value::as_str)
+                .map(|s| !s.eq_ignore_ascii_case("en"))
+                .unwrap_or(true);
+            let Some(tpl) = crate::templates::find_template(tid) else {
+                return (tool_err(&format!("Unknown template_id: {tid}")), None, false);
+            };
+            let mut engine = MutationEngine::new(reg, snapshots).with_sendto(sendto);
+            let res = if install {
+                engine.install_template(&tpl, zh)
+            } else {
+                engine.uninstall_template(&tpl, zh)
+            };
+            match res {
+                Ok(out) => (
+                    tool_ok_json(&json!({
+                        "snapshot_id": out.snapshot_id,
+                        "action": out.action,
+                        "affected_count": out.affected_count
+                    })),
+                    Some(out.action),
+                    out.requires_explorer_restart,
+                ),
+                Err(e) => (tool_err(&e.to_string()), None, false),
+            }
+        }
+        "export_preset" => {
+            let report = ContextMenuScanner::new(reg, env).scan_all();
+            let bundle = crate::preset::export_preset(&report, env!("CARGO_PKG_VERSION"));
+            match serde_json::to_value(&bundle) {
+                Ok(val) => (tool_ok_json(&val), None, false),
+                Err(e) => (tool_err(&format!("Serialize preset failed: {e}")), None, false),
+            }
+        }
+        "preview_preset" => {
+            let Some(preset_val) = args.get("preset") else {
+                return (tool_err("Missing required parameter: preset"), None, false);
+            };
+            let bundle: crate::preset::PresetBundle = match serde_json::from_value(preset_val.clone()) {
+                Ok(b) => b,
+                Err(e) => return (tool_err(&format!("Invalid preset JSON: {e}")), None, false),
+            };
+            let report = ContextMenuScanner::new(reg, env).scan_all();
+            let plan = crate::preset::preview_preset_import(&bundle, &report);
+            match serde_json::to_value(&plan) {
+                Ok(val) => (tool_ok_json(&val), None, false),
+                Err(e) => (tool_err(&format!("Serialize plan failed: {e}")), None, false),
+            }
+        }
         other => (tool_err(&format!("Unknown tool: {other}")), None, false),
     }
 }
@@ -759,7 +878,7 @@ mod tests {
             .as_array()
             .cloned()
             .unwrap();
-        assert_eq!(list.len(), 10);
+        assert_eq!(list.len(), 14);
 
         // 3. Create custom menu via MCP
         let create = handle_mcp_request(
@@ -807,5 +926,37 @@ mod tests {
         assert!(reg
             .subkeys(RegistryHive::Hkcu, r"Software\Classes\*\shell")
             .is_empty());
+
+        // 5. List & apply built-in template via MCP, then export preset
+        let tpls = handle_mcp_request(
+            &json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"list_templates","arguments":{}}}),
+            &mut reg,
+            &env,
+            &mut snaps,
+            &mut sendto,
+        );
+        assert_eq!(tpls.response.unwrap()["result"]["isError"], false);
+
+        let inst = handle_mcp_request(
+            &json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"apply_template","arguments":{"template_id":"open_in_notepad","install":true,"lang":"zh"}}}),
+            &mut reg,
+            &env,
+            &mut snaps,
+            &mut sendto,
+        );
+        assert_eq!(inst.response.unwrap()["result"]["isError"], false);
+        assert!(reg.key_exists(
+            RegistryHive::Hkcu,
+            r"Software\Classes\*\shell\frcm_tpl_open_in_notepad"
+        ));
+
+        let exp = handle_mcp_request(
+            &json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"export_preset","arguments":{}}}),
+            &mut reg,
+            &env,
+            &mut snaps,
+            &mut sendto,
+        );
+        assert_eq!(exp.response.unwrap()["result"]["isError"], false);
     }
 }
