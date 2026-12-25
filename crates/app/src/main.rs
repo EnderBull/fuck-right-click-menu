@@ -5,7 +5,7 @@ mod ui_state;
 use frcm_core::{
     resolve_portable_data_dir, AppConfig, ContextMenuScanner, DensityMode, FileSnapshotStore,
     LanguagePreference, MenuEntry, MenuKind, MutationEngine, ProtectionLevel, ScanReport,
-    SnapshotStore, ThemePreference,
+    SnapshotStore, SortMode, ThemePreference,
 };
 use frcm_win_backend::{
     copy_text_to_clipboard, detect_windows_dark_theme, detect_windows_prefers_chinese,
@@ -146,6 +146,7 @@ impl Controller {
 
         ui.set_win11_classic_enabled(self.report.summary.win11_classic_menu_enabled);
         ui.set_density_mode(self.config.density.as_index());
+        ui.set_sort_mode(self.config.sort.as_index());
         ui.set_active_section_title(SharedString::from(self.nav.title(self.zh)));
 
         // Nav category counts
@@ -202,8 +203,14 @@ impl Controller {
         ui.set_snapshot_count(snap_count);
         ui.set_has_undoable_snapshot(has_undoable);
 
-        // Filtered items
-        let filtered = filter_entries(entries, self.nav, self.filter, &self.query);
+        // Filtered & sorted items
+        let filtered = filter_entries(
+            entries,
+            self.nav,
+            self.filter,
+            &self.query,
+            self.config.sort,
+        );
         let ui_items: Vec<MenuItemData> = filtered.iter().map(|e| self.to_item_data(e)).collect();
         ui.set_filtered_count(ui_items.len() as i32);
 
@@ -309,6 +316,19 @@ fn main() {
         ui.on_density_changed(move |mode| {
             let mut c = ctrl.borrow_mut();
             c.config.density = DensityMode::from_index(mode);
+            c.save_config();
+            if let Some(ui) = ui_weak.upgrade() {
+                c.sync_ui(&ui);
+            }
+        });
+    }
+
+    {
+        let ctrl = Rc::clone(&ctrl);
+        let ui_weak = ui.as_weak();
+        ui.on_sort_changed(move |mode| {
+            let mut c = ctrl.borrow_mut();
+            c.config.sort = SortMode::from_index(mode);
             c.save_config();
             if let Some(ui) = ui_weak.upgrade() {
                 c.sync_ui(&ui);

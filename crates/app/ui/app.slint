@@ -1,7 +1,7 @@
 import { ListView } from "std-widgets.slint";
 import { Theme } from "theme.slint";
 import { I18n } from "i18n.slint";
-import { ToggleSwitch, NavItem, FilterPill, ActionButton, DensitySwitcher } from "components.slint";
+import { ToggleSwitch, NavItem, FilterPill, ActionButton, DensitySwitcher, SortSwitcher } from "components.slint";
 
 export { Theme, I18n }
 
@@ -446,6 +446,7 @@ export component AppWindow inherits Window {
     in-out property <bool> is-admin: false;
     in-out property <bool> win11-classic-enabled: false;
     in-out property <int> density-mode: 0; // 0=Grid, 1=Cards, 2=Compact
+    in-out property <int> sort-mode: 0;    // 0=Default, 1=Name, 2=EnabledFirst, 3=DisabledFirst
     in-out property <int> active-nav: 0;   // 0=all,1=file,2=folder,3=desktop,4=win11,5=new,6=sendto
     in-out property <int> active-filter: 0; // 0=all,1=third,2=disabled,3=dead,4=protected
     in-out property <string> search-query: "";
@@ -491,6 +492,7 @@ export component AppWindow inherits Window {
     callback filter-changed(int);
     callback search-changed(string);
     callback density-changed(int);
+    callback sort-changed(int);
     callback grid-columns-changed(int);
     callback item-selected(string);
     callback item-toggled(string);
@@ -894,12 +896,36 @@ export component AppWindow inherits Window {
                                 }
                             }
 
-                            if dead-count > 0 : VerticalLayout {
-                                alignment: center;
-                                ActionButton {
-                                    label: I18n.clean-dead-prefix + " (" + dead-count + ")";
-                                    danger: true;
-                                    clicked => { root.clean-dead-clicked(); }
+                            HorizontalLayout {
+                                spacing: 8px;
+                                alignment: end;
+
+                                if dead-count > 0 : VerticalLayout {
+                                    alignment: center;
+                                    ActionButton {
+                                        label: I18n.clean-dead-prefix + " (" + dead-count + ")";
+                                        danger: true;
+                                        clicked => { root.clean-dead-clicked(); }
+                                    }
+                                }
+
+                                Text {
+                                    text: I18n.sort-label;
+                                    font-size: 11.5px;
+                                    color: Theme.text-muted;
+                                    vertical-alignment: center;
+                                }
+
+                                VerticalLayout {
+                                    alignment: center;
+                                    SortSwitcher {
+                                        mode <=> root.sort-mode;
+                                        label-default: I18n.sort-default;
+                                        label-name: I18n.sort-name;
+                                        label-enabled: I18n.sort-enabled;
+                                        label-disabled: I18n.sort-disabled;
+                                        changed(m) => { root.sort-changed(m); }
+                                    }
                                 }
                             }
                         }

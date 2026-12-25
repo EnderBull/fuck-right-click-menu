@@ -218,3 +218,54 @@ export component DensitySwitcher inherits Rectangle {
         }
     }
 }
+
+export component SortSwitcher inherits Rectangle {
+    in-out property <int> mode: 0; // 0=Default, 1=Name, 2=EnabledFirst, 3=DisabledFirst
+    in property <string> label-default;
+    in property <string> label-name;
+    in property <string> label-enabled;
+    in property <string> label-disabled;
+    callback changed(int);
+
+    height: 26px;
+    border-radius: 6px;
+    border-width: 1px;
+    border-color: Theme.border;
+    background: Theme.bg-subtle;
+
+    HorizontalLayout {
+        padding: 2px;
+        spacing: 2px;
+
+        for seg[idx] in [label-default, label-name, label-enabled, label-disabled] : Rectangle {
+            border-radius: 4px;
+            background: mode == idx ? Theme.bg-card : (sort-touch.has-hover ? Theme.bg-card-hover : transparent);
+            border-width: mode == idx ? 1px : 0px;
+            border-color: Theme.border;
+
+            animate background { duration: Theme.dur-fast; easing: ease-out; }
+
+            HorizontalLayout {
+                padding-left: 8px;
+                padding-right: 8px;
+                Text {
+                    text: seg;
+                    font-size: 11px;
+                    font-weight: mode == idx ? 600 : 400;
+                    color: mode == idx ? Theme.accent : Theme.text-secondary;
+                    vertical-alignment: center;
+                }
+            }
+
+            sort-touch := TouchArea {
+                mouse-cursor: pointer;
+                clicked => {
+                    if (mode != idx) {
+                        mode = idx;
+                        root.changed(idx);
+                    }
+                }
+            }
+        }
+    }
+}

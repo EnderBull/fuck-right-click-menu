@@ -8,7 +8,7 @@ pub mod registry;
 pub mod scanner;
 pub mod snapshot;
 
-pub use config::{AppConfig, DensityMode, LanguagePreference, ThemePreference};
+pub use config::{AppConfig, DensityMode, LanguagePreference, SortMode, ThemePreference};
 pub use model::{
     ItemStatus, MenuEntry, MenuKind, MenuScope, ProtectionLevel, RegistryHive, ScanReport,
     ScanSummary, SendToEntryInfo,

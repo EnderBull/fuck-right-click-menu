@@ -1,4 +1,4 @@
-use frcm_core::{ItemStatus, MenuEntry, MenuKind, MenuScope, ProtectionLevel};
+use frcm_core::{ItemStatus, MenuEntry, MenuKind, MenuScope, ProtectionLevel, SortMode};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NavCategory {
@@ -98,9 +98,10 @@ pub fn filter_entries<'a>(
     nav: NavCategory,
     filter: QuickFilter,
     query: &str,
+    sort_mode: SortMode,
 ) -> Vec<&'a MenuEntry> {
     let q = query.trim().to_ascii_lowercase();
-    entries
+    let mut list: Vec<&'a MenuEntry> = entries
         .iter()
         .filter(|e| nav.matches(e.scope))
         .filter(|e| filter.matches(e))
@@ -116,7 +117,50 @@ pub fn filter_entries<'a>(
                     .as_deref()
                     .is_some_and(|c| c.to_ascii_lowercase().contains(&q))
         })
-        .collect()
+        .collect();
+
+    match sort_mode {
+        SortMode::Default => {
+            // Preserve scanner canonical order: scope -> protection -> display_name
+        }
+        SortMode::NameAsc => {
+            list.sort_by(|a, b| {
+                a.display_name
+                    .to_ascii_lowercase()
+                    .cmp(&b.display_name.to_ascii_lowercase())
+                    .then_with(|| a.scope.cmp(&b.scope))
+                    .then_with(|| a.id.cmp(&b.id))
+            });
+        }
+        SortMode::EnabledFirst => {
+            list.sort_by(|a, b| {
+                b.status
+                    .is_enabled()
+                    .cmp(&a.status.is_enabled())
+                    .then_with(|| {
+                        a.display_name
+                            .to_ascii_lowercase()
+                            .cmp(&b.display_name.to_ascii_lowercase())
+                    })
+                    .then_with(|| a.id.cmp(&b.id))
+            });
+        }
+        SortMode::DisabledFirst => {
+            list.sort_by(|a, b| {
+                a.status
+                    .is_enabled()
+                    .cmp(&b.status.is_enabled())
+                    .then_with(|| {
+                        a.display_name
+                            .to_ascii_lowercase()
+                            .cmp(&b.display_name.to_ascii_lowercase())
+                    })
+                    .then_with(|| a.id.cmp(&b.id))
+            });
+        }
+    }
+
+    list
 }
 
 pub fn scope_label(scope: MenuScope, zh: bool) -> &'static str {
@@ -263,16 +307,19 @@ mod tests {
         ];
 
         assert_eq!(
-            filter_entries(&items, NavCategory::FolderAndBg, QuickFilter::All, "").len(),
+            filter_entries(&items, NavCategory::FolderAndBg, QuickFilter::All, "", SortMode::Default).len(),
             1
         );
         assert_eq!(
-            filter_entries(&items, NavCategory::All, QuickFilter::Dead, "").len(),
+            filter_entries(&items, NavCategory::All, QuickFilter::Dead, "", SortMode::Default).len(),
             1
         );
         assert_eq!(
-            filter_entries(&items, NavCategory::All, QuickFilter::All, "code").len(),
+            filter_entries(&items, NavCategory::All, QuickFilter::All, "code", SortMode::Default).len(),
             1
         );
+        let by_name = filter_entries(&items, NavCategory::All, QuickFilter::All, "", SortMode::NameAsc);
+        assert_eq!(by_name[0].display_name, "Ghost");
+        assert_eq!(by_name[2].display_name, "VSCode");
     }
 }

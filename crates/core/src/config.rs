@@ -49,11 +49,50 @@ pub enum LanguagePreference {
     EnUs,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SortMode {
+    /// Grouped by menu scope -> protection level -> display name.
+    #[default]
+    Default,
+    /// Alphabetical by display name (case-insensitive).
+    NameAsc,
+    /// Enabled items first, then disabled items, then by name.
+    EnabledFirst,
+    /// Disabled items first, then enabled items, then by name.
+    DisabledFirst,
+}
+
+impl SortMode {
+    pub fn as_index(self) -> i32 {
+        match self {
+            Self::Default => 0,
+            Self::NameAsc => 1,
+            Self::EnabledFirst => 2,
+            Self::DisabledFirst => 3,
+        }
+    }
+
+    pub fn from_index(idx: i32) -> Self {
+        match idx {
+            1 => Self::NameAsc,
+            2 => Self::EnabledFirst,
+            3 => Self::DisabledFirst,
+            _ => Self::Default,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct AppConfig {
+    #[serde(default)]
     pub theme: ThemePreference,
+    #[serde(default)]
     pub density: DensityMode,
+    #[serde(default)]
     pub language: LanguagePreference,
+    #[serde(default)]
+    pub sort: SortMode,
 }
 
 impl AppConfig {
@@ -85,6 +124,7 @@ mod tests {
             theme: ThemePreference::Dark,
             density: DensityMode::Compact,
             language: LanguagePreference::EnUs,
+            sort: SortMode::EnabledFirst,
         };
         cfg.save(&dir).expect("save config");
         let loaded = AppConfig::load_or_default(&dir);
