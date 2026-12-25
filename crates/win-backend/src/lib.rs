@@ -1,10 +1,16 @@
-use frcm_core::{RegistryHive, RegistryView, SendToEntryInfo, SystemEnvView};
+use frcm_core::{
+    KeyTreeSnapshot, MutationError, RegistryHive, RegistryStore, RegistryValue, RegistryView,
+    SendToEntryInfo, SystemEnvView,
+};
+use std::collections::BTreeMap;
+use std::io::ErrorKind;
 use std::path::Path;
-use winreg::enums::KEY_READ;
-use winreg::{HKEY, RegKey};
+use std::process::Command;
+use winreg::enums::{RegType, KEY_READ, KEY_WRITE};
+use winreg::{RegKey, RegValue, HKEY};
 
-/// Strictly read-only Windows Registry implementation for Phase 1.
-/// Every registry handle is opened exclusively with `KEY_READ`.
+/// Strictly read-only Windows Registry implementation.
+/// Every handle is opened exclusively with `KEY_READ`.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct WinRegistryView;
 
@@ -67,6 +73,374 @@ impl RegistryView for WinRegistryView {
     }
 }
 
+/// Mutable Windows Registry store used strictly behind `MutationEngine` snapshot guards.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct WinRegistryStore;
+
+impl WinRegistryStore {
+    pub fn new() -> Self {
+        Self
+    }
+
+    fn root_key(hive: RegistryHive) -> RegKey {
+        RegKey::predef(WinRegistryView::root_hkey(hive))
+    }
+
+    fn open_write(hive: RegistryHive, path: &str) -> Result<RegKey, MutationError> {
+        let trimmed = path.trim_matches('\\');
+        if trimmed.is_empty() {
+            return Err(MutationError::ProtectedRootKey {
+                path: path.to_string(),
+            });
+        }
+        Self::root_key(hive)
+            .open_subkey_with_flags(trimmed, KEY_WRITE | KEY_READ)
+            .map_err(|e| {
+                MutationError::RegistryError(format!(
+                    "无法打开写入句柄 {}\\{}: {e}",
+                    hive.prefix(),
+                    trimmed
+                ))
+            })
+    }
+}
+
+impl RegistryView for WinRegistryStore {
+    fn key_exists(&self, hive: RegistryHive, path: &str) -> bool {
+        WinRegistryView.key_exists(hive, path)
+    }
+
+    fn subkeys(&self, hive: RegistryHive, path: &str) -> Vec<String> {
+        WinRegistryView.subkeys(hive, path)
+    }
+
+    fn value_string(&self, hive: RegistryHive, path: &str, name: &str) -> Option<String> {
+        WinRegistryView.value_string(hive, path, name)
+    }
+
+    fn value_exists(&self, hive: RegistryHive, path: &str, name: &str) -> bool {
+        WinRegistryView.value_exists(hive, path, name)
+    }
+
+    fn value_names(&self, hive: RegistryHive, path: &str) -> Vec<String> {
+        WinRegistryView.value_names(hive, path)
+    }
+}
+
+impl RegistryStore for WinRegistryStore {
+    fn get_value(&self, hive: RegistryHive, path: &str, name: &str) -> Option<RegistryValue> {
+        let key = WinRegistryView::open_readonly(hive, path)?;
+        let raw = key.get_raw_value(name).ok()?;
+        Some(raw_to_registry_value(&raw))
+    }
+
+    fn create_key(&mut self, hive: RegistryHive, path: &str) -> Result<(), MutationError> {
+        let trimmed = path.trim_matches('\\');
+        if trimmed.is_empty() {
+            return Err(MutationError::ProtectedRootKey {
+                path: path.to_string(),
+            });
+        }
+        Self::root_key(hive).create_subkey(trimmed).map_err(|e| {
+            MutationError::RegistryError(format!(
+                "创建注册表键失败 {}\\{}: {e}",
+                hive.prefix(),
+                trimmed
+            ))
+        })?;
+        Ok(())
+    }
+
+    fn set_value(
+        &mut self,
+        hive: RegistryHive,
+        path: &str,
+        name: &str,
+        value: &RegistryValue,
+    ) -> Result<(), MutationError> {
+        let trimmed = path.trim_matches('\\');
+        if trimmed.is_empty() {
+            return Err(MutationError::ProtectedRootKey {
+                path: path.to_string(),
+            });
+        }
+        let (key, _) = Self::root_key(hive).create_subkey(trimmed).map_err(|e| {
+            MutationError::RegistryError(format!(
+                "创建或打开注册表键失败 {}\\{}: {e}",
+                hive.prefix(),
+                trimmed
+            ))
+        })?;
+        let raw = registry_value_to_raw(value);
+        key.set_raw_value(name, &raw).map_err(|e| {
+            MutationError::RegistryError(format!(
+                "写入键值失败 {}\\{} [{}]: {e}",
+                hive.prefix(),
+                trimmed,
+                name
+            ))
+        })
+    }
+
+    fn delete_value(
+        &mut self,
+        hive: RegistryHive,
+        path: &str,
+        name: &str,
+    ) -> Result<(), MutationError> {
+        let key = match Self::open_write(hive, path) {
+            Ok(k) => k,
+            Err(_) if !self.key_exists(hive, path) => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        match key.delete_value(name) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(MutationError::RegistryError(format!(
+                "删除键值失败 {}\\{} [{}]: {e}",
+                hive.prefix(),
+                path,
+                name
+            ))),
+        }
+    }
+
+    fn delete_key_tree(&mut self, hive: RegistryHive, path: &str) -> Result<(), MutationError> {
+        let trimmed = path.trim_matches('\\');
+        if trimmed.is_empty() {
+            return Err(MutationError::ProtectedRootKey {
+                path: path.to_string(),
+            });
+        }
+        match Self::root_key(hive).delete_subkey_all(trimmed) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(MutationError::RegistryError(format!(
+                "删除键树失败 {}\\{}: {e}",
+                hive.prefix(),
+                trimmed
+            ))),
+        }
+    }
+
+    fn snapshot_key_tree(&self, hive: RegistryHive, path: &str) -> Option<KeyTreeSnapshot> {
+        let trimmed = path.trim_matches('\\');
+        let key = WinRegistryView::open_readonly(hive, trimmed)?;
+
+        let mut values = BTreeMap::new();
+        for (name, raw) in key.enum_values().filter_map(Result::ok) {
+            values.insert(name, raw_to_registry_value(&raw));
+        }
+
+        let mut subkeys = BTreeMap::new();
+        for child in key.enum_keys().filter_map(Result::ok) {
+            let child_path = if trimmed.is_empty() {
+                child.clone()
+            } else {
+                format!(r"{trimmed}\{child}")
+            };
+            if let Some(child_tree) = self.snapshot_key_tree(hive, &child_path) {
+                subkeys.insert(child, child_tree);
+            }
+        }
+
+        Some(KeyTreeSnapshot {
+            hive,
+            path: trimmed.to_string(),
+            values,
+            subkeys,
+        })
+    }
+
+    fn restore_key_tree(&mut self, snapshot: &KeyTreeSnapshot) -> Result<(), MutationError> {
+        self.create_key(snapshot.hive, &snapshot.path)?;
+        for (name, val) in &snapshot.values {
+            self.set_value(snapshot.hive, &snapshot.path, name, val)?;
+        }
+        for child in snapshot.subkeys.values() {
+            self.restore_key_tree(child)?;
+        }
+        Ok(())
+    }
+}
+
+fn decode_utf16le_nul_trimmed(bytes: &[u8]) -> String {
+    let units: Vec<u16> = bytes
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&c| u16::from_le_bytes(c))
+        .collect();
+    let end = units.iter().position(|&u| u == 0).unwrap_or(units.len());
+    String::from_utf16_lossy(&units[..end])
+}
+
+fn encode_utf16le_nul(s: &str) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity((s.len() + 1) * 2);
+    for unit in s.encode_utf16().chain(std::iter::once(0u16)) {
+        bytes.extend_from_slice(&unit.to_le_bytes());
+    }
+    bytes
+}
+
+fn reg_type_to_u32(t: &RegType) -> u32 {
+    match t {
+        RegType::REG_NONE => 0,
+        RegType::REG_SZ => 1,
+        RegType::REG_EXPAND_SZ => 2,
+        RegType::REG_BINARY => 3,
+        RegType::REG_DWORD => 4,
+        RegType::REG_DWORD_BIG_ENDIAN => 5,
+        RegType::REG_LINK => 6,
+        RegType::REG_MULTI_SZ => 7,
+        RegType::REG_RESOURCE_LIST => 8,
+        RegType::REG_FULL_RESOURCE_DESCRIPTOR => 9,
+        RegType::REG_RESOURCE_REQUIREMENTS_LIST => 10,
+        RegType::REG_QWORD => 11,
+    }
+}
+
+fn u32_to_reg_type(code: u32) -> RegType {
+    match code {
+        0 => RegType::REG_NONE,
+        1 => RegType::REG_SZ,
+        2 => RegType::REG_EXPAND_SZ,
+        3 => RegType::REG_BINARY,
+        4 => RegType::REG_DWORD,
+        5 => RegType::REG_DWORD_BIG_ENDIAN,
+        6 => RegType::REG_LINK,
+        7 => RegType::REG_MULTI_SZ,
+        8 => RegType::REG_RESOURCE_LIST,
+        9 => RegType::REG_FULL_RESOURCE_DESCRIPTOR,
+        10 => RegType::REG_RESOURCE_REQUIREMENTS_LIST,
+        11 => RegType::REG_QWORD,
+        _ => RegType::REG_BINARY,
+    }
+}
+
+fn raw_to_registry_value(raw: &RegValue) -> RegistryValue {
+    match &raw.vtype {
+        RegType::REG_SZ => RegistryValue::Sz(decode_utf16le_nul_trimmed(&raw.bytes)),
+        RegType::REG_EXPAND_SZ => RegistryValue::ExpandSz(decode_utf16le_nul_trimmed(&raw.bytes)),
+        RegType::REG_DWORD if raw.bytes.len() == 4 => RegistryValue::Dword(u32::from_le_bytes([
+            raw.bytes[0],
+            raw.bytes[1],
+            raw.bytes[2],
+            raw.bytes[3],
+        ])),
+        RegType::REG_QWORD if raw.bytes.len() == 8 => RegistryValue::Qword(u64::from_le_bytes([
+            raw.bytes[0],
+            raw.bytes[1],
+            raw.bytes[2],
+            raw.bytes[3],
+            raw.bytes[4],
+            raw.bytes[5],
+            raw.bytes[6],
+            raw.bytes[7],
+        ])),
+        RegType::REG_MULTI_SZ => {
+            let units: Vec<u16> = raw
+                .bytes
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&c| u16::from_le_bytes(c))
+                .collect();
+            let mut lines = Vec::new();
+            let mut start = 0usize;
+            for (idx, &u) in units.iter().enumerate() {
+                if u == 0 {
+                    if idx == start {
+                        break;
+                    }
+                    lines.push(String::from_utf16_lossy(&units[start..idx]));
+                    start = idx + 1;
+                }
+            }
+            RegistryValue::MultiSz(lines)
+        }
+        other => RegistryValue::Binary {
+            reg_type: reg_type_to_u32(other),
+            bytes: raw.bytes.clone(),
+        },
+    }
+}
+
+fn registry_value_to_raw(val: &RegistryValue) -> RegValue {
+    match val {
+        RegistryValue::Sz(s) => RegValue {
+            bytes: encode_utf16le_nul(s),
+            vtype: RegType::REG_SZ,
+        },
+        RegistryValue::ExpandSz(s) => RegValue {
+            bytes: encode_utf16le_nul(s),
+            vtype: RegType::REG_EXPAND_SZ,
+        },
+        RegistryValue::Dword(n) => RegValue {
+            bytes: n.to_le_bytes().to_vec(),
+            vtype: RegType::REG_DWORD,
+        },
+        RegistryValue::Qword(n) => RegValue {
+            bytes: n.to_le_bytes().to_vec(),
+            vtype: RegType::REG_QWORD,
+        },
+        RegistryValue::MultiSz(lines) => {
+            let mut bytes = Vec::new();
+            for line in lines {
+                bytes.extend_from_slice(&encode_utf16le_nul(line));
+            }
+            bytes.extend_from_slice(&0u16.to_le_bytes());
+            RegValue {
+                bytes,
+                vtype: RegType::REG_MULTI_SZ,
+            }
+        }
+        RegistryValue::Binary { reg_type, bytes } => RegValue {
+            bytes: bytes.clone(),
+            vtype: u32_to_reg_type(*reg_type),
+        },
+    }
+}
+
+/// Broadcasts lightweight `SHCNE_ASSOCCHANGED` to Windows Shell so static context menu
+/// updates take effect immediately without restarting `explorer.exe`.
+pub fn notify_shell_assoc_changed() {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::Shell::{SHChangeNotify, SHCNE_ASSOCCHANGED, SHCNF_IDLIST};
+        // SAFETY: Passing NULL pointers for SHCNE_ASSOCCHANGED + SHCNF_IDLIST is documented by Win32.
+        unsafe {
+            SHChangeNotify(
+                SHCNE_ASSOCCHANGED as i32,
+                SHCNF_IDLIST,
+                std::ptr::null(),
+                std::ptr::null(),
+            );
+        }
+    }
+}
+
+/// Gracefully restarts `explorer.exe` so Win11 Classic/Modern menu switches and
+/// newly blocked COM extensions take effect immediately.
+pub fn restart_explorer() -> Result<(), MutationError> {
+    let kill_status = Command::new("taskkill")
+        .args(["/F", "/IM", "explorer.exe"])
+        .status()
+        .map_err(|e| MutationError::RegistryError(format!("无法结束 explorer.exe: {e}")))?;
+
+    if !kill_status.success() {
+        return Err(MutationError::RegistryError(
+            "结束 explorer.exe 返回非零状态".to_string(),
+        ));
+    }
+
+    Command::new("explorer.exe")
+        .spawn()
+        .map_err(|e| MutationError::RegistryError(format!("重新启动 explorer.exe 失败: {e}")))?;
+
+    Ok(())
+}
+
 /// Strictly read-only Windows system environment adapter.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct WinSystemEnv;
@@ -120,7 +494,8 @@ impl SystemEnvView for WinSystemEnv {
 
             let wide_in: Vec<u16> = input.encode_utf16().chain(std::iter::once(0)).collect();
             // SAFETY: Querying required length with null output buffer is documented by Win32 API.
-            let needed = unsafe { ExpandEnvironmentStringsW(wide_in.as_ptr(), std::ptr::null_mut(), 0) };
+            let needed =
+                unsafe { ExpandEnvironmentStringsW(wide_in.as_ptr(), std::ptr::null_mut(), 0) };
             if needed == 0 {
                 return input.to_string();
             }
@@ -186,5 +561,128 @@ impl SystemEnvView for WinSystemEnv {
             });
         }
         out
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+    use frcm_core::{FileSnapshotStore, RevertOp, SnapshotRecord, SnapshotStore};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    struct TempRegKeyGuard {
+        path: String,
+    }
+
+    impl Drop for TempRegKeyGuard {
+        fn drop(&mut self) {
+            let mut store = WinRegistryStore::new();
+            let _ = store.delete_key_tree(RegistryHive::Hkcu, &self.path);
+        }
+    }
+
+    #[test]
+    fn isolated_real_win32_registry_snapshot_delete_and_restore_roundtrip() {
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis();
+        let root_path = format!(
+            r"Software\FuckRightClickMenu_Test_Isolated\run_{}_{}",
+            std::process::id(),
+            ts
+        );
+        let _guard = TempRegKeyGuard {
+            path: root_path.clone(),
+        };
+
+        let item_path = format!(r"{root_path}\DemoVerb");
+        let cmd_path = format!(r"{item_path}\command");
+
+        let mut store = WinRegistryStore::new();
+        store
+            .set_value(
+                RegistryHive::Hkcu,
+                &item_path,
+                "MUIVerb",
+                &RegistryValue::Sz("隔离测试菜单".to_string()),
+            )
+            .expect("write sz");
+        store
+            .set_value(
+                RegistryHive::Hkcu,
+                &item_path,
+                "Flags",
+                &RegistryValue::Dword(0x1234),
+            )
+            .expect("write dword");
+        store
+            .set_value(
+                RegistryHive::Hkcu,
+                &item_path,
+                "RawBytes",
+                &RegistryValue::Binary {
+                    reg_type: 3,
+                    bytes: vec![0xDE, 0xAD, 0xBE, 0xEF],
+                },
+            )
+            .expect("write binary");
+        store
+            .set_value(
+                RegistryHive::Hkcu,
+                &cmd_path,
+                "",
+                &RegistryValue::ExpandSz(r"%SystemRoot%\notepad.exe %1".to_string()),
+            )
+            .expect("write expand_sz");
+
+        let before = store
+            .snapshot_key_tree(RegistryHive::Hkcu, &item_path)
+            .expect("snapshot key tree");
+
+        // Persist real JSON + UTF-16LE .reg into temp dir
+        let backup_dir = std::env::temp_dir().join(format!("frcm_test_backups_{ts}"));
+        let mut snap_store = FileSnapshotStore::new(backup_dir.clone());
+        let mut rec = SnapshotRecord {
+            id: format!("test-{ts}"),
+            created_unix_secs: 0,
+            action: "隔离注册表往返测试".to_string(),
+            entry_ids: vec!["isolated_test".to_string()],
+            operations: vec![RevertOp::RestoreKeyTree {
+                hive: RegistryHive::Hkcu,
+                path: item_path.clone(),
+                previous: Some(before.clone()),
+            }],
+            reg_backup_file: None,
+            rolled_back: false,
+        };
+        snap_store.save(&mut rec).expect("save snapshot files");
+        assert!(backup_dir.join(format!("test-{ts}.reg")).exists());
+        assert!(backup_dir.join(format!("test-{ts}.json")).exists());
+
+        // Delete real temp key tree and verify removal
+        store
+            .delete_key_tree(RegistryHive::Hkcu, &item_path)
+            .expect("delete isolated key tree");
+        assert!(!store.key_exists(RegistryHive::Hkcu, &item_path));
+
+        // Restore from serialized JSON snapshot
+        let loaded = snap_store.load(&rec.id).expect("load snapshot");
+        if let RevertOp::RestoreKeyTree {
+            previous: Some(tree),
+            ..
+        } = &loaded.operations[0]
+        {
+            store.restore_key_tree(tree).expect("restore key tree");
+        } else {
+            panic!("unexpected revert op");
+        }
+
+        let after = store
+            .snapshot_key_tree(RegistryHive::Hkcu, &item_path)
+            .expect("after snapshot");
+        assert_eq!(before, after);
+
+        let _ = std::fs::remove_dir_all(&backup_dir);
     }
 }
