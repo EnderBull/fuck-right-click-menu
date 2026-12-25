@@ -133,6 +133,59 @@ pub struct SendToEntryInfo {
     pub is_hidden: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum CustomMenuPosition {
+    #[default]
+    Default,
+    Top,
+    Bottom,
+}
+
+impl CustomMenuPosition {
+    pub fn as_index(self) -> i32 {
+        match self {
+            Self::Default => 0,
+            Self::Top => 1,
+            Self::Bottom => 2,
+        }
+    }
+
+    pub fn from_index(idx: i32) -> Self {
+        match idx {
+            1 => Self::Top,
+            2 => Self::Bottom,
+            _ => Self::Default,
+        }
+    }
+
+    pub fn from_reg_value(val: Option<&str>) -> Self {
+        match val.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+            Some("top") => Self::Top,
+            Some("bottom") => Self::Bottom,
+            _ => Self::Default,
+        }
+    }
+
+    pub fn to_reg_value(self) -> Option<&'static str> {
+        match self {
+            Self::Default => None,
+            Self::Top => Some("Top"),
+            Self::Bottom => Some("Bottom"),
+        }
+    }
+}
+
+/// User-authored specification for creating or editing a classic shell context menu entry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CustomMenuSpec {
+    pub scope: MenuScope,
+    pub display_name: String,
+    pub command: String,
+    pub icon_location: Option<String>,
+    pub extended_shift_only: bool,
+    pub position: CustomMenuPosition,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MenuEntry {
     pub id: String,
@@ -152,6 +205,8 @@ pub struct MenuEntry {
     pub package_full_name: Option<String>,
     pub item_type_filter: Option<String>,
     pub extended_shift_only: bool,
+    #[serde(default)]
+    pub position: Option<String>,
     pub target_path: Option<String>,
     pub target_exists: Option<bool>,
     pub is_dead_entry: bool,

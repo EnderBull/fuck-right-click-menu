@@ -3,17 +3,18 @@
 mod ui_state;
 
 use frcm_core::{
-    resolve_portable_data_dir, AppConfig, ContextMenuScanner, DensityMode, FileSnapshotStore,
-    ItemStatus, LanguagePreference, MenuEntry, MenuKind, MutationEngine, MutationOutcome,
-    ProtectionLevel, ScanReport, SnapshotRecord, SnapshotStore, SortMode, ThemePreference,
+    resolve_portable_data_dir, AppConfig, ContextMenuScanner, CustomMenuPosition, CustomMenuSpec,
+    DensityMode, FileSnapshotStore, ItemStatus, LanguagePreference, MenuEntry, MenuKind, MenuScope,
+    MutationEngine, MutationOutcome, ProtectionLevel, ScanReport, SnapshotRecord, SnapshotStore,
+    SortMode, ThemePreference,
 };
 use frcm_win_backend::{
-    apply_win11_frameless_style, collect_probe_targets, copy_text_to_clipboard,
-    detect_windows_dark_theme, detect_windows_prefers_chinese, detect_windows_reduced_motion,
-    extract_icons_for_entries, is_process_elevated, notify_shell_assoc_changed,
-    open_folder_in_explorer, open_in_regedit, probe_com_metadata_in_current_process,
-    restart_explorer, ComProbeResult, ComTitleProbeTarget, IconPayload, WinRegistryStore,
-    WinRegistryView, WinSystemEnv,
+    apply_win11_frameless_style, browse_file_dialog, collect_probe_targets,
+    copy_text_to_clipboard, detect_windows_dark_theme, detect_windows_prefers_chinese,
+    detect_windows_reduced_motion, extract_icons_for_entries, is_process_elevated,
+    notify_shell_assoc_changed, open_folder_in_explorer, open_in_regedit,
+    probe_com_metadata_in_current_process, restart_explorer, ComProbeResult, ComTitleProbeTarget,
+    IconPayload, WinRegistryStore, WinRegistryView, WinSendToStore, WinSystemEnv,
 };
 use slint::{
     Color, ComponentHandle, Image, Model, ModelRc, Rgba8Pixel, SharedPixelBuffer, SharedString,
@@ -132,9 +133,18 @@ impl Controller {
         let shown_name = effective_display_name(entry, &self.probed_titles, self.zh);
         let can_toggle = matches!(
             entry.kind,
-            MenuKind::ClassicShell | MenuKind::ClassicCom | MenuKind::Win11ModernCom
+            MenuKind::ClassicShell
+                | MenuKind::ClassicCom
+                | MenuKind::Win11ModernCom
+                | MenuKind::ShellNew
+                | MenuKind::SendTo
         );
-        let can_delete = matches!(entry.kind, MenuKind::ClassicShell | MenuKind::ClassicCom);
+        let can_edit = entry.kind == MenuKind::ClassicShell
+            && entry.protection != ProtectionLevel::SystemCritical;
+        let can_delete = matches!(
+            entry.kind,
+            MenuKind::ClassicShell | MenuKind::ClassicCom | MenuKind::SendTo
+        );
         let command_or_target = entry
             .command
             .clone()
@@ -175,6 +185,7 @@ impl Controller {
                 .cloned()
                 .unwrap_or_default(),
             can_toggle,
+            can_edit,
             can_delete,
             extended_shift_only: entry.extended_shift_only,
             raw_key_name: SharedString::from(entry.raw_name.as_str()),
@@ -234,6 +245,7 @@ impl Controller {
             has_icon: false,
             icon_image: Image::default(),
             can_toggle: active,
+            can_edit: false,
             can_delete: false,
             extended_shift_only: false,
             raw_key_name: SharedString::from(rec.id.as_str()),
@@ -520,7 +532,9 @@ fn spawn_mutation_worker(
                 } => {
                     let mut store = WinRegistryStore::new();
                     let mut snaps = FileSnapshotStore::new(backups_dir.clone());
-                    let mut engine = MutationEngine::new(&mut store, &mut snaps);
+                    let mut sendto = WinSendToStore::new();
+                    let mut engine =
+                        MutationEngine::new(&mut store, &mut snaps).with_sendto(&mut sendto);
                     let res = if target_enable {
                         engine.enable_entry(&entry)
                     } else {
@@ -555,7 +569,9 @@ fn spawn_mutation_worker(
                 WorkerJob::RollbackSnapshot { snapshot_id } => {
                     let mut store = WinRegistryStore::new();
                     let mut snaps = FileSnapshotStore::new(backups_dir.clone());
+                    let mut sendto = WinSendToStore::new();
                     let res = MutationEngine::new(&mut store, &mut snaps)
+                        .with_sendto(&mut sendto)
                         .rollback_snapshot(&snapshot_id)
                         .map_err(|e| e.to_string());
                     if res.is_ok() {
@@ -1069,7 +1085,11 @@ fn main() {
             if entry.protection == ProtectionLevel::SystemCritical
                 || !matches!(
                     entry.kind,
-                    MenuKind::ClassicShell | MenuKind::ClassicCom | MenuKind::Win11ModernCom
+                    MenuKind::ClassicShell
+                        | MenuKind::ClassicCom
+                        | MenuKind::Win11ModernCom
+                        | MenuKind::ShellNew
+                        | MenuKind::SendTo
                 )
             {
                 return;
@@ -1086,7 +1106,7 @@ fn main() {
                     MenuKind::ClassicCom | MenuKind::Win11ModernCom => {
                         ItemStatus::DisabledByBlockedClsid
                     }
-                    _ => ItemStatus::DisabledHidden,
+                    MenuKind::ShellNew | MenuKind::SendTo => ItemStatus::DisabledHidden,
                 }
             };
 
@@ -1112,6 +1132,16 @@ fn main() {
                     });
                 if matched && item.protection != ProtectionLevel::SystemCritical {
                     item.status = optimistic_status;
+                    if item.kind == MenuKind::ShellNew {
+                        const SUFFIX: &str = ".frcm_disabled";
+                        let lower = item.registry_path.to_ascii_lowercase();
+                        if target_enable && lower.ends_with(SUFFIX) {
+                            let new_len = item.registry_path.len() - SUFFIX.len();
+                            item.registry_path.truncate(new_len);
+                        } else if !target_enable && !lower.ends_with(SUFFIX) {
+                            item.registry_path.push_str(SUFFIX);
+                        }
+                    }
                     patched_entries.push(item.clone());
                 }
             }
@@ -1172,7 +1202,10 @@ fn main() {
 
             let mut store = WinRegistryStore::new();
             let mut snaps = FileSnapshotStore::new(c.backups_dir.clone());
-            let res = MutationEngine::new(&mut store, &mut snaps).delete_entry(&entry);
+            let mut sendto = WinSendToStore::new();
+            let res = MutationEngine::new(&mut store, &mut snaps)
+                .with_sendto(&mut sendto)
+                .delete_entry(&entry);
 
             if let Some(ui) = ui_weak.upgrade() {
                 match res {
@@ -1271,7 +1304,10 @@ fn main() {
             let mut c = ctrl.borrow_mut();
             let mut store = WinRegistryStore::new();
             let mut snaps = FileSnapshotStore::new(c.backups_dir.clone());
-            let res = MutationEngine::new(&mut store, &mut snaps).rollback_latest();
+            let mut sendto = WinSendToStore::new();
+            let res = MutationEngine::new(&mut store, &mut snaps)
+                .with_sendto(&mut sendto)
+                .rollback_latest();
 
             if let Some(ui) = ui_weak.upgrade() {
                 match res {
@@ -1484,6 +1520,285 @@ fn main() {
         ui.on_window_close_clicked(move || {
             if let Some(ui) = ui_weak.upgrade() {
                 let _ = ui.hide();
+            }
+        });
+    }
+
+    // Phase 4 Custom Menu & SendTo Visual Editor callbacks
+    {
+        let ctrl = Rc::clone(&ctrl);
+        let ui_weak = ui.as_weak();
+        ui.on_open_create_editor_clicked(move || {
+            let c = ctrl.borrow();
+            if let Some(ui) = ui_weak.upgrade() {
+                ui.set_sort_menu_open(false);
+                ui.set_drawer_open(false);
+                ui.set_editor_is_edit(false);
+                ui.set_editor_edit_id(SharedString::default());
+                ui.set_editor_tab(if c.nav == NavCategory::SendTo { 1 } else { 0 });
+                let default_scope = match c.nav {
+                    NavCategory::FolderAndBg => 1,
+                    NavCategory::Desktop => 3,
+                    _ => 0,
+                };
+                ui.set_editor_scope(default_scope);
+                ui.set_editor_name(SharedString::default());
+                ui.set_editor_command(SharedString::default());
+                ui.set_editor_icon(SharedString::default());
+                ui.set_editor_position(0);
+                ui.set_editor_shift_only(false);
+                ui.set_editor_sendto_target(SharedString::default());
+                ui.set_editor_sendto_args(SharedString::default());
+                ui.set_editor_error(SharedString::default());
+                ui.set_editor_open(true);
+            }
+        });
+    }
+
+    {
+        let ctrl = Rc::clone(&ctrl);
+        let ui_weak = ui.as_weak();
+        ui.on_open_edit_editor_clicked(move |id| {
+            let c = ctrl.borrow();
+            let Some(entry) = c
+                .report
+                .entries
+                .iter()
+                .find(|e| e.id == id.as_str() && e.kind == MenuKind::ClassicShell)
+                .cloned()
+            else {
+                return;
+            };
+            if let Some(ui) = ui_weak.upgrade() {
+                let shown_name = effective_display_name(&entry, &c.probed_titles, c.zh);
+                let scope_idx = match entry.scope {
+                    MenuScope::Directory | MenuScope::Folder | MenuScope::Drive => 1,
+                    MenuScope::DirectoryBackground => 2,
+                    MenuScope::DesktopBackground => 3,
+                    _ => 0,
+                };
+                ui.set_drawer_open(false);
+                ui.set_editor_is_edit(true);
+                ui.set_editor_tab(0);
+                ui.set_editor_edit_id(id);
+                ui.set_editor_scope(scope_idx);
+                ui.set_editor_name(SharedString::from(shown_name));
+                ui.set_editor_command(SharedString::from(
+                    entry.command.as_deref().unwrap_or(""),
+                ));
+                ui.set_editor_icon(SharedString::from(
+                    entry.icon_location.as_deref().unwrap_or(""),
+                ));
+                ui.set_editor_position(
+                    CustomMenuPosition::from_reg_value(entry.position.as_deref()).as_index(),
+                );
+                ui.set_editor_shift_only(entry.extended_shift_only);
+                ui.set_editor_error(SharedString::default());
+                ui.set_editor_open(true);
+            }
+        });
+    }
+
+    {
+        let ctrl = Rc::clone(&ctrl);
+        let ui_weak = ui.as_weak();
+        ui.on_editor_browse_program_clicked(move || {
+            let zh = ctrl.borrow().zh;
+            let title = if zh {
+                "选择要关联的可执行程序"
+            } else {
+                "Select Target Executable"
+            };
+            let filters = if zh {
+                [
+                    ("可执行程序 (*.exe;*.bat;*.cmd)", "*.exe;*.bat;*.cmd"),
+                    ("所有文件 (*.*)", "*.*"),
+                ]
+            } else {
+                [
+                    ("Executables (*.exe;*.bat;*.cmd)", "*.exe;*.bat;*.cmd"),
+                    ("All Files (*.*)", "*.*"),
+                ]
+            };
+            if let Some(path) = browse_file_dialog(title, &filters) {
+                if let Some(ui) = ui_weak.upgrade() {
+                    let arg = if ui.get_editor_scope() >= 2 { "%V" } else { "%1" };
+                    ui.set_editor_command(SharedString::from(format!("\"{path}\" \"{arg}\"")));
+                    if ui.get_editor_icon().trim().is_empty() {
+                        ui.set_editor_icon(SharedString::from(format!("{path},0")));
+                    }
+                    if ui.get_editor_name().trim().is_empty() {
+                        if let Some(stem) = std::path::Path::new(&path)
+                            .file_stem()
+                            .and_then(|s| s.to_str())
+                        {
+                            ui.set_editor_name(SharedString::from(stem));
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    {
+        let ctrl = Rc::clone(&ctrl);
+        let ui_weak = ui.as_weak();
+        ui.on_editor_browse_icon_clicked(move || {
+            let zh = ctrl.borrow().zh;
+            let title = if zh {
+                "选择图标文件或程序"
+            } else {
+                "Select Icon or Executable"
+            };
+            let filters = if zh {
+                [
+                    ("图标与程序 (*.ico;*.exe;*.dll)", "*.ico;*.exe;*.dll"),
+                    ("所有文件 (*.*)", "*.*"),
+                ]
+            } else {
+                [
+                    ("Icons & Binaries (*.ico;*.exe;*.dll)", "*.ico;*.exe;*.dll"),
+                    ("All Files (*.*)", "*.*"),
+                ]
+            };
+            if let Some(path) = browse_file_dialog(title, &filters) {
+                if let Some(ui) = ui_weak.upgrade() {
+                    let lower = path.to_ascii_lowercase();
+                    let val = if lower.ends_with(".ico") {
+                        path
+                    } else {
+                        format!("{path},0")
+                    };
+                    ui.set_editor_icon(SharedString::from(val));
+                }
+            }
+        });
+    }
+
+    {
+        let ctrl = Rc::clone(&ctrl);
+        let ui_weak = ui.as_weak();
+        ui.on_editor_browse_sendto_clicked(move || {
+            let zh = ctrl.borrow().zh;
+            let title = if zh {
+                "选择「发送到」目标程序"
+            } else {
+                "Select SendTo Target Executable"
+            };
+            let filters = if zh {
+                [
+                    ("可执行程序 (*.exe;*.bat;*.cmd)", "*.exe;*.bat;*.cmd"),
+                    ("所有文件 (*.*)", "*.*"),
+                ]
+            } else {
+                [
+                    ("Executables (*.exe;*.bat;*.cmd)", "*.exe;*.bat;*.cmd"),
+                    ("All Files (*.*)", "*.*"),
+                ]
+            };
+            if let Some(path) = browse_file_dialog(title, &filters) {
+                if let Some(ui) = ui_weak.upgrade() {
+                    ui.set_editor_sendto_target(SharedString::from(path.as_str()));
+                    if ui.get_editor_name().trim().is_empty() {
+                        if let Some(stem) = std::path::Path::new(&path)
+                            .file_stem()
+                            .and_then(|s| s.to_str())
+                        {
+                            ui.set_editor_name(SharedString::from(stem));
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    {
+        let ctrl = Rc::clone(&ctrl);
+        let icon_slot = Arc::clone(&icon_slot);
+        let ui_weak = ui.as_weak();
+        ui.on_editor_submit_clicked(move || {
+            let Some(ui) = ui_weak.upgrade() else {
+                return;
+            };
+            let mut c = ctrl.borrow_mut();
+            let tab = ui.get_editor_tab();
+            let is_edit = ui.get_editor_is_edit();
+
+            let mut store = WinRegistryStore::new();
+            let mut snaps = FileSnapshotStore::new(c.backups_dir.clone());
+            let mut sendto = WinSendToStore::new();
+            let mut engine =
+                MutationEngine::new(&mut store, &mut snaps).with_sendto(&mut sendto);
+
+            let res = if tab == 1 && !is_edit {
+                engine.add_sendto_shortcut(
+                    ui.get_editor_name().as_str(),
+                    ui.get_editor_sendto_target().as_str(),
+                    ui.get_editor_sendto_args().as_str(),
+                )
+            } else {
+                let scope = match ui.get_editor_scope() {
+                    1 => MenuScope::Directory,
+                    2 => MenuScope::DirectoryBackground,
+                    3 => MenuScope::DesktopBackground,
+                    _ => MenuScope::AllFiles,
+                };
+                let icon_raw = ui.get_editor_icon().to_string();
+                let spec = CustomMenuSpec {
+                    scope,
+                    display_name: ui.get_editor_name().to_string(),
+                    command: ui.get_editor_command().to_string(),
+                    icon_location: (!icon_raw.trim().is_empty()).then_some(icon_raw),
+                    extended_shift_only: ui.get_editor_shift_only(),
+                    position: CustomMenuPosition::from_index(ui.get_editor_position()),
+                };
+                if is_edit {
+                    let edit_id = ui.get_editor_edit_id().to_string();
+                    if let Some(mut entry) = c
+                        .report
+                        .entries
+                        .iter()
+                        .find(|e| e.id == edit_id)
+                        .cloned()
+                    {
+                        entry.display_name =
+                            effective_display_name(&entry, &c.probed_titles, c.zh);
+                        engine.update_custom_shell_entry(&entry, &spec)
+                    } else {
+                        Err(frcm_core::MutationError::UnsupportedAction {
+                            reason: "未找到待编辑的原始菜单项".to_string(),
+                        })
+                    }
+                } else {
+                    engine.create_custom_shell_entry(&spec)
+                }
+            };
+
+            match res {
+                Ok(out) => {
+                    notify_shell_assoc_changed();
+                    ui.set_editor_open(false);
+                    ui.set_editor_error(SharedString::default());
+                    c.rescan();
+                    c.sync_ui(&ui);
+                    let entries_clone = c.report.entries.clone();
+                    let probed_icons = c.probed_icons.clone();
+                    spawn_async_icon_extraction(
+                        entries_clone,
+                        probed_icons,
+                        Arc::clone(&icon_slot),
+                        ui_weak.clone(),
+                    );
+                    let msg = if c.zh {
+                        format!("已自动备份并保存：{}（快照 {}）", out.action, out.snapshot_id)
+                    } else {
+                        format!("Saved with snapshot {} — {}", out.snapshot_id, out.action)
+                    };
+                    c.show_toast(&ui, msg, false, out.requires_explorer_restart);
+                }
+                Err(err) => {
+                    ui.set_editor_error(SharedString::from(err.to_string()));
+                }
             }
         });
     }

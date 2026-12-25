@@ -16,6 +16,7 @@ export global I18n {
     out property <string> nav-history: zh ? "操作历史" : "History";
 
     // Top bar actions
+    out property <string> add-btn: zh ? "+ 新增" : "+ Add";
     out property <string> search-placeholder: zh ? "搜索菜单名、软件来源或注册表路径..." : "Search menu name, app source or registry path...";
     out property <string> refresh-btn: zh ? "重新扫描" : "Rescan";
     out property <string> win11-classic-label: zh ? "Win11 菜单：经典风格" : "Win11 Menu: Classic";
@@ -83,8 +84,38 @@ export global I18n {
     out property <string> btn-already-rolled-back: zh ? "该记录已回滚" : "Already Rolled Back";
     out property <string> btn-copy-path: zh ? "复制路径" : "Copy Path";
     out property <string> btn-open-regedit: zh ? "在注册表编辑器中定位" : "Open in Regedit";
+    out property <string> btn-edit-item: zh ? "编辑此菜单项" : "Edit Menu Item";
     out property <string> btn-delete-arm: zh ? "备份并物理删除" : "Backup & Delete";
     out property <string> btn-delete-confirm: zh ? "再次点击确认删除（已保护备份）" : "Click Again to Confirm Delete";
-    out property <string> phase4-note: zh ? "「新建」与「发送到」专项修改将在阶段 4 开放" : "New / SendTo editing arrives in Phase 4";
     out property <string> items-unit: zh ? "项" : "items";
+
+    // Phase 4 Custom Menu & SendTo Editor Modal
+    out property <string> editor-title-new: zh ? "新增自定义右键项" : "Add Custom Context Menu";
+    out property <string> editor-title-edit: zh ? "编辑右键菜单项" : "Edit Context Menu Item";
+    out property <string> editor-tab-custom: zh ? "自定义右键菜单" : "Custom Context Menu";
+    out property <string> editor-tab-sendto: zh ? "发送到 (SendTo)" : "Send To Target";
+    out property <string> editor-name-label: zh ? "菜单显示名称" : "Display Name";
+    out property <string> editor-name-placeholder: zh ? "例如：用记事本快速打开" : "e.g., Open with Notepad";
+    out property <string> editor-scope-label: zh ? "生效位置" : "Scope";
+    out property <string> editor-scope-file: zh ? "所有文件" : "All Files";
+    out property <string> editor-scope-dir: zh ? "文件夹" : "Folder";
+    out property <string> editor-scope-dirbg: zh ? "目录空白" : "Dir BG";
+    out property <string> editor-scope-desktop: zh ? "桌面空白" : "Desktop";
+    out property <string> editor-cmd-label: zh ? "执行命令（程序路径与参数）" : "Command (Executable & Arguments)";
+    out property <string> editor-cmd-placeholder: zh ? "例如：\"C:\\Windows\\notepad.exe\" \"%1\"" : "e.g., \"C:\\Windows\\notepad.exe\" \"%1\"";
+    out property <string> editor-cmd-hint: zh ? "提示：文件/文件夹目标用 \"%1\"，目录或桌面空白处用 \"%V\"" : "Tip: Use \"%1\" for file/folder targets, \"%V\" for directory/desktop background";
+    out property <string> editor-icon-label: zh ? "图标路径（可选，留空默认使用目标程序图标）" : "Icon Path (Optional, defaults to target executable icon)";
+    out property <string> editor-icon-placeholder: zh ? "例如：C:\\Windows\\notepad.exe,0 或 .ico 文件路径" : "e.g., C:\\Windows\\notepad.exe,0 or .ico path";
+    out property <string> editor-pos-label: zh ? "菜单位置" : "Position";
+    out property <string> editor-pos-default: zh ? "默认" : "Default";
+    out property <string> editor-pos-top: zh ? "置顶" : "Top";
+    out property <string> editor-pos-bottom: zh ? "置底" : "Bottom";
+    out property <string> editor-shift-label: zh ? "仅按住 Shift 键右键时显示 (Extended)" : "Show only when holding Shift (Extended)";
+    out property <string> editor-sendto-target-label: zh ? "目标程序路径" : "Target Executable Path";
+    out property <string> editor-sendto-target-placeholder: zh ? "选择或输入 .exe 程序路径" : "Select or enter target .exe path";
+    out property <string> editor-sendto-args-label: zh ? "附加启动参数（可选）" : "Extra Arguments (Optional)";
+    out property <string> editor-sendto-args-placeholder: zh ? "留空则直接将选中文件路径传给程序" : "Leave empty to pass selected file path directly";
+    out property <string> editor-browse-btn: zh ? "浏览..." : "Browse...";
+    out property <string> editor-cancel-btn: zh ? "取消" : "Cancel";
+    out property <string> editor-save-btn: zh ? "自动备份并保存" : "Backup & Save";
 }

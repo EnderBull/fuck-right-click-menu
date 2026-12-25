@@ -391,6 +391,7 @@ mod tests {
             package_full_name: None,
             item_type_filter: None,
             extended_shift_only: false,
+            position: None,
             target_path: None,
             target_exists: Some(!dead),
             is_dead_entry: dead,

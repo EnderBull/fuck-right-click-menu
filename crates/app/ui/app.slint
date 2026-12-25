@@ -24,6 +24,7 @@ export struct MenuItemData {
     has-icon: bool,
     icon-image: image,
     can-toggle: bool,
+    can-edit: bool,
     can-delete: bool,
     extended-shift-only: bool,
     // Extra detail fields (raw registry key + operation history before/after diff)
@@ -516,6 +517,21 @@ export component AppWindow inherits Window {
     in-out property <bool> toast-is-error: false;
     in-out property <bool> toast-show-restart: false;
 
+    // Phase 4 Custom Menu & SendTo Editor Modal state
+    in-out property <bool> editor-open: false;
+    in-out property <bool> editor-is-edit: false;
+    in-out property <int> editor-tab: 0;      // 0 = Custom Context Menu, 1 = SendTo Target
+    in-out property <string> editor-edit-id: "";
+    in-out property <int> editor-scope: 0;    // 0=AllFiles, 1=Directory, 2=DirectoryBg, 3=DesktopBg
+    in-out property <string> editor-name: "";
+    in-out property <string> editor-command: "";
+    in-out property <string> editor-icon: "";
+    in-out property <int> editor-position: 0; // 0=Default, 1=Top, 2=Bottom
+    in-out property <bool> editor-shift-only: false;
+    in-out property <string> editor-sendto-target: "";
+    in-out property <string> editor-sendto-args: "";
+    in-out property <string> editor-error: "";
+
     // Responsive grid columns tracker
     property <int> computed-grid-cols: root.width >= 1080px ? 3 : 2;
     changed computed-grid-cols => {
@@ -552,6 +568,13 @@ export component AppWindow inherits Window {
     callback window-minimize-clicked();
     callback window-toggle-maximize-clicked();
     callback window-close-clicked();
+    // Phase 4 Custom Menu & SendTo editor callbacks
+    callback open-create-editor-clicked();
+    callback open-edit-editor-clicked(string);
+    callback editor-browse-program-clicked();
+    callback editor-browse-icon-clicked();
+    callback editor-browse-sendto-clicked();
+    callback editor-submit-clicked();
 
     VerticalLayout {
         // Integrated Frameless Title & Header Bar (Native WindowMoveArea drag + double-click maximize)
@@ -675,6 +698,16 @@ export component AppWindow inherits Window {
                         spacing: 6px;
                         alignment: end;
                         horizontal-stretch: 0;
+
+                        VerticalLayout {
+                            alignment: center;
+                            ActionButton {
+                                label: I18n.add-btn;
+                                primary: true;
+                                fit-content: true;
+                                clicked => { root.open-create-editor-clicked(); }
+                            }
+                        }
 
                         VerticalLayout {
                             alignment: center;
@@ -1360,7 +1393,13 @@ export component AppWindow inherits Window {
                                     Text { text: selected-item.timestamp-text; font-size: 11.5px; color: Theme.text-primary; }
                                 }
 
-                                if !selected-item.is-history : HorizontalLayout {
+                                if !selected-item.is-history && selected-item.can-edit && !selected-item.is-protected : ActionButton {
+                                label: I18n.btn-edit-item;
+                                primary: true;
+                                clicked => { root.open-edit-editor-clicked(selected-item.id); }
+                            }
+
+                            if !selected-item.is-history : HorizontalLayout {
                                     alignment: space-between;
                                     Text { text: I18n.detail-scope; font-size: 12px; color: Theme.text-muted; }
                                     Text { text: selected-item.scope-label; font-size: 12px; color: Theme.text-primary; }
@@ -1470,7 +1509,7 @@ export component AppWindow inherits Window {
                                 }
                             }
 
-                            // Protection / Phase 4 Info Banner
+                            // Protection Info Banner
                             if selected-item.protection-reason != "" : Rectangle {
                                 border-radius: 8px;
                                 border-width: 1px;
@@ -1482,22 +1521,6 @@ export component AppWindow inherits Window {
                                         text: selected-item.protection-reason;
                                         font-size: 11.5px;
                                         color: selected-item.is-protected ? Theme.warning-fg : Theme.text-secondary;
-                                        wrap: word-wrap;
-                                    }
-                                }
-                            }
-
-                            if !selected-item.can-toggle && !selected-item.is-protected : Rectangle {
-                                border-radius: 8px;
-                                border-width: 1px;
-                                border-color: Theme.border;
-                                background: Theme.bg-subtle;
-                                HorizontalLayout {
-                                    padding: 10px;
-                                    Text {
-                                        text: I18n.phase4-note;
-                                        font-size: 11.5px;
-                                        color: Theme.text-secondary;
                                         wrap: word-wrap;
                                     }
                                 }
@@ -1565,6 +1588,12 @@ export component AppWindow inherits Window {
                                 primary: selected-item.enabled;
                                 disabled: !selected-item.enabled;
                                 clicked => { root.rollback-snapshot-clicked(selected-item.id); }
+                            }
+
+                            if !selected-item.is-history && selected-item.can-edit && !selected-item.is-protected : ActionButton {
+                                label: I18n.btn-edit-item;
+                                primary: true;
+                                clicked => { root.open-edit-editor-clicked(selected-item.id); }
                             }
 
                             if !selected-item.is-history : HorizontalLayout {
@@ -1661,6 +1690,458 @@ export component AppWindow inherits Window {
                                 }
                             }
                         }
+                    }
+                }
+            }
+        }
+    }
+
+    // Phase 4 Custom Menu & SendTo Visual Editor Modal
+    if editor-open : Rectangle {
+        x: 0px;
+        y: 50px;
+        width: parent.width;
+        height: parent.height - 50px;
+        background: #00000055;
+
+        TouchArea {
+            clicked => { editor-open = false; }
+        }
+
+        Rectangle {
+            width: min(520px, parent.width - 48px);
+            height: editor-tab == 0 ? 482px : 332px;
+            x: (parent.width - self.width) / 2;
+            y: max(16px, (parent.height - self.height) / 2);
+            border-radius: 12px;
+            border-width: 1px;
+            border-color: Theme.border;
+            background: Theme.bg-drawer;
+            drop-shadow-blur: 24px;
+            drop-shadow-offset-y: 8px;
+            drop-shadow-color: #00000050;
+
+            // Absorb clicks inside modal card
+            TouchArea {}
+
+            VerticalLayout {
+                padding: 20px;
+                spacing: 14px;
+                alignment: space-between;
+
+                VerticalLayout {
+                    spacing: 12px;
+
+                    // Modal Header
+                    HorizontalLayout {
+                        alignment: space-between;
+                        Text {
+                            text: editor-is-edit ? I18n.editor-title-edit : I18n.editor-title-new;
+                            font-size: 15.5px;
+                            font-weight: 700;
+                            color: Theme.text-primary;
+                            vertical-alignment: center;
+                        }
+                        CloseIconButton {
+                            clicked => { editor-open = false; }
+                        }
+                    }
+
+                    // Mode Switcher Tabs (only shown when creating new)
+                    if !editor-is-edit : Rectangle {
+                        height: 32px;
+                        border-radius: 8px;
+                        border-width: 1px;
+                        border-color: Theme.border;
+                        background: Theme.bg-subtle;
+
+                        HorizontalLayout {
+                            padding: 3px;
+                            spacing: 4px;
+                            for tab_label[tidx] in [I18n.editor-tab-custom, I18n.editor-tab-sendto] : Rectangle {
+                                horizontal-stretch: 1;
+                                border-radius: 6px;
+                                background: editor-tab == tidx ? Theme.bg-card : (tab-touch.has-hover ? Theme.bg-card-hover : transparent);
+                                border-width: editor-tab == tidx ? 1px : 0px;
+                                border-color: Theme.border;
+                                animate background { duration: Theme.dur-fast; easing: ease-out; }
+                                Text {
+                                    text: tab_label;
+                                    font-size: 12px;
+                                    font-weight: editor-tab == tidx ? 600 : 400;
+                                    color: editor-tab == tidx ? Theme.accent : Theme.text-secondary;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                }
+                                tab-touch := TouchArea {
+                                    mouse-cursor: pointer;
+                                    clicked => {
+                                        editor-tab = tidx;
+                                        editor-error = "";
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Display Name (shared by both tabs)
+                    VerticalLayout {
+                        spacing: 5px;
+                        Text {
+                            text: I18n.editor-name-label;
+                            font-size: 12px;
+                            font-weight: 600;
+                            color: Theme.text-secondary;
+                        }
+                        Rectangle {
+                            height: 32px;
+                            border-radius: 7px;
+                            border-width: 1px;
+                            border-color: ed-name-input.has-focus ? Theme.accent : Theme.border;
+                            background: Theme.bg-input;
+                            HorizontalLayout {
+                                padding-left: 10px;
+                                padding-right: 10px;
+                                ed-name-input := TextInput {
+                                    text <=> root.editor-name;
+                                    font-size: 12.5px;
+                                    color: Theme.text-primary;
+                                    vertical-alignment: center;
+                                    single-line: true;
+                                }
+                            }
+                            if root.editor-name == "" : Text {
+                                x: 10px;
+                                width: parent.width - 20px;
+                                height: parent.height;
+                                text: I18n.editor-name-placeholder;
+                                font-size: 11.5px;
+                                color: Theme.text-muted;
+                                vertical-alignment: center;
+                                overflow: elide;
+                            }
+                        }
+                    }
+
+                    // === TAB 0: Custom Context Menu Fields ===
+                    if editor-tab == 0 : VerticalLayout {
+                        spacing: 11px;
+
+                        // Scope selector (disabled when editing existing entry in place)
+                        VerticalLayout {
+                            spacing: 5px;
+                            Text {
+                                text: I18n.editor-scope-label;
+                                font-size: 12px;
+                                font-weight: 600;
+                                color: Theme.text-secondary;
+                            }
+                            HorizontalLayout {
+                                spacing: 6px;
+                                for slabel[sidx] in [
+                                    I18n.editor-scope-file,
+                                    I18n.editor-scope-dir,
+                                    I18n.editor-scope-dirbg,
+                                    I18n.editor-scope-desktop
+                                ] : Rectangle {
+                                    horizontal-stretch: 1;
+                                    height: 28px;
+                                    border-radius: 6px;
+                                    border-width: 1px;
+                                    border-color: editor-scope == sidx ? Theme.accent : Theme.border;
+                                    background: editor-scope == sidx ? Theme.accent-soft : (sc-touch.has-hover && !editor-is-edit ? Theme.bg-card-hover : Theme.bg-subtle);
+                                    opacity: editor-is-edit && editor-scope != sidx ? 0.45 : 1.0;
+                                    Text {
+                                        text: slabel;
+                                        font-size: 11.5px;
+                                        font-weight: editor-scope == sidx ? 600 : 400;
+                                        color: editor-scope == sidx ? Theme.accent : Theme.text-secondary;
+                                        horizontal-alignment: center;
+                                        vertical-alignment: center;
+                                    }
+                                    sc-touch := TouchArea {
+                                        mouse-cursor: editor-is-edit ? default : pointer;
+                                        clicked => {
+                                            if (!editor-is-edit) {
+                                                editor-scope = sidx;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // Command + Browse Program button
+                        VerticalLayout {
+                            spacing: 4px;
+                            Text {
+                                text: I18n.editor-cmd-label;
+                                font-size: 12px;
+                                font-weight: 600;
+                                color: Theme.text-secondary;
+                            }
+                            HorizontalLayout {
+                                spacing: 8px;
+                                Rectangle {
+                                    horizontal-stretch: 1;
+                                    height: 32px;
+                                    border-radius: 7px;
+                                    border-width: 1px;
+                                    border-color: ed-cmd-input.has-focus ? Theme.accent : Theme.border;
+                                    background: Theme.bg-input;
+                                    HorizontalLayout {
+                                        padding-left: 10px;
+                                        padding-right: 10px;
+                                        ed-cmd-input := TextInput {
+                                            text <=> root.editor-command;
+                                            font-size: 12px;
+                                            color: Theme.text-primary;
+                                            vertical-alignment: center;
+                                            single-line: true;
+                                        }
+                                    }
+                                    if root.editor-command == "" : Text {
+                                        x: 10px;
+                                        width: parent.width - 20px;
+                                        height: parent.height;
+                                        text: I18n.editor-cmd-placeholder;
+                                        font-size: 11.5px;
+                                        color: Theme.text-muted;
+                                        vertical-alignment: center;
+                                        overflow: elide;
+                                    }
+                                }
+                                ActionButton {
+                                    label: I18n.editor-browse-btn;
+                                    fit-content: true;
+                                    clicked => { root.editor-browse-program-clicked(); }
+                                }
+                            }
+                            Text {
+                                text: I18n.editor-cmd-hint;
+                                font-size: 10.5px;
+                                color: Theme.text-muted;
+                            }
+                        }
+
+                        // Icon Path + Browse Icon button
+                        VerticalLayout {
+                            spacing: 4px;
+                            Text {
+                                text: I18n.editor-icon-label;
+                                font-size: 12px;
+                                font-weight: 600;
+                                color: Theme.text-secondary;
+                            }
+                            HorizontalLayout {
+                                spacing: 8px;
+                                Rectangle {
+                                    horizontal-stretch: 1;
+                                    height: 32px;
+                                    border-radius: 7px;
+                                    border-width: 1px;
+                                    border-color: ed-icon-input.has-focus ? Theme.accent : Theme.border;
+                                    background: Theme.bg-input;
+                                    HorizontalLayout {
+                                        padding-left: 10px;
+                                        padding-right: 10px;
+                                        ed-icon-input := TextInput {
+                                            text <=> root.editor-icon;
+                                            font-size: 12px;
+                                            color: Theme.text-primary;
+                                            vertical-alignment: center;
+                                            single-line: true;
+                                        }
+                                    }
+                                    if root.editor-icon == "" : Text {
+                                        x: 10px;
+                                        width: parent.width - 20px;
+                                        height: parent.height;
+                                        text: I18n.editor-icon-placeholder;
+                                        font-size: 11.5px;
+                                        color: Theme.text-muted;
+                                        vertical-alignment: center;
+                                        overflow: elide;
+                                    }
+                                }
+                                ActionButton {
+                                    label: I18n.editor-browse-btn;
+                                    fit-content: true;
+                                    clicked => { root.editor-browse-icon-clicked(); }
+                                }
+                            }
+                        }
+
+                        // Position selector + Shift-only Extended switch
+                        HorizontalLayout {
+                            spacing: 14px;
+                            alignment: space-between;
+
+                            HorizontalLayout {
+                                spacing: 6px;
+                                Text {
+                                    text: I18n.editor-pos-label;
+                                    font-size: 12px;
+                                    font-weight: 600;
+                                    color: Theme.text-secondary;
+                                    vertical-alignment: center;
+                                }
+                                for plabel[pidx] in [I18n.editor-pos-default, I18n.editor-pos-top, I18n.editor-pos-bottom] : Rectangle {
+                                    height: 26px;
+                                    border-radius: 6px;
+                                    border-width: 1px;
+                                    border-color: editor-position == pidx ? Theme.accent : Theme.border;
+                                    background: editor-position == pidx ? Theme.accent-soft : (pos-touch.has-hover ? Theme.bg-card-hover : Theme.bg-subtle);
+                                    HorizontalLayout {
+                                        padding-left: 9px;
+                                        padding-right: 9px;
+                                        Text {
+                                            text: plabel;
+                                            font-size: 11.5px;
+                                            font-weight: editor-position == pidx ? 600 : 400;
+                                            color: editor-position == pidx ? Theme.accent : Theme.text-secondary;
+                                            vertical-alignment: center;
+                                        }
+                                    }
+                                    pos-touch := TouchArea {
+                                        mouse-cursor: pointer;
+                                        clicked => { editor-position = pidx; }
+                                    }
+                                }
+                            }
+
+                            HorizontalLayout {
+                                spacing: 8px;
+                                Text {
+                                    text: I18n.editor-shift-label;
+                                    font-size: 11.5px;
+                                    color: Theme.text-secondary;
+                                    vertical-alignment: center;
+                                }
+                                VerticalLayout {
+                                    alignment: center;
+                                    ToggleSwitch {
+                                        checked: editor-shift-only;
+                                        compact: true;
+                                        toggled => { editor-shift-only = !editor-shift-only; }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // === TAB 1: SendTo Target Shortcut Fields ===
+                    if editor-tab == 1 : VerticalLayout {
+                        spacing: 11px;
+
+                        VerticalLayout {
+                            spacing: 4px;
+                            Text {
+                                text: I18n.editor-sendto-target-label;
+                                font-size: 12px;
+                                font-weight: 600;
+                                color: Theme.text-secondary;
+                            }
+                            HorizontalLayout {
+                                spacing: 8px;
+                                Rectangle {
+                                    horizontal-stretch: 1;
+                                    height: 32px;
+                                    border-radius: 7px;
+                                    border-width: 1px;
+                                    border-color: ed-st-input.has-focus ? Theme.accent : Theme.border;
+                                    background: Theme.bg-input;
+                                    HorizontalLayout {
+                                        padding-left: 10px;
+                                        padding-right: 10px;
+                                        ed-st-input := TextInput {
+                                            text <=> root.editor-sendto-target;
+                                            font-size: 12px;
+                                            color: Theme.text-primary;
+                                            vertical-alignment: center;
+                                            single-line: true;
+                                        }
+                                    }
+                                    if root.editor-sendto-target == "" : Text {
+                                        x: 10px;
+                                        width: parent.width - 20px;
+                                        height: parent.height;
+                                        text: I18n.editor-sendto-target-placeholder;
+                                        font-size: 11.5px;
+                                        color: Theme.text-muted;
+                                        vertical-alignment: center;
+                                        overflow: elide;
+                                    }
+                                }
+                                ActionButton {
+                                    label: I18n.editor-browse-btn;
+                                    fit-content: true;
+                                    clicked => { root.editor-browse-sendto-clicked(); }
+                                }
+                            }
+                        }
+
+                        VerticalLayout {
+                            spacing: 4px;
+                            Text {
+                                text: I18n.editor-sendto-args-label;
+                                font-size: 12px;
+                                font-weight: 600;
+                                color: Theme.text-secondary;
+                            }
+                            Rectangle {
+                                height: 32px;
+                                border-radius: 7px;
+                                border-width: 1px;
+                                border-color: ed-args-input.has-focus ? Theme.accent : Theme.border;
+                                background: Theme.bg-input;
+                                HorizontalLayout {
+                                    padding-left: 10px;
+                                    padding-right: 10px;
+                                    ed-args-input := TextInput {
+                                        text <=> root.editor-sendto-args;
+                                        font-size: 12px;
+                                        color: Theme.text-primary;
+                                        vertical-alignment: center;
+                                        single-line: true;
+                                    }
+                                }
+                                if root.editor-sendto-args == "" : Text {
+                                    x: 10px;
+                                    width: parent.width - 20px;
+                                    height: parent.height;
+                                    text: I18n.editor-sendto-args-placeholder;
+                                    font-size: 11.5px;
+                                    color: Theme.text-muted;
+                                    vertical-alignment: center;
+                                    overflow: elide;
+                                }
+                            }
+                        }
+                    }
+
+                    if editor-error != "" : Text {
+                        text: editor-error;
+                        font-size: 11.5px;
+                        color: Theme.danger;
+                        wrap: word-wrap;
+                    }
+                }
+
+                // Modal Footer Buttons
+                HorizontalLayout {
+                    spacing: 10px;
+                    alignment: end;
+                    ActionButton {
+                        label: I18n.editor-cancel-btn;
+                        fit-content: true;
+                        clicked => { editor-open = false; }
+                    }
+                    ActionButton {
+                        label: I18n.editor-save-btn;
+                        primary: true;
+                        fit-content: true;
+                        clicked => { root.editor-submit-clicked(); }
                     }
                 }
             }

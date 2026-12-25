@@ -128,6 +128,20 @@ pub fn render_revert_reg_script(action_summary: &str, ops: &[RevertOp]) -> Strin
                     out.push_str(&format!("[-{}\\{}]\r\n\r\n", full_hive_name(*hive), path));
                 }
             },
+            RevertOp::RestoreFileHiddenAttr { path, was_hidden } => {
+                out.push_str(&format!(
+                    "; SendTo file attribute rollback (handled by app snapshot): {path} -> hidden={was_hidden}\r\n\r\n"
+                ));
+            }
+            RevertOp::RestoreSendToFile {
+                path,
+                existed_before,
+                ..
+            } => {
+                out.push_str(&format!(
+                    "; SendTo file rollback (handled by app snapshot): {path} -> existed_before={existed_before}\r\n\r\n"
+                ));
+            }
         }
     }
 

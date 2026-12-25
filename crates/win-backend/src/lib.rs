@@ -1,11 +1,13 @@
 pub mod com_probe;
 pub mod icon_extract;
+pub mod sendto_win;
 
 pub use com_probe::{
     collect_probe_targets, probe_com_metadata_in_current_process,
     probe_com_titles_in_current_process, ComProbeResult, ComTitleProbeTarget,
 };
 pub use icon_extract::{extract_icons_for_entries, IconPayload};
+pub use sendto_win::{browse_file_dialog, WinSendToStore};
 
 use frcm_core::{
     KeyTreeSnapshot, MutationError, RegistryHive, RegistryStore, RegistryValue, RegistryView,

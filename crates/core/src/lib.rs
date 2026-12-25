@@ -7,12 +7,13 @@ pub mod protection;
 pub mod reg_export;
 pub mod registry;
 pub mod scanner;
+pub mod sendto;
 pub mod snapshot;
 
 pub use config::{AppConfig, DensityMode, LanguagePreference, SortMode, ThemePreference};
 pub use model::{
-    ItemStatus, MenuEntry, MenuKind, MenuScope, ProtectionLevel, RegistryHive, ScanReport,
-    ScanSummary, SendToEntryInfo,
+    CustomMenuPosition, CustomMenuSpec, ItemStatus, MenuEntry, MenuKind, MenuScope,
+    ProtectionLevel, RegistryHive, ScanReport, ScanSummary, SendToEntryInfo,
 };
 pub use mutation::{MutationEngine, MutationError, MutationOutcome};
 pub use registry::{
@@ -20,6 +21,7 @@ pub use registry::{
     SystemEnvView,
 };
 pub use scanner::ContextMenuScanner;
+pub use sendto::{MemorySendToStore, SendToStore};
 pub use snapshot::{
     resolve_portable_data_dir, DataDirResolution, FileSnapshotStore, MemorySnapshotStore, RevertOp,
     SnapshotRecord, SnapshotStore,
