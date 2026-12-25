@@ -619,34 +619,6 @@ pub fn apply_win11_frameless_style() {
     }
 }
 
-/// Starts a native Windows drag (`HTCAPTION = 2`) or edge/corner resize (`HTLEFT = 10`..`HTBOTTOMRIGHT = 17`)
-/// on the currently active window so frameless windows retain full Aero Snap & smooth DPI resizing.
-pub fn begin_window_hit_test_drag(hit_test: i32) {
-    #[cfg(windows)]
-    {
-        use windows_sys::Win32::Foundation::HWND;
-        use windows_sys::Win32::UI::WindowsAndMessaging::{SendMessageW, WM_NCLBUTTONDOWN};
-
-        #[link(name = "user32")]
-        extern "system" {
-            fn GetActiveWindow() -> HWND;
-            fn ReleaseCapture() -> i32;
-        }
-
-        unsafe {
-            let hwnd = GetActiveWindow();
-            if !hwnd.is_null() {
-                ReleaseCapture();
-                SendMessageW(hwnd, WM_NCLBUTTONDOWN, hit_test as usize, 0);
-            }
-        }
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = hit_test;
-    }
-}
-
 /// Copies UTF-8 text to the Windows clipboard via Win32 `CF_UNICODETEXT`.
 pub fn copy_text_to_clipboard(text: &str) -> Result<(), MutationError> {
     #[cfg(windows)]

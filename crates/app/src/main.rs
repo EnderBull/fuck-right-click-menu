@@ -8,12 +8,12 @@ use frcm_core::{
     ProtectionLevel, ScanReport, SnapshotRecord, SnapshotStore, SortMode, ThemePreference,
 };
 use frcm_win_backend::{
-    apply_win11_frameless_style, begin_window_hit_test_drag, collect_probe_targets,
-    copy_text_to_clipboard, detect_windows_dark_theme, detect_windows_prefers_chinese,
-    detect_windows_reduced_motion, extract_icons_for_entries, is_process_elevated,
-    notify_shell_assoc_changed, open_folder_in_explorer, open_in_regedit,
-    probe_com_metadata_in_current_process, restart_explorer, ComProbeResult, ComTitleProbeTarget,
-    IconPayload, WinRegistryStore, WinRegistryView, WinSystemEnv,
+    apply_win11_frameless_style, collect_probe_targets, copy_text_to_clipboard,
+    detect_windows_dark_theme, detect_windows_prefers_chinese, detect_windows_reduced_motion,
+    extract_icons_for_entries, is_process_elevated, notify_shell_assoc_changed,
+    open_folder_in_explorer, open_in_regedit, probe_com_metadata_in_current_process,
+    restart_explorer, ComProbeResult, ComTitleProbeTarget, IconPayload, WinRegistryStore,
+    WinRegistryView, WinSystemEnv,
 };
 use slint::{
     Color, ComponentHandle, Image, Model, ModelRc, Rgba8Pixel, SharedPixelBuffer, SharedString,
@@ -1452,11 +1452,10 @@ fn main() {
         });
     }
 
-    // Frameless window controls (native Win32 drag/Aero Snap, edge resize, minimize/maximize/close)
+    // Frameless window controls (native Slint WindowMoveArea + resize-border-width handle drag & live resize)
     {
         let ui_weak = ui.as_weak();
-        ui.on_window_drag_or_resize(move |hit_test| {
-            begin_window_hit_test_drag(hit_test);
+        ui.on_window_size_changed(move || {
             if let Some(ui) = ui_weak.upgrade() {
                 ui.set_is_maximized(ui.window().is_maximized());
             }
