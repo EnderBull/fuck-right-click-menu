@@ -426,25 +426,17 @@ component CompactListRow inherits Rectangle {
         overflow: elide;
     }
 
-    // Column 4: Kind Badge (left-aligned to column start)
-    Rectangle {
+    // Column 4: Kind (clean aligned text without distracting background bar)
+    Text {
         x: col-type-x;
-        y: (parent.height - self.height) / 2;
-        height: 20px;
-        max-width: col-type-w;
-        border-radius: 4px;
-        background: item.is-dead ? Theme.danger-soft : (item.is-protected ? Theme.warning-bg : Theme.badge-bg);
-        HorizontalLayout {
-            padding-left: 7px;
-            padding-right: 7px;
-            Text {
-                text: item.kind-label;
-                font-size: 10.5px;
-                color: item.is-dead ? Theme.danger : (item.is-protected ? Theme.warning-fg : Theme.badge-fg);
-                vertical-alignment: center;
-                overflow: elide;
-            }
-        }
+        y: 0px;
+        width: col-type-w;
+        height: parent.height;
+        text: item.kind-label;
+        font-size: 11.5px;
+        color: item.is-dead ? Theme.danger : (item.is-protected ? Theme.warning-fg : Theme.text-muted);
+        vertical-alignment: center;
+        overflow: elide;
     }
 
     // Column 5: Toggle Switch (right-aligned)
@@ -468,6 +460,7 @@ component CompactListRow inherits Rectangle {
 
 export component AppWindow inherits Window {
     title: I18n.app-title;
+    icon: @image-url("../../../assets/app.png");
     preferred-width: 1180px;
     preferred-height: 760px;
     min-width: 820px;
@@ -563,20 +556,12 @@ export component AppWindow inherits Window {
                     spacing: 10px;
                     alignment: start;
 
-                    Rectangle {
+                    Image {
+                        source: @image-url("../../../assets/app.png");
                         width: 28px;
                         height: 28px;
                         y: (parent.height - self.height) / 2;
-                        border-radius: 7px;
-                        background: Theme.accent;
-                        Text {
-                            text: "F";
-                            color: Theme.accent-fg;
-                            font-size: 14px;
-                            font-weight: 800;
-                            horizontal-alignment: center;
-                            vertical-alignment: center;
-                        }
+                        image-fit: contain;
                     }
 
                     Text {
