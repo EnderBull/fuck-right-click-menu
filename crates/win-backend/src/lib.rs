@@ -550,6 +550,103 @@ pub fn open_folder_in_explorer(path: &Path) -> Result<(), MutationError> {
     Ok(())
 }
 
+/// Applies Windows 11 native rounded corners and subtle DWM drop shadow to the
+/// current thread's frameless Slint window (safe no-op on Windows 10 or non-Windows).
+pub fn apply_win11_frameless_style() {
+    #[cfg(windows)]
+    {
+        use std::ffi::c_void;
+        use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM};
+        use windows_sys::Win32::UI::WindowsAndMessaging::{EnumThreadWindows, IsWindowVisible};
+
+        #[repr(C)]
+        struct Margins {
+            cx_left_width: i32,
+            cx_right_width: i32,
+            cy_top_height: i32,
+            cy_bottom_height: i32,
+        }
+
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetCurrentThreadId() -> u32;
+        }
+        #[link(name = "dwmapi")]
+        extern "system" {
+            fn DwmSetWindowAttribute(
+                hwnd: HWND,
+                dw_attribute: u32,
+                pv_attribute: *const c_void,
+                cb_attribute: u32,
+            ) -> i32;
+            fn DwmExtendFrameIntoClientArea(hwnd: HWND, p_mar_inset: *const Margins) -> i32;
+        }
+
+        unsafe extern "system" fn enum_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+            if IsWindowVisible(hwnd) != 0 {
+                let target = lparam as *mut HWND;
+                if !target.is_null() && (*target).is_null() {
+                    *target = hwnd;
+                    return 0;
+                }
+            }
+            1
+        }
+
+        unsafe {
+            let mut found: HWND = std::ptr::null_mut();
+            let tid = GetCurrentThreadId();
+            EnumThreadWindows(tid, Some(enum_cb), (&mut found as *mut HWND) as LPARAM);
+            if !found.is_null() {
+                // DWMWA_WINDOW_CORNER_PREFERENCE = 33, DWMWCP_ROUND = 2
+                let pref: u32 = 2;
+                let _ = DwmSetWindowAttribute(
+                    found,
+                    33,
+                    (&pref as *const u32).cast::<c_void>(),
+                    std::mem::size_of::<u32>() as u32,
+                );
+                // Subtle 1px DWM shadow without re-enabling the native title bar
+                let margins = Margins {
+                    cx_left_width: 0,
+                    cx_right_width: 0,
+                    cy_top_height: 0,
+                    cy_bottom_height: 1,
+                };
+                let _ = DwmExtendFrameIntoClientArea(found, &margins);
+            }
+        }
+    }
+}
+
+/// Starts a native Windows drag (`HTCAPTION = 2`) or edge/corner resize (`HTLEFT = 10`..`HTBOTTOMRIGHT = 17`)
+/// on the currently active window so frameless windows retain full Aero Snap & smooth DPI resizing.
+pub fn begin_window_hit_test_drag(hit_test: i32) {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::HWND;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{SendMessageW, WM_NCLBUTTONDOWN};
+
+        #[link(name = "user32")]
+        extern "system" {
+            fn GetActiveWindow() -> HWND;
+            fn ReleaseCapture() -> i32;
+        }
+
+        unsafe {
+            let hwnd = GetActiveWindow();
+            if !hwnd.is_null() {
+                ReleaseCapture();
+                SendMessageW(hwnd, WM_NCLBUTTONDOWN, hit_test as usize, 0);
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = hit_test;
+    }
+}
+
 /// Copies UTF-8 text to the Windows clipboard via Win32 `CF_UNICODETEXT`.
 pub fn copy_text_to_clipboard(text: &str) -> Result<(), MutationError> {
     #[cfg(windows)]

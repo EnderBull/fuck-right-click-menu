@@ -77,6 +77,98 @@ export component CloseIconButton inherits Rectangle {
     }
 }
 
+export component WindowCaptionButton inherits Rectangle {
+    // 0 = Minimize, 1 = Maximize, 2 = Restore, 3 = Close
+    in property <int> kind: 0;
+    callback clicked();
+
+    property <bool> is-close: kind == 3;
+    property <color> icon-stroke: (is-close && touch.has-hover) ? #FFFFFF : Theme.text-primary;
+
+    width: is-close ? 46px : 44px;
+    height: 50px;
+    background: is-close
+        ? (touch.pressed ? #B22218 : (touch.has-hover ? #C42B1C : transparent))
+        : (touch.pressed ? Theme.bg-card-selected : (touch.has-hover ? Theme.bg-card-hover : transparent));
+
+    animate background { duration: Theme.dur-fast; easing: ease-out; }
+
+    // Minimize glyph
+    if kind == 0 : Path {
+        width: 10px;
+        height: 10px;
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        viewbox-width: 10;
+        viewbox-height: 10;
+        stroke: root.icon-stroke;
+        stroke-width: 1.2px;
+        MoveTo { x: 0.5; y: 5.0; }
+        LineTo { x: 9.5; y: 5.0; }
+    }
+
+    // Maximize glyph (single crisp square)
+    if kind == 1 : Path {
+        width: 10px;
+        height: 10px;
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        viewbox-width: 10;
+        viewbox-height: 10;
+        stroke: root.icon-stroke;
+        stroke-width: 1.2px;
+        MoveTo { x: 1.0; y: 1.0; }
+        LineTo { x: 9.0; y: 1.0; }
+        LineTo { x: 9.0; y: 9.0; }
+        LineTo { x: 1.0; y: 9.0; }
+        Close {}
+    }
+
+    // Restore glyph (overlapping twin squares)
+    if kind == 2 : Path {
+        width: 10px;
+        height: 10px;
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        viewbox-width: 10;
+        viewbox-height: 10;
+        stroke: root.icon-stroke;
+        stroke-width: 1.2px;
+        MoveTo { x: 1.0; y: 3.0; }
+        LineTo { x: 7.0; y: 3.0; }
+        LineTo { x: 7.0; y: 9.0; }
+        LineTo { x: 1.0; y: 9.0; }
+        Close {}
+        MoveTo { x: 3.0; y: 3.0; }
+        LineTo { x: 3.0; y: 1.0; }
+        LineTo { x: 9.0; y: 1.0; }
+        LineTo { x: 9.0; y: 7.0; }
+        LineTo { x: 7.0; y: 7.0; }
+    }
+
+    // Close glyph (crisp X)
+    if kind == 3 : Path {
+        width: 10px;
+        height: 10px;
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        viewbox-width: 10;
+        viewbox-height: 10;
+        stroke: root.icon-stroke;
+        stroke-width: 1.3px;
+        stroke-line-cap: round;
+        MoveTo { x: 1.0; y: 1.0; }
+        LineTo { x: 9.0; y: 9.0; }
+        MoveTo { x: 9.0; y: 1.0; }
+        LineTo { x: 1.0; y: 9.0; }
+    }
+
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
 export component NavItem inherits Rectangle {
     in property <string> label;
     in property <int> count;
@@ -259,52 +351,121 @@ export component DensitySwitcher inherits Rectangle {
     }
 }
 
-export component SortSwitcher inherits Rectangle {
-    in-out property <int> mode: 0; // 0=Default, 1=Name, 2=EnabledFirst, 3=DisabledFirst
+export component SortDropdownButton inherits Rectangle {
+    in property <string> prefix;
+    in property <string> current-label;
+    in property <bool> open: false;
+    callback clicked();
+
+    height: 30px;
+    border-radius: 7px;
+    border-width: 1px;
+    border-color: open ? Theme.accent : Theme.border;
+    background: open ? Theme.accent-soft : (btn-touch.has-hover ? Theme.bg-card-hover : Theme.bg-card);
+
+    animate background { duration: Theme.dur-fast; easing: ease-out; }
+    animate border-color { duration: Theme.dur-fast; easing: ease-out; }
+
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 9px;
+        spacing: 5px;
+
+        Text {
+            text: prefix + ":";
+            font-size: 11.5px;
+            color: Theme.text-muted;
+            vertical-alignment: center;
+        }
+
+        Text {
+            text: current-label;
+            font-size: 12px;
+            font-weight: 600;
+            color: open ? Theme.accent : Theme.text-primary;
+            vertical-alignment: center;
+        }
+
+        VerticalLayout {
+            alignment: center;
+            Path {
+                width: 9px;
+                height: 6px;
+                viewbox-width: 10;
+                viewbox-height: 6;
+                stroke: open ? Theme.accent : Theme.text-secondary;
+                stroke-width: 1.5px;
+                stroke-line-cap: round;
+                stroke-line-join: round;
+                MoveTo { x: 1.5; y: 1.5; }
+                LineTo { x: 5.0; y: 4.8; }
+                LineTo { x: 8.5; y: 1.5; }
+            }
+        }
+    }
+
+    btn-touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+export component SortDropdownMenu inherits Rectangle {
+    in property <int> mode: 0;
     in property <string> label-default;
     in property <string> label-name;
     in property <string> label-enabled;
     in property <string> label-disabled;
-    callback changed(int);
+    callback selected(int);
 
-    height: 26px;
-    border-radius: 6px;
+    width: 136px;
+    border-radius: 9px;
     border-width: 1px;
     border-color: Theme.border;
-    background: Theme.bg-subtle;
+    background: Theme.bg-drawer;
+    drop-shadow-blur: 14px;
+    drop-shadow-offset-y: 4px;
+    drop-shadow-color: #00000038;
 
-    HorizontalLayout {
-        padding: 2px;
+    VerticalLayout {
+        padding: 4px;
         spacing: 2px;
 
-        for seg[idx] in [label-default, label-name, label-enabled, label-disabled] : Rectangle {
-            border-radius: 4px;
-            background: mode == idx ? Theme.bg-card : (sort-touch.has-hover ? Theme.bg-card-hover : transparent);
-            border-width: mode == idx ? 1px : 0px;
-            border-color: Theme.border;
+        for opt[idx] in [label-default, label-name, label-enabled, label-disabled] : Rectangle {
+            height: 30px;
+            border-radius: 6px;
+            background: mode == idx ? Theme.accent-soft : (opt-touch.has-hover ? Theme.bg-card-hover : transparent);
 
             animate background { duration: Theme.dur-fast; easing: ease-out; }
 
             HorizontalLayout {
-                padding-left: 8px;
-                padding-right: 8px;
+                padding-left: 10px;
+                padding-right: 10px;
+                spacing: 8px;
+                alignment: space-between;
+
                 Text {
-                    text: seg;
-                    font-size: 11px;
+                    text: opt;
+                    font-size: 12px;
                     font-weight: mode == idx ? 600 : 400;
-                    color: mode == idx ? Theme.accent : Theme.text-secondary;
+                    color: mode == idx ? Theme.accent : Theme.text-primary;
                     vertical-alignment: center;
+                }
+
+                if mode == idx : VerticalLayout {
+                    alignment: center;
+                    Rectangle {
+                        width: 6px;
+                        height: 6px;
+                        border-radius: 3px;
+                        background: Theme.accent;
+                    }
                 }
             }
 
-            sort-touch := TouchArea {
+            opt-touch := TouchArea {
                 mouse-cursor: pointer;
-                clicked => {
-                    if (mode != idx) {
-                        mode = idx;
-                        root.changed(idx);
-                    }
-                }
+                clicked => { root.selected(idx); }
             }
         }
     }

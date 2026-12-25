@@ -8,9 +8,10 @@ use frcm_core::{
     ProtectionLevel, ScanReport, SnapshotRecord, SnapshotStore, SortMode, ThemePreference,
 };
 use frcm_win_backend::{
-    collect_probe_targets, copy_text_to_clipboard, detect_windows_dark_theme,
-    detect_windows_prefers_chinese, detect_windows_reduced_motion, extract_icons_for_entries,
-    is_process_elevated, notify_shell_assoc_changed, open_folder_in_explorer, open_in_regedit,
+    apply_win11_frameless_style, begin_window_hit_test_drag, collect_probe_targets,
+    copy_text_to_clipboard, detect_windows_dark_theme, detect_windows_prefers_chinese,
+    detect_windows_reduced_motion, extract_icons_for_entries, is_process_elevated,
+    notify_shell_assoc_changed, open_folder_in_explorer, open_in_regedit,
     probe_com_metadata_in_current_process, restart_explorer, ComProbeResult, ComTitleProbeTarget,
     IconPayload, WinRegistryStore, WinRegistryView, WinSystemEnv,
 };
@@ -1447,6 +1448,53 @@ fn main() {
         ui.on_dismiss_toast(move || {
             if let Some(ui) = ui_weak.upgrade() {
                 ui.set_toast_visible(false);
+            }
+        });
+    }
+
+    // Frameless window controls (native Win32 drag/Aero Snap, edge resize, minimize/maximize/close)
+    {
+        let ui_weak = ui.as_weak();
+        ui.on_window_drag_or_resize(move |hit_test| {
+            begin_window_hit_test_drag(hit_test);
+            if let Some(ui) = ui_weak.upgrade() {
+                ui.set_is_maximized(ui.window().is_maximized());
+            }
+        });
+    }
+    {
+        let ui_weak = ui.as_weak();
+        ui.on_window_minimize_clicked(move || {
+            if let Some(ui) = ui_weak.upgrade() {
+                ui.window().set_minimized(true);
+            }
+        });
+    }
+    {
+        let ui_weak = ui.as_weak();
+        ui.on_window_toggle_maximize_clicked(move || {
+            if let Some(ui) = ui_weak.upgrade() {
+                let next = !ui.window().is_maximized();
+                ui.window().set_maximized(next);
+                ui.set_is_maximized(next);
+            }
+        });
+    }
+    {
+        let ui_weak = ui.as_weak();
+        ui.on_window_close_clicked(move || {
+            if let Some(ui) = ui_weak.upgrade() {
+                let _ = ui.hide();
+            }
+        });
+    }
+
+    // Apply Win11 native rounded corners & subtle DWM drop shadow once the window is visible
+    {
+        let ui_weak = ui.as_weak();
+        slint::Timer::single_shot(std::time::Duration::from_millis(60), move || {
+            if ui_weak.upgrade().is_some() {
+                apply_win11_frameless_style();
             }
         });
     }

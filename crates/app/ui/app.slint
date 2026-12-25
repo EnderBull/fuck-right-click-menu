@@ -1,7 +1,7 @@
 import { ListView } from "std-widgets.slint";
 import { Theme } from "theme.slint";
 import { I18n } from "i18n.slint";
-import { ToggleSwitch, CloseIconButton, NavItem, FilterPill, ActionButton, DensitySwitcher, SortSwitcher } from "components.slint";
+import { ToggleSwitch, CloseIconButton, WindowCaptionButton, NavItem, FilterPill, ActionButton, DensitySwitcher, SortDropdownButton, SortDropdownMenu } from "components.slint";
 
 export { Theme, I18n }
 
@@ -461,18 +461,23 @@ component CompactListRow inherits Rectangle {
 export component AppWindow inherits Window {
     title: I18n.app-title;
     icon: @image-url("../../../assets/app.png");
+    no-frame: true;
     preferred-width: 1180px;
     preferred-height: 760px;
-    min-width: 820px;
+    min-width: 880px;
     min-height: 560px;
     background: Theme.bg-window;
     default-font-family: "Microsoft YaHei UI";
+
+    // Window chrome state
+    in-out property <bool> is-maximized: false;
 
     // App state properties bound to Rust
     in-out property <bool> is-admin: false;
     in-out property <bool> win11-classic-enabled: false;
     in-out property <int> density-mode: 0; // 0=Grid, 1=Cards, 2=Compact
     in-out property <int> sort-mode: 0;    // 0=Default, 1=Name, 2=EnabledFirst, 3=DisabledFirst
+    in-out property <bool> sort-menu-open: false;
     in-out property <int> active-nav: 0;   // 0=all,1=file,2=folder,3=desktop,4=win11,5=new,6=sendto
     in-out property <int> active-filter: 0; // 0=all,1=third,2=disabled,3=dead,4=protected
     in-out property <string> search-query: "";
@@ -538,28 +543,63 @@ export component AppWindow inherits Window {
     callback probed-titles-ready();
     callback icons-ready();
     callback worker-result-ready();
+    // Frameless window controls (Win32 HT* hit-test values for native drag & edge resize)
+    callback window-drag-or-resize(int);
+    callback window-minimize-clicked();
+    callback window-toggle-maximize-clicked();
+    callback window-close-clicked();
 
     VerticalLayout {
-        // Top Header Bar
+        // Integrated Frameless Title & Header Bar (Drag to move, Double-click to maximize)
         Rectangle {
             height: 50px;
             background: Theme.bg-sidebar;
 
+            // Background drag & double-click surface (sits behind interactive inputs/buttons)
+            title-drag := TouchArea {
+                property <length> press-x: 0px;
+                property <length> press-y: 0px;
+                property <bool> drag-started: false;
+
+                pointer-event(ev) => {
+                    if (ev.button == PointerEventButton.left && ev.kind == PointerEventKind.down) {
+                        self.press-x = self.mouse-x;
+                        self.press-y = self.mouse-y;
+                        self.drag-started = false;
+                        root.sort-menu-open = false;
+                    }
+                }
+                moved => {
+                    if (self.pressed && !self.drag-started && (
+                        self.mouse-x - self.press-x > 3px
+                        || self.press-x - self.mouse-x > 3px
+                        || self.mouse-y - self.press-y > 3px
+                        || self.press-y - self.mouse-y > 3px
+                    )) {
+                        self.drag-started = true;
+                        root.window-drag-or-resize(2); // HTCAPTION
+                    }
+                }
+                double-clicked => {
+                    root.window-toggle-maximize-clicked();
+                }
+            }
+
             HorizontalLayout {
-                padding-left: 16px;
-                padding-right: 16px;
-                spacing: 12px;
-                alignment: space-between;
+                padding-left: 14px;
+                padding-right: 0px;
+                spacing: 10px;
 
                 // Brand & Elevation badge
                 HorizontalLayout {
-                    spacing: 10px;
+                    spacing: 9px;
                     alignment: start;
+                    horizontal-stretch: 0;
 
                     Image {
                         source: @image-url("../../../assets/app.png");
-                        width: 28px;
-                        height: 28px;
+                        width: 24px;
+                        height: 24px;
                         y: (parent.height - self.height) / 2;
                         image-fit: contain;
                     }
@@ -567,7 +607,7 @@ export component AppWindow inherits Window {
                     Text {
                         text: I18n.app-title;
                         color: Theme.text-primary;
-                        font-size: 14.5px;
+                        font-size: 14px;
                         font-weight: 700;
                         vertical-alignment: center;
                     }
@@ -593,15 +633,66 @@ export component AppWindow inherits Window {
                     }
                 }
 
-                // Right quick actions
+                // Centered Global Search Box (stretch-bounded without binding loops)
                 HorizontalLayout {
-                    spacing: 8px;
+                    horizontal-stretch: 1;
+                    alignment: center;
+
+                    VerticalLayout {
+                        alignment: center;
+                        horizontal-stretch: 1;
+                        max-width: 340px;
+
+                        Rectangle {
+                            min-width: 160px;
+                            preferred-width: 280px;
+                            max-width: 340px;
+                            height: 30px;
+                            border-radius: 7px;
+                            border-width: 1px;
+                            border-color: search-field.has-focus ? Theme.accent : Theme.border;
+                            background: Theme.bg-input;
+
+                            animate border-color { duration: Theme.dur-fast; easing: ease-out; }
+
+                            HorizontalLayout {
+                                padding-left: 10px;
+                                padding-right: 10px;
+                                search-field := TextInput {
+                                    text <=> root.search-query;
+                                    font-size: 12px;
+                                    color: Theme.text-primary;
+                                    vertical-alignment: center;
+                                    single-line: true;
+                                    edited => { root.search-changed(self.text); }
+                                }
+                            }
+
+                            if root.search-query == "" : Text {
+                                x: 10px;
+                                text: I18n.search-placeholder;
+                                color: Theme.text-muted;
+                                font-size: 11.5px;
+                                vertical-alignment: center;
+                                width: parent.width - 20px;
+                                height: parent.height;
+                                overflow: elide;
+                            }
+                        }
+                    }
+                }
+
+                // Right quick actions + integrated window caption controls
+                HorizontalLayout {
+                    spacing: 6px;
                     alignment: end;
+                    horizontal-stretch: 0;
 
                     VerticalLayout {
                         alignment: center;
                         ActionButton {
                             label: win11-classic-enabled ? I18n.win11-classic-label : I18n.win11-modern-label;
+                            fit-content: true;
                             clicked => { root.toggle-win11-style(); }
                         }
                     }
@@ -610,6 +701,7 @@ export component AppWindow inherits Window {
                         alignment: center;
                         ActionButton {
                             label: I18n.refresh-btn;
+                            fit-content: true;
                             clicked => { root.rescan-clicked(); }
                         }
                     }
@@ -618,6 +710,7 @@ export component AppWindow inherits Window {
                         alignment: center;
                         ActionButton {
                             label: Theme.dark-mode ? I18n.theme-dark : I18n.theme-light;
+                            fit-content: true;
                             clicked => { root.toggle-theme-clicked(); }
                         }
                     }
@@ -626,7 +719,36 @@ export component AppWindow inherits Window {
                         alignment: center;
                         ActionButton {
                             label: I18n.lang-switch;
+                            fit-content: true;
                             clicked => { root.toggle-language-clicked(); }
+                        }
+                    }
+
+                    // Subtle vertical divider separating app actions and window controls
+                    VerticalLayout {
+                        alignment: center;
+                        padding-left: 4px;
+                        padding-right: 2px;
+                        Rectangle {
+                            width: 1px;
+                            height: 18px;
+                            background: Theme.border;
+                        }
+                    }
+
+                    HorizontalLayout {
+                        spacing: 0px;
+                        WindowCaptionButton {
+                            kind: 0;
+                            clicked => { root.window-minimize-clicked(); }
+                        }
+                        WindowCaptionButton {
+                            kind: root.is-maximized ? 2 : 1;
+                            clicked => { root.window-toggle-maximize-clicked(); }
+                        }
+                        WindowCaptionButton {
+                            kind: 3;
+                            clicked => { root.window-close-clicked(); }
                         }
                     }
                 }
@@ -774,9 +896,9 @@ export component AppWindow inherits Window {
                 clip: true;
 
                 VerticalLayout {
-                    // Section Toolbar (Title + Search + Density Switcher)
+                    // Unified Single-Row Section Toolbar (Title + Filter Pills + Sort Dropdown + Density Switcher)
                     Rectangle {
-                        height: 54px;
+                        height: 52px;
                         background: Theme.bg-main;
 
                         HorizontalLayout {
@@ -785,187 +907,124 @@ export component AppWindow inherits Window {
                             spacing: 12px;
                             alignment: space-between;
 
+                            // Left: Section Title + Count + Filter Pills
                             HorizontalLayout {
-                                spacing: 8px;
+                                spacing: 14px;
                                 alignment: start;
-                                Text {
-                                    text: active-section-title;
-                                    font-size: 16px;
-                                    font-weight: 700;
-                                    color: Theme.text-primary;
-                                    vertical-alignment: center;
-                                }
-                                VerticalLayout {
-                                    alignment: center;
-                                    Rectangle {
-                                        height: 21px;
-                                        border-radius: 10px;
-                                        background: Theme.badge-bg;
-                                        HorizontalLayout {
-                                            padding-left: 8px;
-                                            padding-right: 8px;
-                                            Text {
-                                                text: filtered-count + " " + I18n.items-unit;
-                                                font-size: 11px;
-                                                color: Theme.badge-fg;
-                                                vertical-alignment: center;
+
+                                HorizontalLayout {
+                                    spacing: 8px;
+                                    alignment: start;
+                                    Text {
+                                        text: active-section-title;
+                                        font-size: 15.5px;
+                                        font-weight: 700;
+                                        color: Theme.text-primary;
+                                        vertical-alignment: center;
+                                    }
+                                    VerticalLayout {
+                                        alignment: center;
+                                        Rectangle {
+                                            height: 20px;
+                                            border-radius: 10px;
+                                            background: Theme.badge-bg;
+                                            HorizontalLayout {
+                                                padding-left: 8px;
+                                                padding-right: 8px;
+                                                Text {
+                                                    text: filtered-count + " " + I18n.items-unit;
+                                                    font-size: 11px;
+                                                    color: Theme.badge-fg;
+                                                    vertical-alignment: center;
+                                                }
                                             }
+                                        }
+                                    }
+                                }
+
+                                // Filter Pills directly to the right of the section title
+                                HorizontalLayout {
+                                    spacing: 6px;
+                                    alignment: start;
+
+                                    VerticalLayout {
+                                        alignment: center;
+                                        FilterPill {
+                                            label: I18n.filter-all;
+                                            active: active-filter == 0;
+                                            clicked => { active-filter = 0; sort-menu-open = false; root.filter-changed(0); }
+                                        }
+                                    }
+                                    VerticalLayout {
+                                        alignment: center;
+                                        FilterPill {
+                                            label: I18n.filter-third-party;
+                                            active: active-filter == 1;
+                                            clicked => { active-filter = 1; sort-menu-open = false; root.filter-changed(1); }
+                                        }
+                                    }
+                                    VerticalLayout {
+                                        alignment: center;
+                                        FilterPill {
+                                            label: I18n.filter-disabled;
+                                            active: active-filter == 2;
+                                            clicked => { active-filter = 2; sort-menu-open = false; root.filter-changed(2); }
+                                        }
+                                    }
+                                    VerticalLayout {
+                                        alignment: center;
+                                        FilterPill {
+                                            label: I18n.filter-dead + (dead-count > 0 ? (" (" + dead-count + ")") : "");
+                                            active: active-filter == 3;
+                                            alert: dead-count > 0;
+                                            clicked => { active-filter = 3; sort-menu-open = false; root.filter-changed(3); }
+                                        }
+                                    }
+                                    VerticalLayout {
+                                        alignment: center;
+                                        FilterPill {
+                                            label: I18n.filter-protected;
+                                            active: active-filter == 4;
+                                            clicked => { active-filter = 4; sort-menu-open = false; root.filter-changed(4); }
+                                        }
+                                    }
+                                    if dead-count > 0 : VerticalLayout {
+                                        alignment: center;
+                                        ActionButton {
+                                            label: I18n.clean-dead-prefix + " (" + dead-count + ")";
+                                            danger: true;
+                                            fit-content: true;
+                                            clicked => { sort-menu-open = false; root.clean-dead-clicked(); }
                                         }
                                     }
                                 }
                             }
 
+                            // Right: Compact Sort Dropdown + 3-Mode Density Switcher
                             HorizontalLayout {
-                                spacing: 10px;
+                                spacing: 8px;
                                 alignment: end;
 
-                                // Search Box
                                 VerticalLayout {
                                     alignment: center;
-                                    Rectangle {
-                                        width: 240px;
-                                        height: 30px;
-                                        border-radius: 7px;
-                                        border-width: 1px;
-                                        border-color: search-field.has-focus ? Theme.accent : Theme.border;
-                                        background: Theme.bg-input;
-
-                                        animate border-color { duration: Theme.dur-fast; easing: ease-out; }
-
-                                        HorizontalLayout {
-                                            padding-left: 10px;
-                                            padding-right: 10px;
-                                            search-field := TextInput {
-                                                text <=> root.search-query;
-                                                font-size: 12px;
-                                                color: Theme.text-primary;
-                                                vertical-alignment: center;
-                                                single-line: true;
-                                                edited => { root.search-changed(self.text); }
-                                            }
-                                        }
-
-                                        if root.search-query == "" : Text {
-                                            x: 10px;
-                                            text: I18n.search-placeholder;
-                                            color: Theme.text-muted;
-                                            font-size: 11.5px;
-                                            vertical-alignment: center;
-                                            width: parent.width - 20px;
-                                            height: parent.height;
-                                            overflow: elide;
-                                        }
+                                    SortDropdownButton {
+                                        prefix: I18n.sort-label;
+                                        current-label: sort-mode == 1 ? I18n.sort-name
+                                            : (sort-mode == 2 ? I18n.sort-enabled
+                                            : (sort-mode == 3 ? I18n.sort-disabled : I18n.sort-default));
+                                        open: root.sort-menu-open;
+                                        clicked => { root.sort-menu-open = !root.sort-menu-open; }
                                     }
                                 }
 
-                                // 3-Mode Density Switcher
                                 VerticalLayout {
                                     alignment: center;
-                                    DensitySwitcher {
+                                    density-switch := DensitySwitcher {
                                         mode <=> root.density-mode;
                                         label-grid: I18n.density-grid;
                                         label-cards: I18n.density-cards;
                                         label-compact: I18n.density-compact;
-                                        changed(m) => { root.density-changed(m); }
-                                    }
-                                }
-                            }
-                        }
-
-                        Rectangle {
-                            y: parent.height - 1px;
-                            height: 1px;
-                            background: Theme.border-subtle;
-                        }
-                    }
-
-                    // Filter Strip
-                    Rectangle {
-                        height: 42px;
-                        background: Theme.bg-main;
-
-                        HorizontalLayout {
-                            padding-left: 18px;
-                            padding-right: 18px;
-                            spacing: 8px;
-                            alignment: space-between;
-
-                            HorizontalLayout {
-                                spacing: 6px;
-                                alignment: start;
-
-                                VerticalLayout {
-                                    alignment: center;
-                                    FilterPill {
-                                        label: I18n.filter-all;
-                                        active: active-filter == 0;
-                                        clicked => { active-filter = 0; root.filter-changed(0); }
-                                    }
-                                }
-                                VerticalLayout {
-                                    alignment: center;
-                                    FilterPill {
-                                        label: I18n.filter-third-party;
-                                        active: active-filter == 1;
-                                        clicked => { active-filter = 1; root.filter-changed(1); }
-                                    }
-                                }
-                                VerticalLayout {
-                                    alignment: center;
-                                    FilterPill {
-                                        label: I18n.filter-disabled;
-                                        active: active-filter == 2;
-                                        clicked => { active-filter = 2; root.filter-changed(2); }
-                                    }
-                                }
-                                VerticalLayout {
-                                    alignment: center;
-                                    FilterPill {
-                                        label: I18n.filter-dead + (dead-count > 0 ? (" (" + dead-count + ")") : "");
-                                        active: active-filter == 3;
-                                        alert: dead-count > 0;
-                                        clicked => { active-filter = 3; root.filter-changed(3); }
-                                    }
-                                }
-                                VerticalLayout {
-                                    alignment: center;
-                                    FilterPill {
-                                        label: I18n.filter-protected;
-                                        active: active-filter == 4;
-                                        clicked => { active-filter = 4; root.filter-changed(4); }
-                                    }
-                                }
-                            }
-
-                            HorizontalLayout {
-                                spacing: 8px;
-                                alignment: end;
-
-                                if dead-count > 0 : VerticalLayout {
-                                    alignment: center;
-                                    ActionButton {
-                                        label: I18n.clean-dead-prefix + " (" + dead-count + ")";
-                                        danger: true;
-                                        clicked => { root.clean-dead-clicked(); }
-                                    }
-                                }
-
-                                Text {
-                                    text: I18n.sort-label;
-                                    font-size: 11.5px;
-                                    color: Theme.text-muted;
-                                    vertical-alignment: center;
-                                }
-
-                                VerticalLayout {
-                                    alignment: center;
-                                    SortSwitcher {
-                                        mode <=> root.sort-mode;
-                                        label-default: I18n.sort-default;
-                                        label-name: I18n.sort-name;
-                                        label-enabled: I18n.sort-enabled;
-                                        label-disabled: I18n.sort-disabled;
-                                        changed(m) => { root.sort-changed(m); }
+                                        changed(m) => { sort-menu-open = false; root.density-changed(m); }
                                     }
                                 }
                             }
@@ -1152,6 +1211,29 @@ export component AppWindow inherits Window {
                                 selected: drawer-open && selected-id == item.id;
                                 clicked(id) => { root.item-selected(id); }
                                 toggled(id) => { root.item-toggled(id); }
+                            }
+                        }
+                    }
+                }
+
+                // Floating Sort Dropdown Overlay (dismiss on outside click, right-aligned to Sort button)
+                if sort-menu-open : Rectangle {
+                    TouchArea {
+                        clicked => { sort-menu-open = false; }
+                    }
+                    SortDropdownMenu {
+                        x: max(16px, parent.width - 18px - density-switch.width - 8px - self.width);
+                        y: 48px;
+                        mode: root.sort-mode;
+                        label-default: I18n.sort-default;
+                        label-name: I18n.sort-name;
+                        label-enabled: I18n.sort-enabled;
+                        label-disabled: I18n.sort-disabled;
+                        selected(m) => {
+                            root.sort-menu-open = false;
+                            if (root.sort-mode != m) {
+                                root.sort-mode = m;
+                                root.sort-changed(m);
                             }
                         }
                     }
@@ -1592,6 +1674,134 @@ export component AppWindow inherits Window {
                         }
                     }
                 }
+            }
+        }
+    }
+
+    // Crisp 1px outer frame border for frameless mode so dark windows stay well-defined
+    if !root.is-maximized : Rectangle {
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        height: 1px;
+        background: Theme.border;
+    }
+    if !root.is-maximized : Rectangle {
+        x: 0px;
+        y: parent.height - 1px;
+        width: parent.width;
+        height: 1px;
+        background: Theme.border;
+    }
+    if !root.is-maximized : Rectangle {
+        x: 0px;
+        y: 0px;
+        width: 1px;
+        height: parent.height;
+        background: Theme.border;
+    }
+    if !root.is-maximized : Rectangle {
+        x: parent.width - 1px;
+        y: 0px;
+        width: 1px;
+        height: parent.height;
+        background: Theme.border;
+    }
+
+    // Invisible 5px edge & corner hit-test handles for native Win32 resizing when unmaximized
+    if !root.is-maximized : TouchArea {
+        x: 5px;
+        y: 0px;
+        width: max(0px, parent.width - 10px);
+        height: 4px;
+        mouse-cursor: ns-resize;
+        pointer-event(ev) => {
+            if (ev.button == PointerEventButton.left && ev.kind == PointerEventKind.down) {
+                root.window-drag-or-resize(12); // HTTOP
+            }
+        }
+    }
+    if !root.is-maximized : TouchArea {
+        x: 5px;
+        y: parent.height - 5px;
+        width: max(0px, parent.width - 10px);
+        height: 5px;
+        mouse-cursor: ns-resize;
+        pointer-event(ev) => {
+            if (ev.button == PointerEventButton.left && ev.kind == PointerEventKind.down) {
+                root.window-drag-or-resize(15); // HTBOTTOM
+            }
+        }
+    }
+    if !root.is-maximized : TouchArea {
+        x: 0px;
+        y: 5px;
+        width: 5px;
+        height: max(0px, parent.height - 10px);
+        mouse-cursor: ew-resize;
+        pointer-event(ev) => {
+            if (ev.button == PointerEventButton.left && ev.kind == PointerEventKind.down) {
+                root.window-drag-or-resize(10); // HTLEFT
+            }
+        }
+    }
+    if !root.is-maximized : TouchArea {
+        x: parent.width - 5px;
+        y: 5px;
+        width: 5px;
+        height: max(0px, parent.height - 10px);
+        mouse-cursor: ew-resize;
+        pointer-event(ev) => {
+            if (ev.button == PointerEventButton.left && ev.kind == PointerEventKind.down) {
+                root.window-drag-or-resize(11); // HTRIGHT
+            }
+        }
+    }
+    if !root.is-maximized : TouchArea {
+        x: 0px;
+        y: 0px;
+        width: 6px;
+        height: 6px;
+        mouse-cursor: nwse-resize;
+        pointer-event(ev) => {
+            if (ev.button == PointerEventButton.left && ev.kind == PointerEventKind.down) {
+                root.window-drag-or-resize(13); // HTTOPLEFT
+            }
+        }
+    }
+    if !root.is-maximized : TouchArea {
+        x: parent.width - 6px;
+        y: 0px;
+        width: 6px;
+        height: 6px;
+        mouse-cursor: nesw-resize;
+        pointer-event(ev) => {
+            if (ev.button == PointerEventButton.left && ev.kind == PointerEventKind.down) {
+                root.window-drag-or-resize(14); // HTTOPRIGHT
+            }
+        }
+    }
+    if !root.is-maximized : TouchArea {
+        x: 0px;
+        y: parent.height - 6px;
+        width: 6px;
+        height: 6px;
+        mouse-cursor: nesw-resize;
+        pointer-event(ev) => {
+            if (ev.button == PointerEventButton.left && ev.kind == PointerEventKind.down) {
+                root.window-drag-or-resize(16); // HTBOTTOMLEFT
+            }
+        }
+    }
+    if !root.is-maximized : TouchArea {
+        x: parent.width - 6px;
+        y: parent.height - 6px;
+        width: 6px;
+        height: 6px;
+        mouse-cursor: nwse-resize;
+        pointer-event(ev) => {
+            if (ev.button == PointerEventButton.left && ev.kind == PointerEventKind.down) {
+                root.window-drag-or-resize(17); // HTBOTTOMRIGHT
             }
         }
     }
