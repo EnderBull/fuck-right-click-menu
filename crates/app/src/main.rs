@@ -58,6 +58,7 @@ struct Controller {
     selected_id: String,
     mcp_server: Option<McpHttpServer>,
     mcp_error: String,
+    toast_timer: slint::Timer,
     // Persistent Slint models so in-place updates preserve ToggleSwitch animations
     flat_model: Rc<VecModel<MenuItemData>>,
     grid_model: Rc<VecModel<GridRowData>>,
@@ -111,6 +112,7 @@ impl Controller {
             selected_id: String::new(),
             mcp_server: None,
             mcp_error: String::new(),
+            toast_timer: slint::Timer::default(),
             flat_model: Rc::new(VecModel::default()),
             grid_model: Rc::new(VecModel::default()),
         }
@@ -507,6 +509,16 @@ impl Controller {
         ui.set_toast_is_error(is_error);
         ui.set_toast_show_restart(show_restart);
         ui.set_toast_visible(true);
+        let ui_weak = ui.as_weak();
+        self.toast_timer.start(
+            slint::TimerMode::SingleShot,
+            std::time::Duration::from_secs(5),
+            move || {
+                if let Some(ui) = ui_weak.upgrade() {
+                    ui.set_toast_visible(false);
+                }
+            },
+        );
     }
 
     fn save_config(&self) {
@@ -1725,8 +1737,10 @@ fn main() {
     }
 
     {
+        let ctrl = Rc::clone(&ctrl);
         let ui_weak = ui.as_weak();
         ui.on_dismiss_toast(move || {
+            ctrl.borrow().toast_timer.stop();
             if let Some(ui) = ui_weak.upgrade() {
                 ui.set_toast_visible(false);
             }

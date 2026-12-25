@@ -291,10 +291,21 @@ where
     match name {
         "list_context_menus" => {
             let report = ContextMenuScanner::new(reg, env).scan_all();
-            let scope_filter = args
-                .get("scope")
-                .and_then(Value::as_str)
-                .and_then(parse_scope_arg);
+            let scope_filter = match args.get("scope").and_then(Value::as_str).map(str::trim) {
+                None | Some("") => None,
+                Some(raw) => match parse_scope_arg(raw) {
+                    Some(sc) => Some(sc),
+                    None => {
+                        return (
+                            tool_err(&format!(
+                                "Unsupported scope '{raw}'. Valid values: file, directory, directory_bg, folder, drive, desktop_bg, win11_modern, shell_new, send_to"
+                            )),
+                            None,
+                            false,
+                        );
+                    }
+                },
+            };
             let query = args
                 .get("query")
                 .and_then(Value::as_str)
@@ -656,14 +667,17 @@ where
 
 fn parse_scope_arg(raw: &str) -> Option<MenuScope> {
     match raw.trim().to_ascii_lowercase().as_str() {
-        "file" | "all_files" | "*" => Some(MenuScope::AllFiles),
+        "file" | "all_files" | "allfiles" | "*" => Some(MenuScope::AllFiles),
         "directory" | "dir" => Some(MenuScope::Directory),
-        "directory_bg" | "dir_bg" | "background" => Some(MenuScope::DirectoryBackground),
+        "directory_bg" | "directory_background" | "directorybackground" | "dir_bg"
+        | "background" => Some(MenuScope::DirectoryBackground),
         "folder" => Some(MenuScope::Folder),
         "drive" => Some(MenuScope::Drive),
-        "desktop_bg" | "desktop" => Some(MenuScope::DesktopBackground),
-        "win11_modern" | "win11" | "modern" => Some(MenuScope::Win11Modern),
-        "shell_new" | "new" => Some(MenuScope::ShellNew),
+        "desktop_bg" | "desktop_background" | "desktopbackground" | "desktop" => {
+            Some(MenuScope::DesktopBackground)
+        }
+        "win11_modern" | "win11modern" | "win11" | "modern" => Some(MenuScope::Win11Modern),
+        "shell_new" | "shellnew" | "new" => Some(MenuScope::ShellNew),
         "send_to" | "sendto" => Some(MenuScope::SendTo),
         _ => None,
     }
