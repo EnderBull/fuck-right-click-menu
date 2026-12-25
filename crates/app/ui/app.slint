@@ -784,18 +784,6 @@ export component AppWindow inherits Window {
                             }
                         }
 
-                        VerticalLayout {
-                            alignment: center;
-                            ActionButton {
-                                label: I18n.settings-btn;
-                                fit-content: true;
-                                clicked => {
-                                    active-nav = 8;
-                                    root.nav-changed(8);
-                                }
-                            }
-                        }
-
                         // Subtle vertical divider separating app actions and window controls
                         VerticalLayout {
                             alignment: center;
@@ -951,14 +939,6 @@ export component AppWindow inherits Window {
                                 primary: has-undoable-snapshot;
                                 disabled: !has-undoable-snapshot;
                                 clicked => { root.undo-latest-clicked(); }
-                            }
-
-                            ActionButton {
-                                label: I18n.view-history-btn;
-                                clicked => {
-                                    active-nav = 7;
-                                    root.nav-changed(7);
-                                }
                             }
 
                             ActionButton {
