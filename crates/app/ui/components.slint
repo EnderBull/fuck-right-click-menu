@@ -172,6 +172,7 @@ export component WindowCaptionButton inherits Rectangle {
 export component NavItem inherits Rectangle {
     in property <string> label;
     in property <int> count;
+    in property <bool> show-count: true;
     in property <bool> active: false;
     callback clicked();
 
@@ -208,7 +209,7 @@ export component NavItem inherits Rectangle {
             overflow: elide;
         }
 
-        Text {
+        if show-count : Text {
             text: count;
             font-size: 11px;
             color: active ? Theme.accent : Theme.text-muted;

@@ -1,8 +1,14 @@
-use crate::model::{MenuEntry, MenuKind, ProtectionLevel, RegistryHive};
+use crate::model::{
+    CustomMenuSpec, MenuEntry, MenuKind, MenuScope, ProtectionLevel, RegistryHive,
+};
 use crate::protection::normalize_clsid;
-use crate::registry::{RegistryStore, RegistryValue};
+use crate::registry::{KeyTreeSnapshot, RegistryStore, RegistryValue};
+use crate::sendto::SendToStore;
 use crate::snapshot::{new_snapshot_id, RevertOp, SnapshotRecord, SnapshotStore};
+use std::path::Path;
 use thiserror::Error;
+
+const SHELL_NEW_DISABLED_SUFFIX: &str = ".frcm_disabled";
 
 const BLOCKED_EXTENSIONS_PATH: &str =
     r"Software\Microsoft\Windows\CurrentVersion\Shell Extensions\Blocked";
@@ -75,15 +81,25 @@ pub struct MutationOutcome {
 /// Safe mutation coordinator enforcing:
 /// 1. System-critical protection & root-key guards
 /// 2. Snapshot-before-write guarantee (if snapshot fails, zero writes happen)
-/// 3. Lossless reversible rollback
+/// 3. Lossless reversible rollback (Registry + ShellNew + SendTo)
 pub struct MutationEngine<'a, R: RegistryStore, S: SnapshotStore> {
     reg: &'a mut R,
     snapshots: &'a mut S,
+    sendto: Option<&'a mut dyn SendToStore>,
 }
 
 impl<'a, R: RegistryStore, S: SnapshotStore> MutationEngine<'a, R, S> {
     pub fn new(reg: &'a mut R, snapshots: &'a mut S) -> Self {
-        Self { reg, snapshots }
+        Self {
+            reg,
+            snapshots,
+            sendto: None,
+        }
+    }
+
+    pub fn with_sendto(mut self, sendto: &'a mut dyn SendToStore) -> Self {
+        self.sendto = Some(sendto);
+        self
     }
 
     pub fn disable_entry(&mut self, entry: &MenuEntry) -> Result<MutationOutcome, MutationError> {
@@ -170,9 +186,106 @@ impl<'a, R: RegistryStore, S: SnapshotStore> MutationEngine<'a, R, S> {
                     requires_explorer_restart: true,
                 })
             }
-            MenuKind::ShellNew | MenuKind::SendTo => Err(MutationError::UnsupportedAction {
-                reason: "新建菜单与发送到管理将在阶段 4 专项交付".to_string(),
-            }),
+            MenuKind::ShellNew => {
+                let (hive, active_path) = resolve_backing_key(self.reg, entry)?;
+                ensure_not_protected_root(&active_path)?;
+                if active_path
+                    .to_ascii_lowercase()
+                    .ends_with(SHELL_NEW_DISABLED_SUFFIX)
+                {
+                    return Err(MutationError::UnsupportedAction {
+                        reason: "该新建菜单项已经处于隐藏状态".to_string(),
+                    });
+                }
+                let disabled_path = format!("{active_path}{SHELL_NEW_DISABLED_SUFFIX}");
+                let active_tree = self.reg.snapshot_key_tree(hive, &active_path).ok_or_else(
+                    || MutationError::RegistryError(format!("未找到新建菜单键: {active_path}")),
+                )?;
+                let prev_disabled = self.reg.snapshot_key_tree(hive, &disabled_path);
+
+                let ops = vec![
+                    RevertOp::RestoreKeyTree {
+                        hive,
+                        path: disabled_path.clone(),
+                        previous: prev_disabled,
+                    },
+                    RevertOp::RestoreKeyTree {
+                        hive,
+                        path: active_path.clone(),
+                        previous: Some(active_tree.clone()),
+                    },
+                ];
+
+                let action = format!("无损隐藏新建菜单项: {}", entry.display_name);
+                let before_summary = format!("已启用（存在 {}）", active_path);
+                let after_summary = format!("已无损隐藏（备份迁移至 {}）", disabled_path);
+                let snap_id = self.persist_snapshot(
+                    &action,
+                    &entry.display_name,
+                    &before_summary,
+                    &after_summary,
+                    vec![entry.id.clone()],
+                    ops,
+                )?;
+
+                let relocated = rekey_tree(&active_tree, &active_path, &disabled_path);
+                if self.reg.key_exists(hive, &disabled_path) {
+                    self.reg.delete_key_tree(hive, &disabled_path)?;
+                }
+                self.reg.restore_key_tree(&relocated)?;
+                self.reg.delete_key_tree(hive, &active_path)?;
+
+                Ok(MutationOutcome {
+                    snapshot_id: snap_id,
+                    action,
+                    affected_count: 1,
+                    requires_explorer_restart: false,
+                })
+            }
+            MenuKind::SendTo => {
+                let file_path = entry
+                    .target_path
+                    .as_deref()
+                    .unwrap_or(entry.registry_path.as_str());
+                let p = Path::new(file_path);
+                let was_hidden = {
+                    let store = self.sendto.as_deref().ok_or_else(|| {
+                        MutationError::UnsupportedAction {
+                            reason: "未注入 SendTo 存储后端".to_string(),
+                        }
+                    })?;
+                    store.is_hidden(p)?
+                };
+                let ops = vec![RevertOp::RestoreFileHiddenAttr {
+                    path: file_path.to_string(),
+                    was_hidden,
+                }];
+
+                let action = format!("无损隐藏「发送到」项: {}", entry.display_name);
+                let before_summary = "已启用（发送到快捷方式可见）".to_string();
+                let after_summary = "已无损隐藏（设置文件隐藏属性）".to_string();
+                let snap_id = self.persist_snapshot(
+                    &action,
+                    &entry.display_name,
+                    &before_summary,
+                    &after_summary,
+                    vec![entry.id.clone()],
+                    ops,
+                )?;
+                let store = self.sendto.as_deref_mut().ok_or_else(|| {
+                    MutationError::UnsupportedAction {
+                        reason: "未注入 SendTo 存储后端".to_string(),
+                    }
+                })?;
+                store.set_hidden(p, true)?;
+
+                Ok(MutationOutcome {
+                    snapshot_id: snap_id,
+                    action,
+                    affected_count: 1,
+                    requires_explorer_restart: false,
+                })
+            }
         }
     }
 
@@ -266,19 +379,435 @@ impl<'a, R: RegistryStore, S: SnapshotStore> MutationEngine<'a, R, S> {
                     requires_explorer_restart: true,
                 })
             }
-            MenuKind::ShellNew | MenuKind::SendTo => Err(MutationError::UnsupportedAction {
-                reason: "新建菜单与发送到管理将在阶段 4 专项交付".to_string(),
-            }),
+            MenuKind::ShellNew => {
+                let (hive, disabled_path) = resolve_backing_key(self.reg, entry)?;
+                ensure_not_protected_root(&disabled_path)?;
+                let lower = disabled_path.to_ascii_lowercase();
+                let Some(stripped_len) = lower
+                    .strip_suffix(SHELL_NEW_DISABLED_SUFFIX)
+                    .map(str::len)
+                else {
+                    return Err(MutationError::UnsupportedAction {
+                        reason: "该新建菜单项已处于启用状态".to_string(),
+                    });
+                };
+                let active_path = disabled_path[..stripped_len].to_string();
+                let disabled_tree =
+                    self.reg.snapshot_key_tree(hive, &disabled_path).ok_or_else(|| {
+                        MutationError::RegistryError(format!(
+                            "未找到已隐藏的新建菜单备份键: {disabled_path}"
+                        ))
+                    })?;
+                let prev_active = self.reg.snapshot_key_tree(hive, &active_path);
+
+                let ops = vec![
+                    RevertOp::RestoreKeyTree {
+                        hive,
+                        path: active_path.clone(),
+                        previous: prev_active,
+                    },
+                    RevertOp::RestoreKeyTree {
+                        hive,
+                        path: disabled_path.clone(),
+                        previous: Some(disabled_tree.clone()),
+                    },
+                ];
+
+                let action = format!("恢复显示新建菜单项: {}", entry.display_name);
+                let before_summary = format!("已隐藏（备份位于 {}）", disabled_path);
+                let after_summary = format!("已恢复启用（还原至 {}）", active_path);
+                let snap_id = self.persist_snapshot(
+                    &action,
+                    &entry.display_name,
+                    &before_summary,
+                    &after_summary,
+                    vec![entry.id.clone()],
+                    ops,
+                )?;
+
+                let restored = rekey_tree(&disabled_tree, &disabled_path, &active_path);
+                if self.reg.key_exists(hive, &active_path) {
+                    self.reg.delete_key_tree(hive, &active_path)?;
+                }
+                self.reg.restore_key_tree(&restored)?;
+                self.reg.delete_key_tree(hive, &disabled_path)?;
+
+                Ok(MutationOutcome {
+                    snapshot_id: snap_id,
+                    action,
+                    affected_count: 1,
+                    requires_explorer_restart: false,
+                })
+            }
+            MenuKind::SendTo => {
+                let file_path = entry
+                    .target_path
+                    .as_deref()
+                    .unwrap_or(entry.registry_path.as_str());
+                let p = Path::new(file_path);
+                let was_hidden = {
+                    let store = self.sendto.as_deref().ok_or_else(|| {
+                        MutationError::UnsupportedAction {
+                            reason: "未注入 SendTo 存储后端".to_string(),
+                        }
+                    })?;
+                    store.is_hidden(p)?
+                };
+                let ops = vec![RevertOp::RestoreFileHiddenAttr {
+                    path: file_path.to_string(),
+                    was_hidden,
+                }];
+
+                let action = format!("恢复显示「发送到」项: {}", entry.display_name);
+                let before_summary = "已隐藏（带有隐藏文件属性）".to_string();
+                let after_summary = "已恢复显示（移除文件隐藏属性）".to_string();
+                let snap_id = self.persist_snapshot(
+                    &action,
+                    &entry.display_name,
+                    &before_summary,
+                    &after_summary,
+                    vec![entry.id.clone()],
+                    ops,
+                )?;
+                let store = self.sendto.as_deref_mut().ok_or_else(|| {
+                    MutationError::UnsupportedAction {
+                        reason: "未注入 SendTo 存储后端".to_string(),
+                    }
+                })?;
+                store.set_hidden(p, false)?;
+
+                Ok(MutationOutcome {
+                    snapshot_id: snap_id,
+                    action,
+                    affected_count: 1,
+                    requires_explorer_restart: false,
+                })
+            }
         }
     }
 
-    /// Permanently removes a classic shell or classic COM registration after taking a full
-    /// recursive key-tree snapshot (JSON + standalone `.reg`).
+    /// Creates a brand-new user-scoped custom classic shell context menu entry under
+    /// `HKCU\Software\Classes\<scope>\shell\<generated_key>` with automatic rollback snapshot.
+    pub fn create_custom_shell_entry(
+        &mut self,
+        spec: &CustomMenuSpec,
+    ) -> Result<MutationOutcome, MutationError> {
+        let display_name = spec.display_name.trim();
+        let command = spec.command.trim();
+        if display_name.is_empty() {
+            return Err(MutationError::UnsupportedAction {
+                reason: "菜单显示名称不能为空".to_string(),
+            });
+        }
+        if command.is_empty() {
+            return Err(MutationError::UnsupportedAction {
+                reason: "执行命令不能为空".to_string(),
+            });
+        }
+        let scope_base = custom_scope_reg_base(spec.scope).ok_or_else(|| {
+            MutationError::UnsupportedAction {
+                reason: "仅支持在文件、文件夹、目录空白或桌面空白位置新建自定义菜单".to_string(),
+            }
+        })?;
+
+        let hive = RegistryHive::Hkcu;
+        let key_name = generate_unique_custom_key(self.reg, scope_base, display_name);
+        let item_path = format!(r"Software\Classes\{scope_base}\shell\{key_name}");
+        let cmd_path = format!(r"{item_path}\command");
+        ensure_not_protected_root(&item_path)?;
+
+        let ops = vec![RevertOp::RestoreKeyTree {
+            hive,
+            path: item_path.clone(),
+            previous: None,
+        }];
+        let action = format!("新增自定义右键项: {display_name}");
+        let before_summary = format!("未存在（生效位置：{}）", spec.scope.label_zh());
+        let after_summary = format!("已创建自定义命令：{} -> {}", display_name, command);
+        let entry_id = format!(
+            "classic_shell:{}:{}",
+            spec.scope.as_str(),
+            key_name.to_ascii_lowercase()
+        );
+
+        let snap_id = self.persist_snapshot(
+            &action,
+            display_name,
+            &before_summary,
+            &after_summary,
+            vec![entry_id],
+            ops,
+        )?;
+
+        self.reg.create_key(hive, &cmd_path)?;
+        self.reg
+            .set_value(hive, &item_path, "", &RegistryValue::Sz(display_name.to_string()))?;
+        self.reg.set_value(
+            hive,
+            &item_path,
+            "MUIVerb",
+            &RegistryValue::Sz(display_name.to_string()),
+        )?;
+        self.reg
+            .set_value(hive, &cmd_path, "", &RegistryValue::Sz(command.to_string()))?;
+
+        if let Some(icon) = spec.icon_location.as_deref().map(str::trim).filter(|s| !s.is_empty())
+        {
+            self.reg
+                .set_value(hive, &item_path, "Icon", &RegistryValue::Sz(icon.to_string()))?;
+        }
+        if spec.extended_shift_only {
+            self.reg.set_value(
+                hive,
+                &item_path,
+                "Extended",
+                &RegistryValue::Sz(String::new()),
+            )?;
+        }
+        if let Some(pos) = spec.position.to_reg_value() {
+            self.reg
+                .set_value(hive, &item_path, "Position", &RegistryValue::Sz(pos.to_string()))?;
+        }
+
+        Ok(MutationOutcome {
+            snapshot_id: snap_id,
+            action,
+            affected_count: 1,
+            requires_explorer_restart: false,
+        })
+    }
+
+    /// Updates an existing non-critical classic shell menu item in place after saving
+    /// a full key-tree backup snapshot & `.reg`.
+    pub fn update_custom_shell_entry(
+        &mut self,
+        entry: &MenuEntry,
+        spec: &CustomMenuSpec,
+    ) -> Result<MutationOutcome, MutationError> {
+        ensure_not_critical(entry)?;
+        if entry.kind != MenuKind::ClassicShell {
+            return Err(MutationError::UnsupportedAction {
+                reason: "仅经典命令类型的右键项支持可视化编辑".to_string(),
+            });
+        }
+        let display_name = spec.display_name.trim();
+        let command = spec.command.trim();
+        if display_name.is_empty() {
+            return Err(MutationError::UnsupportedAction {
+                reason: "菜单显示名称不能为空".to_string(),
+            });
+        }
+        if command.is_empty() {
+            return Err(MutationError::UnsupportedAction {
+                reason: "执行命令不能为空".to_string(),
+            });
+        }
+
+        let (hive, item_path) = resolve_backing_key(self.reg, entry)?;
+        ensure_not_protected_root(&item_path)?;
+        let before_tree = self.reg.snapshot_key_tree(hive, &item_path);
+        let ops = vec![RevertOp::RestoreKeyTree {
+            hive,
+            path: item_path.clone(),
+            previous: before_tree,
+        }];
+
+        let action = format!("编辑右键菜单项: {display_name}");
+        let before_summary = format!(
+            "名称「{}」 | 命令：{}",
+            entry.display_name,
+            entry.command.as_deref().unwrap_or("-")
+        );
+        let after_summary = format!("名称「{display_name}」 | 命令：{command}");
+        let snap_id = self.persist_snapshot(
+            &action,
+            display_name,
+            &before_summary,
+            &after_summary,
+            vec![entry.id.clone()],
+            ops,
+        )?;
+
+        let cmd_path = format!(r"{item_path}\command");
+        self.reg.create_key(hive, &cmd_path)?;
+        self.reg
+            .set_value(hive, &item_path, "", &RegistryValue::Sz(display_name.to_string()))?;
+        self.reg.set_value(
+            hive,
+            &item_path,
+            "MUIVerb",
+            &RegistryValue::Sz(display_name.to_string()),
+        )?;
+        self.reg
+            .set_value(hive, &cmd_path, "", &RegistryValue::Sz(command.to_string()))?;
+
+        match spec.icon_location.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(icon) => {
+                self.reg
+                    .set_value(hive, &item_path, "Icon", &RegistryValue::Sz(icon.to_string()))?;
+            }
+            None => {
+                let _ = self.reg.delete_value(hive, &item_path, "Icon");
+            }
+        }
+        if spec.extended_shift_only {
+            self.reg.set_value(
+                hive,
+                &item_path,
+                "Extended",
+                &RegistryValue::Sz(String::new()),
+            )?;
+        } else {
+            let _ = self.reg.delete_value(hive, &item_path, "Extended");
+        }
+        match spec.position.to_reg_value() {
+            Some(pos) => {
+                self.reg.set_value(
+                    hive,
+                    &item_path,
+                    "Position",
+                    &RegistryValue::Sz(pos.to_string()),
+                )?;
+            }
+            None => {
+                let _ = self.reg.delete_value(hive, &item_path, "Position");
+            }
+        }
+
+        Ok(MutationOutcome {
+            snapshot_id: snap_id,
+            action,
+            affected_count: 1,
+            requires_explorer_restart: false,
+        })
+    }
+
+    /// Adds a new `.lnk` shortcut target into the user's `SendTo` folder with full rollback support.
+    pub fn add_sendto_shortcut(
+        &mut self,
+        display_name: &str,
+        target_path: &str,
+        arguments: &str,
+    ) -> Result<MutationOutcome, MutationError> {
+        let name = sanitize_windows_filename(display_name);
+        let target = target_path.trim();
+        if name.is_empty() {
+            return Err(MutationError::UnsupportedAction {
+                reason: "「发送到」显示名称不能为空".to_string(),
+            });
+        }
+        if target.is_empty() {
+            return Err(MutationError::UnsupportedAction {
+                reason: "目标程序或文件夹路径不能为空".to_string(),
+            });
+        }
+
+        let (lnk_path, prev_bytes) = {
+            let store = self.sendto.as_deref().ok_or_else(|| {
+                MutationError::UnsupportedAction {
+                    reason: "未注入 SendTo 存储后端".to_string(),
+                }
+            })?;
+            let dir = store.sendto_dir()?;
+            let file_name = if name.to_ascii_lowercase().ends_with(".lnk") {
+                name.clone()
+            } else {
+                format!("{name}.lnk")
+            };
+            let full = dir.join(file_name);
+            let prev = store.read_file(&full)?;
+            (full, prev)
+        };
+
+        let path_str = lnk_path.to_string_lossy().to_string();
+        let existed = prev_bytes.is_some();
+        let ops = vec![RevertOp::RestoreSendToFile {
+            path: path_str.clone(),
+            existed_before: existed,
+            bytes: prev_bytes,
+        }];
+
+        let action = format!("新增「发送到」目标: {name}");
+        let before_summary = if existed {
+            format!("原存在同名快捷方式 ({path_str})")
+        } else {
+            "「发送到」目录中尚未包含此目标".to_string()
+        };
+        let after_summary = format!("已创建快捷方式「{name}」 -> {target}");
+        let snap_id = self.persist_snapshot(
+            &action,
+            &name,
+            &before_summary,
+            &after_summary,
+            vec![format!("send_to:{}.lnk", name.to_ascii_lowercase())],
+            ops,
+        )?;
+
+        let store = self.sendto.as_deref_mut().ok_or_else(|| {
+            MutationError::UnsupportedAction {
+                reason: "未注入 SendTo 存储后端".to_string(),
+            }
+        })?;
+        store.create_shortcut(&lnk_path, target, arguments.trim())?;
+
+        Ok(MutationOutcome {
+            snapshot_id: snap_id,
+            action,
+            affected_count: 1,
+            requires_explorer_restart: false,
+        })
+    }
+
+    /// Permanently removes a classic shell, classic COM, or SendTo entry after taking a full
+    /// backup snapshot (recursive key-tree + `.reg` for registry, full file bytes for SendTo).
     pub fn delete_entry(&mut self, entry: &MenuEntry) -> Result<MutationOutcome, MutationError> {
         ensure_not_critical(entry)?;
+        if entry.kind == MenuKind::SendTo {
+            let file_path = entry
+                .target_path
+                .as_deref()
+                .unwrap_or(entry.registry_path.as_str());
+            let p = Path::new(file_path);
+            let prev_bytes = {
+                let store = self.sendto.as_deref().ok_or_else(|| {
+                    MutationError::UnsupportedAction {
+                        reason: "未注入 SendTo 存储后端".to_string(),
+                    }
+                })?;
+                store.read_file(p)?
+            };
+            let ops = vec![RevertOp::RestoreSendToFile {
+                path: file_path.to_string(),
+                existed_before: prev_bytes.is_some(),
+                bytes: prev_bytes,
+            }];
+            let action = format!("备份并删除「发送到」项: {}", entry.display_name);
+            let before_summary = format!("发送到文件存在 ({file_path})");
+            let after_summary = "已完整备份文件内容并移除该发送到项（可一键还原）".to_string();
+            let snap_id = self.persist_snapshot(
+                &action,
+                &entry.display_name,
+                &before_summary,
+                &after_summary,
+                vec![entry.id.clone()],
+                ops,
+            )?;
+            let store = self.sendto.as_deref_mut().ok_or_else(|| {
+                MutationError::UnsupportedAction {
+                    reason: "未注入 SendTo 存储后端".to_string(),
+                }
+            })?;
+            store.remove_file(p)?;
+            return Ok(MutationOutcome {
+                snapshot_id: snap_id,
+                action,
+                affected_count: 1,
+                requires_explorer_restart: false,
+            });
+        }
         if !matches!(entry.kind, MenuKind::ClassicShell | MenuKind::ClassicCom) {
             return Err(MutationError::UnsupportedAction {
-                reason: "为保护系统打包完整度，Win11 现代扩展/专项菜单仅支持无损屏蔽而非物理删除注册表键"
+                reason: "为保护系统打包完整度，Win11 现代扩展与新建菜单仅支持无损屏蔽而非物理删除注册表键"
                     .to_string(),
             });
         }
@@ -486,6 +1015,33 @@ impl<'a, R: RegistryStore, S: SnapshotStore> MutationEngine<'a, R, S> {
                         self.reg.restore_key_tree(tree)?;
                     }
                 }
+                RevertOp::RestoreFileHiddenAttr { path, was_hidden } => {
+                    let store = self.sendto.as_deref_mut().ok_or_else(|| {
+                        MutationError::UnsupportedAction {
+                            reason: "回滚 SendTo 快照需要注入 SendTo 存储后端".to_string(),
+                        }
+                    })?;
+                    store.set_hidden(Path::new(path), *was_hidden)?;
+                }
+                RevertOp::RestoreSendToFile {
+                    path,
+                    existed_before,
+                    bytes,
+                } => {
+                    let store = self.sendto.as_deref_mut().ok_or_else(|| {
+                        MutationError::UnsupportedAction {
+                            reason: "回滚 SendTo 文件快照需要注入 SendTo 存储后端".to_string(),
+                        }
+                    })?;
+                    let p = Path::new(path);
+                    if *existed_before {
+                        if let Some(data) = bytes {
+                            store.write_file(p, data)?;
+                        }
+                    } else {
+                        store.remove_file(p)?;
+                    }
+                }
             }
         }
         self.snapshots.mark_rolled_back(snapshot_id)?;
@@ -527,6 +1083,75 @@ impl<'a, R: RegistryStore, S: SnapshotStore> MutationEngine<'a, R, S> {
         self.snapshots.save(&mut record)?;
         Ok(id)
     }
+}
+
+fn rekey_tree(tree: &KeyTreeSnapshot, old_prefix: &str, new_prefix: &str) -> KeyTreeSnapshot {
+    let new_path = if tree.path.eq_ignore_ascii_case(old_prefix) {
+        new_prefix.to_string()
+    } else if tree.path.len() > old_prefix.len()
+        && tree.path[..old_prefix.len()].eq_ignore_ascii_case(old_prefix)
+    {
+        format!("{new_prefix}{}", &tree.path[old_prefix.len()..])
+    } else {
+        tree.path.clone()
+    };
+    let subkeys = tree
+        .subkeys
+        .iter()
+        .map(|(k, v)| (k.clone(), rekey_tree(v, old_prefix, new_prefix)))
+        .collect();
+    KeyTreeSnapshot {
+        hive: tree.hive,
+        path: new_path,
+        values: tree.values.clone(),
+        subkeys,
+    }
+}
+
+fn custom_scope_reg_base(scope: MenuScope) -> Option<&'static str> {
+    match scope {
+        MenuScope::AllFiles => Some("*"),
+        MenuScope::Directory => Some("Directory"),
+        MenuScope::DirectoryBackground => Some(r"Directory\Background"),
+        MenuScope::DesktopBackground => Some("DesktopBackground"),
+        _ => None,
+    }
+}
+
+fn generate_unique_custom_key<R: RegistryStore>(
+    reg: &R,
+    scope_base: &str,
+    display_name: &str,
+) -> String {
+    let slug: String = display_name
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+        .take(28)
+        .collect();
+    let base = if slug.is_empty() {
+        "frcm_custom_item".to_string()
+    } else {
+        format!("frcm_custom_{slug}")
+    };
+    let mut candidate = base.clone();
+    let mut idx = 2u32;
+    while reg.key_exists(
+        RegistryHive::Hkcu,
+        &format!(r"Software\Classes\{scope_base}\shell\{candidate}"),
+    ) {
+        candidate = format!("{base}_{idx}");
+        idx += 1;
+    }
+    candidate
+}
+
+fn sanitize_windows_filename(raw: &str) -> String {
+    raw.trim()
+        .chars()
+        .filter(|c| !matches!(c, '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|'))
+        .collect::<String>()
+        .trim()
+        .to_string()
 }
 
 fn ensure_not_critical(entry: &MenuEntry) -> Result<(), MutationError> {
@@ -625,6 +1250,7 @@ mod tests {
             package_full_name: None,
             item_type_filter: Some("*".to_string()),
             extended_shift_only: false,
+            position: None,
             target_path: Some(r"C:\Test\app.exe".to_string()),
             target_exists: Some(true),
             is_dead_entry: false,
@@ -733,6 +1359,7 @@ mod tests {
             package_full_name: Some("Demo".to_string()),
             item_type_filter: Some("*".to_string()),
             extended_shift_only: false,
+            position: None,
             target_path: None,
             target_exists: None,
             is_dead_entry: false,
@@ -824,5 +1451,249 @@ mod tests {
             .rollback_snapshot(&out.snapshot_id)
             .expect("rollback win11 classic ok");
         assert!(!reg.key_exists(RegistryHive::Hkcu, WIN11_CLASSIC_CLSID_ROOT));
+    }
+
+    #[test]
+    fn shell_new_lossless_hide_restore_and_rollback_roundtrip() {
+        let mut reg = MemoryRegistry::new();
+        reg.set_string(RegistryHive::Hklm, r"SOFTWARE\Classes\.md\ShellNew", "NullFile", "");
+        reg.set_string(
+            RegistryHive::Hklm,
+            r"SOFTWARE\Classes\.md\ShellNew",
+            "ItemName",
+            "Markdown 文档",
+        );
+        let mut snaps = MemorySnapshotStore::new();
+
+        let entry = MenuEntry {
+            id: "shell_new:.md".to_string(),
+            display_name: "Markdown 文档 (.md)".to_string(),
+            raw_name: ".md".to_string(),
+            source_app: "Markdown".to_string(),
+            scope: MenuScope::ShellNew,
+            kind: MenuKind::ShellNew,
+            status: ItemStatus::Enabled,
+            protection: ProtectionLevel::ThirdParty,
+            protection_reason: None,
+            registry_hive: Some(RegistryHive::Hkcr),
+            registry_path: r"HKCR\.md\ShellNew".to_string(),
+            command: None,
+            icon_location: None,
+            clsid: None,
+            package_full_name: None,
+            item_type_filter: Some(".md".to_string()),
+            extended_shift_only: false,
+            position: None,
+            target_path: None,
+            target_exists: None,
+            is_dead_entry: false,
+        };
+
+        let out = MutationEngine::new(&mut reg, &mut snaps)
+            .disable_entry(&entry)
+            .expect("disable ShellNew ok");
+        assert!(!reg.key_exists(RegistryHive::Hklm, r"SOFTWARE\Classes\.md\ShellNew"));
+        assert_eq!(
+            reg.value_string(
+                RegistryHive::Hklm,
+                r"SOFTWARE\Classes\.md\ShellNew.frcm_disabled",
+                "ItemName"
+            )
+            .as_deref(),
+            Some("Markdown 文档")
+        );
+
+        let mut disabled_entry = entry.clone();
+        disabled_entry.status = ItemStatus::DisabledHidden;
+        disabled_entry.registry_path = r"HKCR\.md\ShellNew.frcm_disabled".to_string();
+
+        MutationEngine::new(&mut reg, &mut snaps)
+            .enable_entry(&disabled_entry)
+            .expect("enable ShellNew ok");
+        assert!(reg.key_exists(RegistryHive::Hklm, r"SOFTWARE\Classes\.md\ShellNew"));
+        assert!(!reg.key_exists(
+            RegistryHive::Hklm,
+            r"SOFTWARE\Classes\.md\ShellNew.frcm_disabled"
+        ));
+
+        // Rollback first snapshot should also leave active key cleanly present
+        MutationEngine::new(&mut reg, &mut snaps)
+            .rollback_snapshot(&out.snapshot_id)
+            .expect("rollback ShellNew ok");
+        assert!(reg.key_exists(RegistryHive::Hklm, r"SOFTWARE\Classes\.md\ShellNew"));
+    }
+
+    #[test]
+    fn sendto_hide_add_delete_and_rollback_roundtrip() {
+        use crate::sendto::MemorySendToStore;
+
+        let mut reg = MemoryRegistry::new();
+        let mut snaps = MemorySnapshotStore::new();
+        let mut sendto = MemorySendToStore::default();
+        let existing_path = sendto.add_mock_file("Notepad.lnk", b"ORIG_BYTES".to_vec(), false);
+
+        let entry = MenuEntry {
+            id: "send_to:notepad.lnk".to_string(),
+            display_name: "Notepad".to_string(),
+            raw_name: "Notepad.lnk".to_string(),
+            source_app: "SendTo".to_string(),
+            scope: MenuScope::SendTo,
+            kind: MenuKind::SendTo,
+            status: ItemStatus::Enabled,
+            protection: ProtectionLevel::ThirdParty,
+            protection_reason: None,
+            registry_hive: None,
+            registry_path: existing_path.to_string_lossy().to_string(),
+            command: None,
+            icon_location: None,
+            clsid: None,
+            package_full_name: None,
+            item_type_filter: None,
+            extended_shift_only: false,
+            position: None,
+            target_path: Some(existing_path.to_string_lossy().to_string()),
+            target_exists: Some(true),
+            is_dead_entry: false,
+        };
+
+        let hide_out = MutationEngine::new(&mut reg, &mut snaps)
+            .with_sendto(&mut sendto)
+            .disable_entry(&entry)
+            .expect("hide sendto ok");
+        assert!(sendto.is_hidden(&existing_path).unwrap());
+
+        MutationEngine::new(&mut reg, &mut snaps)
+            .with_sendto(&mut sendto)
+            .rollback_snapshot(&hide_out.snapshot_id)
+            .expect("rollback hide ok");
+        assert!(!sendto.is_hidden(&existing_path).unwrap());
+
+        let add_out = MutationEngine::new(&mut reg, &mut snaps)
+            .with_sendto(&mut sendto)
+            .add_sendto_shortcut("用 VSCode 打开", r"C:\Apps\Code.exe", "")
+            .expect("add sendto ok");
+        let added_path = sendto.dir.join("用 VSCode 打开.lnk");
+        assert!(sendto.read_file(&added_path).unwrap().is_some());
+
+        MutationEngine::new(&mut reg, &mut snaps)
+            .with_sendto(&mut sendto)
+            .rollback_snapshot(&add_out.snapshot_id)
+            .expect("rollback add sendto ok");
+        assert!(sendto.read_file(&added_path).unwrap().is_none());
+
+        let del_out = MutationEngine::new(&mut reg, &mut snaps)
+            .with_sendto(&mut sendto)
+            .delete_entry(&entry)
+            .expect("delete sendto ok");
+        assert!(sendto.read_file(&existing_path).unwrap().is_none());
+
+        MutationEngine::new(&mut reg, &mut snaps)
+            .with_sendto(&mut sendto)
+            .rollback_snapshot(&del_out.snapshot_id)
+            .expect("rollback delete sendto ok");
+        assert_eq!(
+            sendto.read_file(&existing_path).unwrap().as_deref(),
+            Some(b"ORIG_BYTES".as_slice())
+        );
+    }
+
+    #[test]
+    fn custom_shell_menu_create_edit_and_rollback_roundtrip() {
+        use crate::model::CustomMenuPosition;
+
+        let mut reg = MemoryRegistry::new();
+        let mut snaps = MemorySnapshotStore::new();
+
+        let create_spec = CustomMenuSpec {
+            scope: MenuScope::AllFiles,
+            display_name: "用记事本快速查看".to_string(),
+            command: r#""C:\Windows\notepad.exe" "%1""#.to_string(),
+            icon_location: Some(r"C:\Windows\notepad.exe,0".to_string()),
+            extended_shift_only: true,
+            position: CustomMenuPosition::Top,
+        };
+        let created = MutationEngine::new(&mut reg, &mut snaps)
+            .create_custom_shell_entry(&create_spec)
+            .expect("create custom ok");
+
+        let subkeys = reg.subkeys(RegistryHive::Hkcu, r"Software\Classes\*\shell");
+        assert_eq!(subkeys.len(), 1);
+        let key_path = format!(r"Software\Classes\*\shell\{}", subkeys[0]);
+        assert_eq!(
+            reg.value_string(RegistryHive::Hkcu, &key_path, "MUIVerb")
+                .as_deref(),
+            Some("用记事本快速查看")
+        );
+        assert!(reg.value_exists(RegistryHive::Hkcu, &key_path, "Extended"));
+        assert_eq!(
+            reg.value_string(RegistryHive::Hkcu, &key_path, "Position")
+                .as_deref(),
+            Some("Top")
+        );
+
+        let existing = MenuEntry {
+            id: format!("classic_shell:file:{}", subkeys[0].to_ascii_lowercase()),
+            display_name: "用记事本快速查看".to_string(),
+            raw_name: subkeys[0].clone(),
+            source_app: "notepad.exe".to_string(),
+            scope: MenuScope::AllFiles,
+            kind: MenuKind::ClassicShell,
+            status: ItemStatus::Enabled,
+            protection: ProtectionLevel::ThirdParty,
+            protection_reason: None,
+            registry_hive: Some(RegistryHive::Hkcr),
+            registry_path: format!(r"HKCR\*\shell\{}", subkeys[0]),
+            command: Some(create_spec.command.clone()),
+            icon_location: create_spec.icon_location.clone(),
+            clsid: None,
+            package_full_name: None,
+            item_type_filter: Some("*".to_string()),
+            extended_shift_only: true,
+            position: Some("Top".to_string()),
+            target_path: Some(r"C:\Windows\notepad.exe".to_string()),
+            target_exists: Some(true),
+            is_dead_entry: false,
+        };
+
+        let edit_spec = CustomMenuSpec {
+            scope: MenuScope::AllFiles,
+            display_name: "用 VSCode 编辑".to_string(),
+            command: r#""C:\Apps\Code.exe" "%1""#.to_string(),
+            icon_location: None,
+            extended_shift_only: false,
+            position: CustomMenuPosition::Bottom,
+        };
+        let edited = MutationEngine::new(&mut reg, &mut snaps)
+            .update_custom_shell_entry(&existing, &edit_spec)
+            .expect("edit custom ok");
+        assert_eq!(
+            reg.value_string(RegistryHive::Hkcu, &key_path, "MUIVerb")
+                .as_deref(),
+            Some("用 VSCode 编辑")
+        );
+        assert!(!reg.value_exists(RegistryHive::Hkcu, &key_path, "Extended"));
+        assert!(!reg.value_exists(RegistryHive::Hkcu, &key_path, "Icon"));
+        assert_eq!(
+            reg.value_string(RegistryHive::Hkcu, &key_path, "Position")
+                .as_deref(),
+            Some("Bottom")
+        );
+
+        // Rollback edit -> restores original title & Extended flag
+        MutationEngine::new(&mut reg, &mut snaps)
+            .rollback_snapshot(&edited.snapshot_id)
+            .expect("rollback edit ok");
+        assert_eq!(
+            reg.value_string(RegistryHive::Hkcu, &key_path, "MUIVerb")
+                .as_deref(),
+            Some("用记事本快速查看")
+        );
+        assert!(reg.value_exists(RegistryHive::Hkcu, &key_path, "Extended"));
+
+        // Rollback creation -> completely removes key tree
+        MutationEngine::new(&mut reg, &mut snaps)
+            .rollback_snapshot(&created.snapshot_id)
+            .expect("rollback create ok");
+        assert!(!reg.key_exists(RegistryHive::Hkcu, &key_path));
     }
 }

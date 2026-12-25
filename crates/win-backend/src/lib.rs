@@ -1,11 +1,13 @@
 pub mod com_probe;
 pub mod icon_extract;
+pub mod sendto_win;
 
 pub use com_probe::{
     collect_probe_targets, probe_com_metadata_in_current_process,
     probe_com_titles_in_current_process, ComProbeResult, ComTitleProbeTarget,
 };
 pub use icon_extract::{extract_icons_for_entries, IconPayload};
+pub use sendto_win::{browse_file_dialog, WinSendToStore};
 
 use frcm_core::{
     KeyTreeSnapshot, MutationError, RegistryHive, RegistryStore, RegistryValue, RegistryView,
@@ -548,6 +550,40 @@ pub fn open_folder_in_explorer(path: &Path) -> Result<(), MutationError> {
         .spawn()
         .map_err(|e| MutationError::RegistryError(format!("打开目录失败: {e}")))?;
     Ok(())
+}
+
+/// Opens an HTTPS/HTTP URL in the user's default web browser via Win32 `ShellExecuteW`
+/// without flashing a console window.
+pub fn open_url_in_browser(url: &str) -> Result<(), MutationError> {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::Shell::ShellExecuteW;
+        use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+        let op: Vec<u16> = "open\0".encode_utf16().collect();
+        let target: Vec<u16> = url.encode_utf16().chain(std::iter::once(0)).collect();
+        let rc = unsafe {
+            ShellExecuteW(
+                std::ptr::null_mut(),
+                op.as_ptr(),
+                target.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                SW_SHOWNORMAL,
+            )
+        } as isize;
+        if rc <= 32 {
+            return Err(MutationError::RegistryError(format!(
+                "无法打开浏览器链接 (ShellExecuteW rc={rc})"
+            )));
+        }
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = url;
+        Ok(())
+    }
 }
 
 /// Applies Windows 11 native rounded corners and subtle DWM drop shadow to the

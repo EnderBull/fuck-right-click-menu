@@ -122,6 +122,10 @@ impl<'a, R: RegistryView, E: SystemEnvView> ContextMenuScanner<'a, R, E> {
             );
             let extended_shift_only =
                 self.reg.value_exists(RegistryHive::Hkcr, &item_path, "Extended");
+            let position = self
+                .reg
+                .value_string(RegistryHive::Hkcr, &item_path, "Position")
+                .filter(|s| !s.trim().is_empty());
 
             let command_path = format!(r"{item_path}\command");
             let command = self
@@ -210,6 +214,7 @@ impl<'a, R: RegistryView, E: SystemEnvView> ContextMenuScanner<'a, R, E> {
                 package_full_name: None,
                 item_type_filter: Some(base.to_string()),
                 extended_shift_only,
+                position,
                 target_path,
                 target_exists,
                 is_dead_entry,
@@ -309,6 +314,7 @@ impl<'a, R: RegistryView, E: SystemEnvView> ContextMenuScanner<'a, R, E> {
                 package_full_name: None,
                 item_type_filter: Some(base.to_string()),
                 extended_shift_only: false,
+                position: None,
                 target_path,
                 target_exists,
                 is_dead_entry,
@@ -490,6 +496,7 @@ impl<'a, R: RegistryView, E: SystemEnvView> ContextMenuScanner<'a, R, E> {
                     package_full_name: Some(pkg.clone()),
                     item_type_filter: Some(item_type_summary),
                     extended_shift_only: false,
+                    position: None,
                     target_path,
                     target_exists,
                     is_dead_entry,
@@ -508,20 +515,31 @@ impl<'a, R: RegistryView, E: SystemEnvView> ContextMenuScanner<'a, R, E> {
                 .value_string(RegistryHive::Hkcr, &key, "")
                 .filter(|s| !s.trim().is_empty());
 
-            // Windows checks both `.<ext>\ShellNew` and `.<ext>\<ProgID>\ShellNew`
-            let mut candidates = vec![format!(r"{key}\ShellNew")];
+            // Windows checks both `.<ext>\ShellNew` and `.<ext>\<ProgID>\ShellNew`.
+            // Also detect lossless disabled backup keys (`ShellNew.frcm_disabled`) so
+            // users can toggle them back on anytime.
+            let mut active_candidates = vec![format!(r"{key}\ShellNew")];
+            let mut disabled_candidates = vec![format!(r"{key}\ShellNew.frcm_disabled")];
             if let Some(ref pid) = prog_id {
-                candidates.push(format!(r"{key}\{pid}\ShellNew"));
+                active_candidates.push(format!(r"{key}\{pid}\ShellNew"));
+                disabled_candidates.push(format!(r"{key}\{pid}\ShellNew.frcm_disabled"));
             }
 
-            let Some(shell_new_path) = candidates.into_iter().find(|path| {
+            let is_valid_shell_new = |path: &String| -> bool {
                 self.reg.key_exists(RegistryHive::Hkcr, path)
                     && ["NullFile", "FileName", "Data", "Command"]
                         .iter()
                         .any(|v| self.reg.value_exists(RegistryHive::Hkcr, path, v))
-            }) else {
-                continue;
             };
+
+            let (shell_new_path, status) =
+                if let Some(p) = active_candidates.into_iter().find(&is_valid_shell_new) {
+                    (p, ItemStatus::Enabled)
+                } else if let Some(p) = disabled_candidates.into_iter().find(&is_valid_shell_new) {
+                    (p, ItemStatus::DisabledHidden)
+                } else {
+                    continue;
+                };
 
             let id = format!("shell_new:{}", key.to_ascii_lowercase());
             if !seen_ids.insert(id.clone()) {
@@ -559,7 +577,7 @@ impl<'a, R: RegistryView, E: SystemEnvView> ContextMenuScanner<'a, R, E> {
                 source_app: prog_id.unwrap_or_else(|| "ShellNew".to_string()),
                 scope: MenuScope::ShellNew,
                 kind: MenuKind::ShellNew,
-                status: ItemStatus::Enabled,
+                status,
                 protection,
                 protection_reason: if protection == ProtectionLevel::SystemOptional {
                     Some("常见系统默认新建文件类型".to_string())
@@ -582,6 +600,7 @@ impl<'a, R: RegistryView, E: SystemEnvView> ContextMenuScanner<'a, R, E> {
                 package_full_name: None,
                 item_type_filter: Some(key),
                 extended_shift_only: false,
+                position: None,
                 target_path: None,
                 target_exists: None,
                 is_dead_entry: false,
@@ -627,6 +646,7 @@ impl<'a, R: RegistryView, E: SystemEnvView> ContextMenuScanner<'a, R, E> {
                 package_full_name: None,
                 item_type_filter: None,
                 extended_shift_only: false,
+                position: None,
                 target_path: Some(item.full_path),
                 target_exists: Some(true),
                 is_dead_entry: false,

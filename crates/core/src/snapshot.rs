@@ -23,6 +23,15 @@ pub enum RevertOp {
         path: String,
         previous: Option<KeyTreeSnapshot>,
     },
+    RestoreFileHiddenAttr {
+        path: String,
+        was_hidden: bool,
+    },
+    RestoreSendToFile {
+        path: String,
+        existed_before: bool,
+        bytes: Option<Vec<u8>>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -117,6 +126,34 @@ impl SnapshotRecord {
                 (None, true) => ("原键不存在".to_string(), format!("已创建注册表键 ({path})")),
                 (None, false) => ("Key did not exist".to_string(), format!("Created key ({path})")),
             },
+            RevertOp::RestoreFileHiddenAttr { was_hidden, .. } => match (*was_hidden, zh) {
+                (false, true) => (
+                    "已启用（发送到文件可见）".to_string(),
+                    "已无损隐藏（设置文件隐藏属性）".to_string(),
+                ),
+                (false, false) => (
+                    "Enabled (SendTo shortcut visible)".to_string(),
+                    "Hidden (set hidden attribute)".to_string(),
+                ),
+                (true, true) => (
+                    "已隐藏（带有隐藏属性）".to_string(),
+                    "已恢复显示（移除文件隐藏属性）".to_string(),
+                ),
+                (true, false) => (
+                    "Hidden (hidden attribute set)".to_string(),
+                    "Restored visible (cleared hidden attribute)".to_string(),
+                ),
+            },
+            RevertOp::RestoreSendToFile {
+                existed_before,
+                path,
+                ..
+            } => match (*existed_before, zh) {
+                (false, true) => ("原无此发送到目标".to_string(), format!("已新增发送到快捷方式 ({path})")),
+                (false, false) => ("SendTo target absent".to_string(), format!("Created SendTo shortcut ({path})")),
+                (true, true) => ("原发送到文件存在".to_string(), format!("已备份并删除发送到项 ({path})")),
+                (true, false) => ("SendTo file existed".to_string(), format!("Backed up & removed ({path})")),
+            },
         }
     }
 
@@ -148,6 +185,10 @@ impl SnapshotRecord {
                 }
                 RevertOp::RestoreKeyTree { hive, path, .. } => {
                     lines.push(format!("{}\\{}", hive.prefix(), path));
+                }
+                RevertOp::RestoreFileHiddenAttr { path, .. }
+                | RevertOp::RestoreSendToFile { path, .. } => {
+                    lines.push(path.clone());
                 }
             }
         }

@@ -1,11 +1,12 @@
 use frcm_core::{
-    resolve_portable_data_dir, ContextMenuScanner, FileSnapshotStore, MenuEntry, MenuScope,
-    MutationEngine, ProtectionLevel, SnapshotStore,
+    handle_mcp_request, resolve_portable_data_dir, ContextMenuScanner, FileSnapshotStore,
+    MenuEntry, MenuScope, MutationEngine, ProtectionLevel, SnapshotStore,
 };
 use frcm_win_backend::{
     collect_probe_targets, notify_shell_assoc_changed, probe_com_titles_in_current_process,
-    restart_explorer, WinRegistryStore, WinRegistryView, WinSystemEnv,
+    restart_explorer, WinRegistryStore, WinRegistryView, WinSendToStore, WinSystemEnv,
 };
+use std::io::{BufRead, Write};
 use std::path::PathBuf;
 
 fn main() {
@@ -26,6 +27,7 @@ fn main() {
         "rollback" => run_rollback(&args[1..]),
         "refresh-shell" => run_refresh_shell(&args[1..]),
         "probe-titles" => run_probe_titles(),
+        "mcp" => run_mcp_stdio(),
         "help" | "-h" | "--help" => print_usage(),
         other => {
             eprintln!("未知子命令: {other}");
@@ -405,6 +407,35 @@ fn run_probe_titles() {
     }
 }
 
+fn run_mcp_stdio() {
+    let stdin = std::io::stdin();
+    let mut stdout = std::io::stdout();
+    let mut reg = WinRegistryStore::new();
+    let env = WinSystemEnv::new();
+    let (mut snaps, _, _) = open_snapshot_store();
+    let mut sendto = WinSendToStore::new();
+
+    for line in stdin.lock().lines().map_while(Result::ok) {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(req) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+            continue;
+        };
+        let out = handle_mcp_request(&req, &mut reg, &env, &mut snaps, &mut sendto);
+        if out.mutated_action.is_some() {
+            notify_shell_assoc_changed();
+        }
+        if let Some(resp) = out.response {
+            if let Ok(text) = serde_json::to_string(&resp) {
+                let _ = writeln!(stdout, "{text}");
+                let _ = stdout.flush();
+            }
+        }
+    }
+}
+
 fn parse_scope(raw: &str) -> Option<MenuScope> {
     match raw.to_ascii_lowercase().as_str() {
         "file" | "*" => Some(MenuScope::AllFiles),
@@ -431,4 +462,5 @@ fn print_usage() {
     println!("  frcm snapshots                     查看历史自动备份快照");
     println!("  frcm rollback [snapshot_id]        一键回滚最近一次或指定快照");
     println!("  frcm refresh-shell [--restart-explorer]");
+    println!("  frcm mcp                           以标准 stdio MCP Server 模式运行（供 AI Agent 调用）");
 }

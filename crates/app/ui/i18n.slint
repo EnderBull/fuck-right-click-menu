@@ -14,8 +14,11 @@ export global I18n {
     out property <string> nav-new: zh ? "新建菜单" : "New Menu";
     out property <string> nav-sendto: zh ? "发送到" : "Send To";
     out property <string> nav-history: zh ? "操作历史" : "History";
+    out property <string> nav-settings: zh ? "设置与关于" : "Settings";
 
     // Top bar actions
+    out property <string> add-btn: zh ? "+ 新增" : "+ Add";
+    out property <string> settings-btn: zh ? "设置" : "Settings";
     out property <string> search-placeholder: zh ? "搜索菜单名、软件来源或注册表路径..." : "Search menu name, app source or registry path...";
     out property <string> refresh-btn: zh ? "重新扫描" : "Rescan";
     out property <string> win11-classic-label: zh ? "Win11 菜单：经典风格" : "Win11 Menu: Classic";
@@ -83,8 +86,84 @@ export global I18n {
     out property <string> btn-already-rolled-back: zh ? "该记录已回滚" : "Already Rolled Back";
     out property <string> btn-copy-path: zh ? "复制路径" : "Copy Path";
     out property <string> btn-open-regedit: zh ? "在注册表编辑器中定位" : "Open in Regedit";
+    out property <string> btn-edit-item: zh ? "编辑此菜单项" : "Edit Menu Item";
     out property <string> btn-delete-arm: zh ? "备份并物理删除" : "Backup & Delete";
     out property <string> btn-delete-confirm: zh ? "再次点击确认删除（已保护备份）" : "Click Again to Confirm Delete";
-    out property <string> phase4-note: zh ? "「新建」与「发送到」专项修改将在阶段 4 开放" : "New / SendTo editing arrives in Phase 4";
     out property <string> items-unit: zh ? "项" : "items";
+
+    // Phase 4 Custom Menu & SendTo Editor Modal
+    out property <string> editor-title-new: zh ? "新增自定义右键项" : "Add Custom Context Menu";
+    out property <string> editor-title-edit: zh ? "编辑右键菜单项" : "Edit Context Menu Item";
+    out property <string> editor-tab-custom: zh ? "自定义右键菜单" : "Custom Context Menu";
+    out property <string> editor-tab-sendto: zh ? "发送到 (SendTo)" : "Send To Target";
+    out property <string> editor-name-label: zh ? "菜单显示名称" : "Display Name";
+    out property <string> editor-name-placeholder: zh ? "例如：用记事本快速打开" : "e.g., Open with Notepad";
+    out property <string> editor-scope-label: zh ? "生效位置" : "Scope";
+    out property <string> editor-scope-file: zh ? "所有文件" : "All Files";
+    out property <string> editor-scope-dir: zh ? "文件夹" : "Folder";
+    out property <string> editor-scope-dirbg: zh ? "目录空白" : "Dir BG";
+    out property <string> editor-scope-desktop: zh ? "桌面空白" : "Desktop";
+    out property <string> editor-cmd-label: zh ? "执行命令（程序路径与参数）" : "Command (Executable & Arguments)";
+    out property <string> editor-cmd-placeholder: zh ? "例如：\"C:\\Windows\\notepad.exe\" \"%1\"" : "e.g., \"C:\\Windows\\notepad.exe\" \"%1\"";
+    out property <string> editor-cmd-hint: zh ? "提示：文件/文件夹目标用 \"%1\"，目录或桌面空白处用 \"%V\"" : "Tip: Use \"%1\" for file/folder targets, \"%V\" for directory/desktop background";
+    out property <string> editor-icon-label: zh ? "图标路径（可选，留空默认使用目标程序图标）" : "Icon Path (Optional, defaults to target executable icon)";
+    out property <string> editor-icon-placeholder: zh ? "例如：C:\\Windows\\notepad.exe,0 或 .ico 文件路径" : "e.g., C:\\Windows\\notepad.exe,0 or .ico path";
+    out property <string> editor-pos-label: zh ? "菜单位置" : "Position";
+    out property <string> editor-pos-default: zh ? "默认" : "Default";
+    out property <string> editor-pos-top: zh ? "置顶" : "Top";
+    out property <string> editor-pos-bottom: zh ? "置底" : "Bottom";
+    out property <string> editor-shift-label: zh ? "仅按住 Shift 键右键时显示 (Extended)" : "Show only when holding Shift (Extended)";
+    out property <string> editor-sendto-target-label: zh ? "目标程序路径" : "Target Executable Path";
+    out property <string> editor-sendto-target-placeholder: zh ? "选择或输入 .exe 程序路径" : "Select or enter target .exe path";
+    out property <string> editor-sendto-args-label: zh ? "附加启动参数（可选）" : "Extra Arguments (Optional)";
+    out property <string> editor-sendto-args-placeholder: zh ? "留空则直接将选中文件路径传给程序" : "Leave empty to pass selected file path directly";
+    out property <string> editor-browse-btn: zh ? "浏览..." : "Browse...";
+    out property <string> editor-cancel-btn: zh ? "取消" : "Cancel";
+    out property <string> editor-save-btn: zh ? "自动备份并保存" : "Backup & Save";
+
+    // Settings Panel & About Page
+    out property <string> settings-tab-general: zh ? "外观与语言" : "General";
+    out property <string> settings-tab-mcp: zh ? "MCP 协议 (AI 协同)" : "MCP Protocol";
+    out property <string> settings-tab-about: zh ? "关于软件" : "About";
+
+    out property <string> set-theme-title: zh ? "界面主题" : "Appearance Theme";
+    out property <string> set-theme-desc: zh ? "默认跟随 Windows 系统深浅色偏好，也可手动固定" : "Follow Windows system theme automatically or pick Light/Dark";
+    out property <string> set-theme-system: zh ? "跟随系统" : "System";
+    out property <string> set-theme-light: zh ? "浅色" : "Light";
+    out property <string> set-theme-dark: zh ? "深色" : "Dark";
+
+    out property <string> set-lang-title: zh ? "界面语言" : "Display Language";
+    out property <string> set-lang-desc: zh ? "支持简体中文与英文即时切换，无需重启软件" : "Switch instantly between Simplified Chinese and English";
+    out property <string> set-lang-auto: zh ? "跟随系统" : "Auto";
+    out property <string> set-lang-zh: "简体中文";
+    out property <string> set-lang-en: "English";
+
+    out property <string> set-data-title: zh ? "绿色便携数据目录" : "Portable Data Directory";
+    out property <string> set-data-desc: zh ? "配置文件与自动回滚快照均保存在此处，拷贝文件夹即可迁移" : "Config and automatic rollback snapshots are stored here";
+    out property <string> set-open-data-btn: zh ? "打开数据目录" : "Open Data Folder";
+
+    out property <string> mcp-title: zh ? "本地 MCP 服务（Streamable HTTP）" : "Local MCP Server (Streamable HTTP)";
+    out property <string> mcp-desc: zh ? "开启后仅监听本机 127.0.0.1，可供 Antigravity、Cursor、Claude、Codex 等 AI Agent 直接用自然语言帮你新增、编辑或清理右键菜单" : "Listens strictly on 127.0.0.1 so AI Agents (Antigravity, Cursor, Claude, Codex) can safely manage context menus via natural language";
+    out property <string> mcp-status-running: zh ? "运行中" : "Running";
+    out property <string> mcp-status-stopped: zh ? "已停止" : "Stopped";
+    out property <string> mcp-port-label: zh ? "监听端口" : "Listen Port";
+    out property <string> mcp-apply-port-btn: zh ? "应用端口" : "Apply Port";
+    out property <string> mcp-endpoint-label: zh ? "MCP 端点地址" : "MCP Endpoint URL";
+    out property <string> mcp-copy-url-btn: zh ? "复制地址" : "Copy URL";
+    out property <string> mcp-config-title: zh ? "客户端快速接入配置（JSON）" : "Client Configuration Snippet (JSON)";
+    out property <string> mcp-copy-config-btn: zh ? "复制配置 JSON" : "Copy Config JSON";
+    out property <string> mcp-tools-title: zh ? "已开放的 MCP 工具与安全护栏" : "Exposed MCP Tools & Safety Guardrails";
+    out property <string> mcp-tools-list: zh
+        ? "• list_context_menus / toggle_context_menu — 扫描与无损启停经典、COM、Win11、新建、发送到项\n• create_custom_menu / update_custom_menu / add_sendto_shortcut — 新增或编辑自定义右键与发送到项\n• delete_context_menu / clean_dead_entries / set_win11_menu_style — 清理失效残余与切换 Win11 菜单风格\n• list_snapshots / rollback_snapshot — 查询操作历史并一键回滚\n安全提示：AI 发起的所有写入均会先自动生成快照、锁定系统核心项，并在本界面实时刷新提示。"
+        : "• list_context_menus / toggle_context_menu — Inspect & losslessly toggle Classic, COM, Win11, ShellNew & SendTo\n• create_custom_menu / update_custom_menu / add_sendto_shortcut — Create or edit custom commands & SendTo shortcuts\n• delete_context_menu / clean_dead_entries / set_win11_menu_style — Clean dead entries & switch Win11 menu style\n• list_snapshots / rollback_snapshot — Inspect history and undo any change\nSafety: Every AI write creates an automatic rollback snapshot, blocks critical system verbs, and updates this UI live.";
+
+    out property <string> about-tagline: zh ? "轻量化、绿色免安装、可安全回滚的 Windows 右键菜单管理工具" : "A lightweight, portable, and safe-to-rollback Windows context menu manager";
+    out property <string> about-features-title: zh ? "核心设计理念" : "Core Principles";
+    out property <string> about-features-body: zh
+        ? "• 纯原生 Rust + Slint 构建，单个轻量可执行文件，零 WebView2 依赖\n• 绝不向 explorer.exe 注入 DLL 钩子，全程采用 Windows 原生可逆注册表机制\n• 任何改动前强制自动保存 JSON + .reg 快照，支持操作历史对比与一键回滚\n• 内置 MCP 协议接口，支持外部 AI Agent 通过自然语言代为定制右键菜单"
+        : "• Built with native Rust + Slint into a single portable binary with zero WebView2\n• Zero DLL injection into explorer.exe — uses native reversible Windows mechanisms\n• Automatic JSON + .reg snapshots before every write with full history & one-click rollback\n• Built-in MCP server so AI Agents can manage context menus on your behalf";
+    out property <string> about-repo-title: zh ? "开源协议与 GitHub 仓库" : "Open Source & GitHub Repository";
+    out property <string> about-license-desc: zh ? "本项目基于 GNU General Public License v3.0 (GPL-3.0) 协议开源，欢迎 Star、反馈问题或参与贡献。" : "Open-sourced under GNU General Public License v3.0 (GPL-3.0). Stars, issues, and PRs are welcome.";
+    out property <string> about-open-github-btn: zh ? "打开 GitHub 仓库" : "Open GitHub Repository";
+    out property <string> about-copy-github-btn: zh ? "复制仓库链接" : "Copy Repo URL";
 }
