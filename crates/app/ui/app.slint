@@ -1,0 +1,1362 @@
+import { ListView } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import { I18n } from "i18n.slint";
+import { ToggleSwitch, NavItem, FilterPill, ActionButton, DensitySwitcher } from "components.slint";
+
+export { Theme, I18n }
+
+export struct MenuItemData {
+    id: string,
+    display-name: string,
+    source-app: string,
+    scope-label: string,
+    kind-label: string,
+    status-label: string,
+    enabled: bool,
+    is-dead: bool,
+    is-protected: bool,
+    protection-reason: string,
+    registry-path: string,
+    command-or-target: string,
+    item-type-filter: string,
+    badge-text: string,
+    badge-color: color,
+    can-toggle: bool,
+    can-delete: bool,
+    extended-shift-only: bool,
+}
+
+export struct GridRowData {
+    cols: int,
+    c0: MenuItemData,
+    has-c1: bool,
+    c1: MenuItemData,
+    has-c2: bool,
+    c2: MenuItemData,
+}
+
+component SmallGridCard inherits Rectangle {
+    in property <MenuItemData> item;
+    in property <bool> selected: false;
+    callback clicked(string);
+    callback toggled(string);
+
+    height: 112px;
+    border-radius: 10px;
+    border-width: 1px;
+    border-color: selected ? Theme.border-selected : (card-touch.has-hover ? Theme.accent : Theme.border);
+    background: selected ? Theme.bg-card-selected : (card-touch.has-hover ? Theme.bg-card-hover : Theme.bg-card);
+    opacity: item.enabled ? 1.0 : 0.66;
+
+    animate background { duration: Theme.dur-fast; easing: ease-out; }
+    animate border-color { duration: Theme.dur-fast; easing: ease-out; }
+    animate opacity { duration: Theme.dur-normal; easing: ease-out; }
+
+    card-touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(item.id); }
+    }
+
+    VerticalLayout {
+        padding: 12px;
+        spacing: 8px;
+        alignment: space-between;
+
+        // Top row: Icon + Title on left, Corner Toggle Switch on top-right
+        HorizontalLayout {
+            spacing: 8px;
+            alignment: space-between;
+
+            HorizontalLayout {
+                spacing: 8px;
+                horizontal-stretch: 1;
+
+                Rectangle {
+                    width: 28px;
+                    height: 28px;
+                    border-radius: 7px;
+                    background: item.badge-color;
+                    Text {
+                        text: item.badge-text;
+                        color: #FFFFFF;
+                        font-size: 11px;
+                        font-weight: 700;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                }
+
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    alignment: center;
+                    spacing: 2px;
+                    Text {
+                        text: item.display-name;
+                        color: Theme.text-primary;
+                        font-size: 13px;
+                        font-weight: 600;
+                        overflow: elide;
+                    }
+                    Text {
+                        text: item.source-app;
+                        color: Theme.text-secondary;
+                        font-size: 11px;
+                        overflow: elide;
+                    }
+                }
+            }
+
+            ToggleSwitch {
+                checked: item.enabled;
+                disabled: !item.can-toggle || item.is-protected;
+                compact: true;
+                toggled => { root.toggled(item.id); }
+            }
+        }
+
+        // Bottom metadata tags
+        HorizontalLayout {
+            spacing: 6px;
+            alignment: space-between;
+
+            HorizontalLayout {
+                spacing: 5px;
+                Rectangle {
+                    height: 20px;
+                    border-radius: 5px;
+                    background: item.is-dead ? Theme.danger-soft : Theme.badge-bg;
+                    HorizontalLayout {
+                        padding-left: 7px;
+                        padding-right: 7px;
+                        Text {
+                            text: item.kind-label;
+                            font-size: 10.5px;
+                            color: item.is-dead ? Theme.danger : Theme.badge-fg;
+                            vertical-alignment: center;
+                        }
+                    }
+                }
+
+                if item.is-protected : Rectangle {
+                    height: 20px;
+                    border-radius: 5px;
+                    background: Theme.warning-bg;
+                    HorizontalLayout {
+                        padding-left: 7px;
+                        padding-right: 7px;
+                        Text {
+                            text: I18n.filter-protected;
+                            font-size: 10.5px;
+                            color: Theme.warning-fg;
+                            vertical-alignment: center;
+                        }
+                    }
+                }
+            }
+
+            Text {
+                text: item.scope-label;
+                font-size: 11px;
+                color: Theme.text-muted;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+        }
+    }
+}
+
+component SpaciousCardRow inherits Rectangle {
+    in property <MenuItemData> item;
+    in property <bool> selected: false;
+    callback clicked(string);
+    callback toggled(string);
+
+    height: 68px;
+    border-radius: 10px;
+    border-width: 1px;
+    border-color: selected ? Theme.border-selected : (row-touch.has-hover ? Theme.accent : Theme.border);
+    background: selected ? Theme.bg-card-selected : (row-touch.has-hover ? Theme.bg-card-hover : Theme.bg-card);
+    opacity: item.enabled ? 1.0 : 0.65;
+
+    animate background { duration: Theme.dur-fast; easing: ease-out; }
+    animate border-color { duration: Theme.dur-fast; easing: ease-out; }
+    animate opacity { duration: Theme.dur-normal; easing: ease-out; }
+
+    row-touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(item.id); }
+    }
+
+    HorizontalLayout {
+        padding-left: 14px;
+        padding-right: 14px;
+        spacing: 12px;
+        alignment: space-between;
+
+        HorizontalLayout {
+            spacing: 12px;
+            horizontal-stretch: 1;
+
+            Rectangle {
+                width: 36px;
+                height: 36px;
+                y: (parent.height - self.height) / 2;
+                border-radius: 8px;
+                background: item.badge-color;
+                Text {
+                    text: item.badge-text;
+                    color: #FFFFFF;
+                    font-size: 12px;
+                    font-weight: 700;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+            }
+
+            VerticalLayout {
+                horizontal-stretch: 1;
+                alignment: center;
+                spacing: 4px;
+
+                HorizontalLayout {
+                    spacing: 8px;
+                    alignment: start;
+                    Text {
+                        text: item.display-name;
+                        color: Theme.text-primary;
+                        font-size: 13.5px;
+                        font-weight: 600;
+                        overflow: elide;
+                        vertical-alignment: center;
+                    }
+                    Rectangle {
+                        height: 19px;
+                        border-radius: 9px;
+                        background: item.is-dead ? Theme.danger-soft : Theme.badge-bg;
+                        HorizontalLayout {
+                            padding-left: 8px;
+                            padding-right: 8px;
+                            Text {
+                                text: item.kind-label;
+                                font-size: 10.5px;
+                                color: item.is-dead ? Theme.danger : Theme.badge-fg;
+                                vertical-alignment: center;
+                            }
+                        }
+                    }
+                    if item.is-protected : Rectangle {
+                        height: 19px;
+                        border-radius: 9px;
+                        background: Theme.warning-bg;
+                        HorizontalLayout {
+                            padding-left: 8px;
+                            padding-right: 8px;
+                            Text {
+                                text: I18n.filter-protected;
+                                font-size: 10.5px;
+                                color: Theme.warning-fg;
+                                vertical-alignment: center;
+                            }
+                        }
+                    }
+                }
+
+                Text {
+                    text: item.source-app + "  ·  " + item.scope-label + (item.item-type-filter != "" ? ("  ·  " + item.item-type-filter) : "");
+                    color: Theme.text-secondary;
+                    font-size: 11.5px;
+                    overflow: elide;
+                }
+            }
+        }
+
+        HorizontalLayout {
+            spacing: 12px;
+            alignment: end;
+
+            Text {
+                text: item.status-label;
+                color: item.is-dead ? Theme.danger : Theme.text-muted;
+                font-size: 11.5px;
+                vertical-alignment: center;
+            }
+
+            VerticalLayout {
+                alignment: center;
+                ToggleSwitch {
+                    checked: item.enabled;
+                    disabled: !item.can-toggle || item.is-protected;
+                    compact: false;
+                    toggled => { root.toggled(item.id); }
+                }
+            }
+        }
+    }
+}
+
+component CompactListRow inherits Rectangle {
+    in property <MenuItemData> item;
+    in property <bool> selected: false;
+    callback clicked(string);
+    callback toggled(string);
+
+    height: 38px;
+    background: selected ? Theme.bg-card-selected : (compact-touch.has-hover ? Theme.bg-card-hover : Theme.bg-card);
+    opacity: item.enabled ? 1.0 : 0.62;
+
+    animate background { duration: Theme.dur-fast; easing: ease-out; }
+    animate opacity { duration: Theme.dur-normal; easing: ease-out; }
+
+    compact-touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(item.id); }
+    }
+
+    HorizontalLayout {
+        padding-left: 14px;
+        padding-right: 14px;
+        spacing: 10px;
+
+        // Name & Source
+        HorizontalLayout {
+            horizontal-stretch: 5;
+            spacing: 8px;
+
+            Rectangle {
+                width: 22px;
+                height: 22px;
+                y: (parent.height - self.height) / 2;
+                border-radius: 5px;
+                background: item.badge-color;
+                Text {
+                    text: item.badge-text;
+                    color: #FFFFFF;
+                    font-size: 9.5px;
+                    font-weight: 700;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+            }
+
+            Text {
+                text: item.display-name;
+                color: Theme.text-primary;
+                font-size: 12.5px;
+                font-weight: 500;
+                vertical-alignment: center;
+                overflow: elide;
+                horizontal-stretch: 2;
+            }
+
+            Text {
+                text: item.source-app;
+                color: Theme.text-muted;
+                font-size: 11.5px;
+                vertical-alignment: center;
+                overflow: elide;
+                horizontal-stretch: 1;
+            }
+        }
+
+        // Scope
+        Text {
+            horizontal-stretch: 2;
+            text: item.scope-label;
+            color: Theme.text-secondary;
+            font-size: 11.5px;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+
+        // Type badge
+        HorizontalLayout {
+            horizontal-stretch: 2;
+            alignment: start;
+            VerticalLayout {
+                alignment: center;
+                Rectangle {
+                    height: 20px;
+                    border-radius: 4px;
+                    background: item.is-dead ? Theme.danger-soft : Theme.badge-bg;
+                    HorizontalLayout {
+                        padding-left: 6px;
+                        padding-right: 6px;
+                        Text {
+                            text: item.kind-label;
+                            font-size: 10.5px;
+                            color: item.is-dead ? Theme.danger : Theme.badge-fg;
+                            vertical-alignment: center;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Toggle
+        HorizontalLayout {
+            width: 48px;
+            alignment: end;
+            VerticalLayout {
+                alignment: center;
+                ToggleSwitch {
+                    checked: item.enabled;
+                    disabled: !item.can-toggle || item.is-protected;
+                    compact: true;
+                    toggled => { root.toggled(item.id); }
+                }
+            }
+        }
+    }
+
+    Rectangle {
+        y: parent.height - 1px;
+        height: 1px;
+        background: Theme.border-subtle;
+    }
+}
+
+export component AppWindow inherits Window {
+    title: I18n.app-title;
+    preferred-width: 1180px;
+    preferred-height: 760px;
+    min-width: 820px;
+    min-height: 560px;
+    background: Theme.bg-window;
+    default-font-family: "Microsoft YaHei UI";
+
+    // App state properties bound to Rust
+    in-out property <bool> is-admin: false;
+    in-out property <bool> win11-classic-enabled: false;
+    in-out property <int> density-mode: 0; // 0=Grid, 1=Cards, 2=Compact
+    in-out property <int> active-nav: 0;   // 0=all,1=file,2=folder,3=desktop,4=win11,5=new,6=sendto
+    in-out property <int> active-filter: 0; // 0=all,1=third,2=disabled,3=dead,4=protected
+    in-out property <string> search-query: "";
+    in-out property <string> active-section-title: I18n.nav-all;
+    in-out property <int> filtered-count: 0;
+    in-out property <int> dead-count: 0;
+    in-out property <int> snapshot-count: 0;
+    in-out property <bool> has-undoable-snapshot: false;
+
+    // Nav counts
+    in-out property <int> count-all: 0;
+    in-out property <int> count-file: 0;
+    in-out property <int> count-folder: 0;
+    in-out property <int> count-desktop: 0;
+    in-out property <int> count-win11: 0;
+    in-out property <int> count-new: 0;
+    in-out property <int> count-sendto: 0;
+
+    // Models
+    in-out property <[MenuItemData]> flat-items: [];
+    in-out property <[GridRowData]> grid-rows: [];
+
+    // Selection & Drawer
+    in-out property <string> selected-id: "";
+    in-out property <bool> drawer-open: false;
+    in-out property <MenuItemData> selected-item;
+    in-out property <bool> delete-armed: false;
+
+    // Toast notification
+    in-out property <bool> toast-visible: false;
+    in-out property <string> toast-message: "";
+    in-out property <bool> toast-is-error: false;
+    in-out property <bool> toast-show-restart: false;
+
+    // Responsive grid columns tracker
+    property <int> computed-grid-cols: root.width >= 1080px ? 3 : 2;
+    changed computed-grid-cols => {
+        root.grid-columns-changed(root.computed-grid-cols);
+    }
+
+    // Callbacks handled in Rust
+    callback nav-changed(int);
+    callback filter-changed(int);
+    callback search-changed(string);
+    callback density-changed(int);
+    callback grid-columns-changed(int);
+    callback item-selected(string);
+    callback item-toggled(string);
+    callback item-deleted(string);
+    callback clean-dead-clicked();
+    callback toggle-win11-style();
+    callback undo-latest-clicked();
+    callback open-backups-clicked();
+    callback rescan-clicked();
+    callback restart-explorer-clicked();
+    callback open-regedit-clicked(string);
+    callback copy-path-clicked(string);
+    callback toggle-theme-clicked();
+    callback toggle-language-clicked();
+    callback dismiss-toast();
+
+    VerticalLayout {
+        // Top Header Bar
+        Rectangle {
+            height: 50px;
+            background: Theme.bg-sidebar;
+
+            HorizontalLayout {
+                padding-left: 16px;
+                padding-right: 16px;
+                spacing: 12px;
+                alignment: space-between;
+
+                // Brand & Elevation badge
+                HorizontalLayout {
+                    spacing: 10px;
+                    alignment: start;
+
+                    Rectangle {
+                        width: 28px;
+                        height: 28px;
+                        y: (parent.height - self.height) / 2;
+                        border-radius: 7px;
+                        background: Theme.accent;
+                        Text {
+                            text: "F";
+                            color: Theme.accent-fg;
+                            font-size: 14px;
+                            font-weight: 800;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                    }
+
+                    Text {
+                        text: I18n.app-title;
+                        color: Theme.text-primary;
+                        font-size: 14.5px;
+                        font-weight: 700;
+                        vertical-alignment: center;
+                    }
+
+                    VerticalLayout {
+                        alignment: center;
+                        Rectangle {
+                            height: 20px;
+                            border-radius: 5px;
+                            background: is-admin ? Theme.accent-soft : Theme.warning-bg;
+                            HorizontalLayout {
+                                padding-left: 7px;
+                                padding-right: 7px;
+                                Text {
+                                    text: is-admin ? I18n.admin-badge : I18n.non-admin-badge;
+                                    font-size: 11px;
+                                    font-weight: 600;
+                                    color: is-admin ? Theme.accent : Theme.warning-fg;
+                                    vertical-alignment: center;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Right quick actions
+                HorizontalLayout {
+                    spacing: 8px;
+                    alignment: end;
+
+                    VerticalLayout {
+                        alignment: center;
+                        ActionButton {
+                            label: win11-classic-enabled ? I18n.win11-classic-label : I18n.win11-modern-label;
+                            clicked => { root.toggle-win11-style(); }
+                        }
+                    }
+
+                    VerticalLayout {
+                        alignment: center;
+                        ActionButton {
+                            label: I18n.refresh-btn;
+                            clicked => { root.rescan-clicked(); }
+                        }
+                    }
+
+                    VerticalLayout {
+                        alignment: center;
+                        ActionButton {
+                            label: Theme.dark-mode ? I18n.theme-dark : I18n.theme-light;
+                            clicked => { root.toggle-theme-clicked(); }
+                        }
+                    }
+
+                    VerticalLayout {
+                        alignment: center;
+                        ActionButton {
+                            label: I18n.lang-switch;
+                            clicked => { root.toggle-language-clicked(); }
+                        }
+                    }
+                }
+            }
+
+            Rectangle {
+                y: parent.height - 1px;
+                height: 1px;
+                background: Theme.border;
+            }
+        }
+
+        // Body: Left Sidebar + Center Main Content
+        HorizontalLayout {
+            vertical-stretch: 1;
+
+            // Left Sidebar
+            Rectangle {
+                width: 206px;
+                background: Theme.bg-sidebar;
+
+                VerticalLayout {
+                    padding: 10px;
+                    spacing: 4px;
+                    alignment: space-between;
+
+                    VerticalLayout {
+                        spacing: 3px;
+                        NavItem {
+                            label: I18n.nav-all;
+                            count: count-all;
+                            active: active-nav == 0;
+                            clicked => { active-nav = 0; root.nav-changed(0); }
+                        }
+                        NavItem {
+                            label: I18n.nav-file;
+                            count: count-file;
+                            active: active-nav == 1;
+                            clicked => { active-nav = 1; root.nav-changed(1); }
+                        }
+                        NavItem {
+                            label: I18n.nav-folder;
+                            count: count-folder;
+                            active: active-nav == 2;
+                            clicked => { active-nav = 2; root.nav-changed(2); }
+                        }
+                        NavItem {
+                            label: I18n.nav-desktop;
+                            count: count-desktop;
+                            active: active-nav == 3;
+                            clicked => { active-nav = 3; root.nav-changed(3); }
+                        }
+                        NavItem {
+                            label: I18n.nav-win11;
+                            count: count-win11;
+                            active: active-nav == 4;
+                            clicked => { active-nav = 4; root.nav-changed(4); }
+                        }
+                        NavItem {
+                            label: I18n.nav-new;
+                            count: count-new;
+                            active: active-nav == 5;
+                            clicked => { active-nav = 5; root.nav-changed(5); }
+                        }
+                        NavItem {
+                            label: I18n.nav-sendto;
+                            count: count-sendto;
+                            active: active-nav == 6;
+                            clicked => { active-nav = 6; root.nav-changed(6); }
+                        }
+                    }
+
+                    // Snapshot Shield Footer
+                    Rectangle {
+                        border-radius: 9px;
+                        border-width: 1px;
+                        border-color: Theme.border;
+                        background: Theme.bg-card;
+
+                        VerticalLayout {
+                            padding: 10px;
+                            spacing: 8px;
+
+                            HorizontalLayout {
+                                alignment: space-between;
+                                Text {
+                                    text: I18n.snapshot-title;
+                                    font-size: 11.5px;
+                                    font-weight: 600;
+                                    color: Theme.text-primary;
+                                }
+                                Text {
+                                    text: snapshot-count + " " + I18n.snapshot-unit;
+                                    font-size: 11px;
+                                    color: Theme.accent;
+                                    font-weight: 600;
+                                }
+                            }
+
+                            ActionButton {
+                                label: I18n.undo-latest-btn;
+                                primary: has-undoable-snapshot;
+                                disabled: !has-undoable-snapshot;
+                                clicked => { root.undo-latest-clicked(); }
+                            }
+
+                            ActionButton {
+                                label: I18n.open-backups-btn;
+                                clicked => { root.open-backups-clicked(); }
+                            }
+                        }
+                    }
+                }
+
+                Rectangle {
+                    x: parent.width - 1px;
+                    width: 1px;
+                    background: Theme.border;
+                }
+            }
+
+            // Center Main Area + Overlay Slide Drawer
+            Rectangle {
+                horizontal-stretch: 1;
+                background: Theme.bg-main;
+                clip: true;
+
+                VerticalLayout {
+                    // Section Toolbar (Title + Search + Density Switcher)
+                    Rectangle {
+                        height: 54px;
+                        background: Theme.bg-main;
+
+                        HorizontalLayout {
+                            padding-left: 18px;
+                            padding-right: 18px;
+                            spacing: 12px;
+                            alignment: space-between;
+
+                            HorizontalLayout {
+                                spacing: 8px;
+                                alignment: start;
+                                Text {
+                                    text: active-section-title;
+                                    font-size: 16px;
+                                    font-weight: 700;
+                                    color: Theme.text-primary;
+                                    vertical-alignment: center;
+                                }
+                                VerticalLayout {
+                                    alignment: center;
+                                    Rectangle {
+                                        height: 21px;
+                                        border-radius: 10px;
+                                        background: Theme.badge-bg;
+                                        HorizontalLayout {
+                                            padding-left: 8px;
+                                            padding-right: 8px;
+                                            Text {
+                                                text: filtered-count + " " + I18n.items-unit;
+                                                font-size: 11px;
+                                                color: Theme.badge-fg;
+                                                vertical-alignment: center;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            HorizontalLayout {
+                                spacing: 10px;
+                                alignment: end;
+
+                                // Search Box
+                                VerticalLayout {
+                                    alignment: center;
+                                    Rectangle {
+                                        width: 240px;
+                                        height: 30px;
+                                        border-radius: 7px;
+                                        border-width: 1px;
+                                        border-color: search-field.has-focus ? Theme.accent : Theme.border;
+                                        background: Theme.bg-input;
+
+                                        animate border-color { duration: Theme.dur-fast; easing: ease-out; }
+
+                                        HorizontalLayout {
+                                            padding-left: 10px;
+                                            padding-right: 10px;
+                                            search-field := TextInput {
+                                                text <=> root.search-query;
+                                                font-size: 12px;
+                                                color: Theme.text-primary;
+                                                vertical-alignment: center;
+                                                single-line: true;
+                                                edited => { root.search-changed(self.text); }
+                                            }
+                                        }
+
+                                        if root.search-query == "" : Text {
+                                            x: 10px;
+                                            text: I18n.search-placeholder;
+                                            color: Theme.text-muted;
+                                            font-size: 11.5px;
+                                            vertical-alignment: center;
+                                            width: parent.width - 20px;
+                                            height: parent.height;
+                                            overflow: elide;
+                                        }
+                                    }
+                                }
+
+                                // 3-Mode Density Switcher
+                                VerticalLayout {
+                                    alignment: center;
+                                    DensitySwitcher {
+                                        mode <=> root.density-mode;
+                                        label-grid: I18n.density-grid;
+                                        label-cards: I18n.density-cards;
+                                        label-compact: I18n.density-compact;
+                                        changed(m) => { root.density-changed(m); }
+                                    }
+                                }
+                            }
+                        }
+
+                        Rectangle {
+                            y: parent.height - 1px;
+                            height: 1px;
+                            background: Theme.border-subtle;
+                        }
+                    }
+
+                    // Filter Strip
+                    Rectangle {
+                        height: 42px;
+                        background: Theme.bg-main;
+
+                        HorizontalLayout {
+                            padding-left: 18px;
+                            padding-right: 18px;
+                            spacing: 8px;
+                            alignment: space-between;
+
+                            HorizontalLayout {
+                                spacing: 6px;
+                                alignment: start;
+
+                                VerticalLayout {
+                                    alignment: center;
+                                    FilterPill {
+                                        label: I18n.filter-all;
+                                        active: active-filter == 0;
+                                        clicked => { active-filter = 0; root.filter-changed(0); }
+                                    }
+                                }
+                                VerticalLayout {
+                                    alignment: center;
+                                    FilterPill {
+                                        label: I18n.filter-third-party;
+                                        active: active-filter == 1;
+                                        clicked => { active-filter = 1; root.filter-changed(1); }
+                                    }
+                                }
+                                VerticalLayout {
+                                    alignment: center;
+                                    FilterPill {
+                                        label: I18n.filter-disabled;
+                                        active: active-filter == 2;
+                                        clicked => { active-filter = 2; root.filter-changed(2); }
+                                    }
+                                }
+                                VerticalLayout {
+                                    alignment: center;
+                                    FilterPill {
+                                        label: I18n.filter-dead + (dead-count > 0 ? (" (" + dead-count + ")") : "");
+                                        active: active-filter == 3;
+                                        alert: dead-count > 0;
+                                        clicked => { active-filter = 3; root.filter-changed(3); }
+                                    }
+                                }
+                                VerticalLayout {
+                                    alignment: center;
+                                    FilterPill {
+                                        label: I18n.filter-protected;
+                                        active: active-filter == 4;
+                                        clicked => { active-filter = 4; root.filter-changed(4); }
+                                    }
+                                }
+                            }
+
+                            if dead-count > 0 : VerticalLayout {
+                                alignment: center;
+                                ActionButton {
+                                    label: I18n.clean-dead-prefix + " (" + dead-count + ")";
+                                    danger: true;
+                                    clicked => { root.clean-dead-clicked(); }
+                                }
+                            }
+                        }
+
+                        Rectangle {
+                            y: parent.height - 1px;
+                            height: 1px;
+                            background: Theme.border;
+                        }
+                    }
+
+                    // Empty State
+                    if filtered-count == 0 : Rectangle {
+                        vertical-stretch: 1;
+                        VerticalLayout {
+                            alignment: center;
+                            spacing: 6px;
+                            Text {
+                                text: I18n.empty-list-title;
+                                font-size: 14px;
+                                font-weight: 600;
+                                color: Theme.text-secondary;
+                                horizontal-alignment: center;
+                            }
+                            Text {
+                                text: I18n.empty-list-hint;
+                                font-size: 12px;
+                                color: Theme.text-muted;
+                                horizontal-alignment: center;
+                            }
+                        }
+                    }
+
+                    // Mode 0: Multi-column Small Cards Grid (2-3 cols adaptive, corner switch)
+                    if filtered-count > 0 && density-mode == 0 : ListView {
+                        vertical-stretch: 1;
+                        for row in grid-rows : HorizontalLayout {
+                            padding-left: 16px;
+                            padding-right: 16px;
+                            padding-top: 5px;
+                            padding-bottom: 5px;
+                            spacing: 10px;
+
+                            SmallGridCard {
+                                horizontal-stretch: 1;
+                                item: row.c0;
+                                selected: drawer-open && selected-id == row.c0.id;
+                                clicked(id) => { root.item-selected(id); }
+                                toggled(id) => { root.item-toggled(id); }
+                            }
+
+                            if row.has-c1 : SmallGridCard {
+                                horizontal-stretch: 1;
+                                item: row.c1;
+                                selected: drawer-open && selected-id == row.c1.id;
+                                clicked(id) => { root.item-selected(id); }
+                                toggled(id) => { root.item-toggled(id); }
+                            }
+                            if !row.has-c1 : Rectangle {
+                                horizontal-stretch: 1;
+                            }
+
+                            if row.cols >= 3 && row.has-c2 : SmallGridCard {
+                                horizontal-stretch: 1;
+                                item: row.c2;
+                                selected: drawer-open && selected-id == row.c2.id;
+                                clicked(id) => { root.item-selected(id); }
+                                toggled(id) => { root.item-toggled(id); }
+                            }
+                            if row.cols >= 3 && !row.has-c2 : Rectangle {
+                                horizontal-stretch: 1;
+                            }
+                        }
+                    }
+
+                    // Mode 1: Spacious Single-Column Fluent Cards
+                    if filtered-count > 0 && density-mode == 1 : ListView {
+                        vertical-stretch: 1;
+                        for item in flat-items : HorizontalLayout {
+                            padding-left: 16px;
+                            padding-right: 16px;
+                            padding-top: 4px;
+                            padding-bottom: 4px;
+
+                            SpaciousCardRow {
+                                horizontal-stretch: 1;
+                                item: item;
+                                selected: drawer-open && selected-id == item.id;
+                                clicked(id) => { root.item-selected(id); }
+                                toggled(id) => { root.item-toggled(id); }
+                            }
+                        }
+                    }
+
+                    // Mode 2: High-Density Compact Table List
+                    if filtered-count > 0 && density-mode == 2 : VerticalLayout {
+                        vertical-stretch: 1;
+
+                        Rectangle {
+                            height: 30px;
+                            background: Theme.bg-subtle;
+                            HorizontalLayout {
+                                padding-left: 14px;
+                                padding-right: 14px;
+                                spacing: 10px;
+                                Text {
+                                    horizontal-stretch: 5;
+                                    text: I18n.col-name;
+                                    font-size: 11px;
+                                    font-weight: 600;
+                                    color: Theme.text-muted;
+                                    vertical-alignment: center;
+                                }
+                                Text {
+                                    horizontal-stretch: 2;
+                                    text: I18n.col-scope;
+                                    font-size: 11px;
+                                    font-weight: 600;
+                                    color: Theme.text-muted;
+                                    vertical-alignment: center;
+                                }
+                                Text {
+                                    horizontal-stretch: 2;
+                                    text: I18n.col-type;
+                                    font-size: 11px;
+                                    font-weight: 600;
+                                    color: Theme.text-muted;
+                                    vertical-alignment: center;
+                                }
+                                Text {
+                                    width: 48px;
+                                    text: I18n.col-status;
+                                    font-size: 11px;
+                                    font-weight: 600;
+                                    color: Theme.text-muted;
+                                    horizontal-alignment: right;
+                                    vertical-alignment: center;
+                                }
+                            }
+                            Rectangle {
+                                y: parent.height - 1px;
+                                height: 1px;
+                                background: Theme.border;
+                            }
+                        }
+
+                        ListView {
+                            vertical-stretch: 1;
+                            for item in flat-items : CompactListRow {
+                                item: item;
+                                selected: drawer-open && selected-id == item.id;
+                                clicked(id) => { root.item-selected(id); }
+                                toggled(id) => { root.item-toggled(id); }
+                            }
+                        }
+                    }
+                }
+
+                // Subtle clickable backdrop when drawer is open
+                if drawer-open : Rectangle {
+                    background: #00000028;
+                    TouchArea {
+                        clicked => {
+                            drawer-open = false;
+                            delete-armed = false;
+                        }
+                    }
+                }
+
+                // Right Slide-Out Detail Drawer (Animated)
+                Rectangle {
+                    width: 356px;
+                    height: parent.height;
+                    x: drawer-open ? (parent.width - self.width) : parent.width;
+                    opacity: drawer-open ? 1.0 : 0.0;
+                    background: Theme.bg-drawer;
+
+                    animate x { duration: Theme.dur-drawer; easing: cubic-bezier(0.16, 1.0, 0.3, 1.0); }
+                    animate opacity { duration: Theme.dur-fast; easing: ease-out; }
+
+                    Rectangle {
+                        x: 0px;
+                        width: 1px;
+                        height: parent.height;
+                        background: Theme.border;
+                    }
+
+                    // Absorb clicks inside drawer
+                    TouchArea {}
+
+                    VerticalLayout {
+                        padding: 16px;
+                        spacing: 14px;
+                        alignment: space-between;
+
+                        VerticalLayout {
+                            spacing: 14px;
+
+                            // Drawer Header
+                            HorizontalLayout {
+                                spacing: 10px;
+                                alignment: space-between;
+
+                                HorizontalLayout {
+                                    spacing: 10px;
+                                    horizontal-stretch: 1;
+                                    Rectangle {
+                                        width: 36px;
+                                        height: 36px;
+                                        border-radius: 8px;
+                                        background: selected-item.badge-color;
+                                        Text {
+                                            text: selected-item.badge-text;
+                                            color: #FFFFFF;
+                                            font-size: 12px;
+                                            font-weight: 700;
+                                            horizontal-alignment: center;
+                                            vertical-alignment: center;
+                                        }
+                                    }
+                                    VerticalLayout {
+                                        horizontal-stretch: 1;
+                                        alignment: center;
+                                        spacing: 2px;
+                                        Text {
+                                            text: selected-item.display-name;
+                                            color: Theme.text-primary;
+                                            font-size: 14px;
+                                            font-weight: 700;
+                                            overflow: elide;
+                                        }
+                                        Text {
+                                            text: selected-item.source-app;
+                                            color: Theme.text-secondary;
+                                            font-size: 11.5px;
+                                            overflow: elide;
+                                        }
+                                    }
+                                }
+
+                                ActionButton {
+                                    label: I18n.drawer-close;
+                                    clicked => {
+                                        drawer-open = false;
+                                        delete-armed = false;
+                                    }
+                                }
+                            }
+
+                            Rectangle { height: 1px; background: Theme.border-subtle; }
+
+                            // Key Metadata Rows
+                            VerticalLayout {
+                                spacing: 8px;
+
+                                HorizontalLayout {
+                                    alignment: space-between;
+                                    Text { text: I18n.detail-status; font-size: 12px; color: Theme.text-muted; vertical-alignment: center; }
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        Text {
+                                            text: selected-item.status-label;
+                                            font-size: 12px;
+                                            font-weight: 600;
+                                            color: selected-item.is-dead ? Theme.danger : Theme.text-primary;
+                                            vertical-alignment: center;
+                                        }
+                                        ToggleSwitch {
+                                            checked: selected-item.enabled;
+                                            disabled: !selected-item.can-toggle || selected-item.is-protected;
+                                            compact: true;
+                                            toggled => { root.item-toggled(selected-item.id); }
+                                        }
+                                    }
+                                }
+
+                                HorizontalLayout {
+                                    alignment: space-between;
+                                    Text { text: I18n.detail-scope; font-size: 12px; color: Theme.text-muted; }
+                                    Text { text: selected-item.scope-label; font-size: 12px; color: Theme.text-primary; }
+                                }
+
+                                HorizontalLayout {
+                                    alignment: space-between;
+                                    Text { text: I18n.detail-kind; font-size: 12px; color: Theme.text-muted; }
+                                    Text { text: selected-item.kind-label; font-size: 12px; color: Theme.text-primary; }
+                                }
+
+                                if selected-item.item-type-filter != "" : HorizontalLayout {
+                                    alignment: space-between;
+                                    spacing: 10px;
+                                    Text { text: I18n.detail-types; font-size: 12px; color: Theme.text-muted; }
+                                    Text {
+                                        text: selected-item.item-type-filter;
+                                        font-size: 11.5px;
+                                        color: Theme.text-secondary;
+                                        overflow: elide;
+                                    }
+                                }
+
+                                if selected-item.extended-shift-only : HorizontalLayout {
+                                    alignment: space-between;
+                                    Text { text: I18n.detail-shift; font-size: 12px; color: Theme.text-muted; }
+                                    Text { text: I18n.detail-yes; font-size: 12px; color: Theme.accent; font-weight: 600; }
+                                }
+                            }
+
+                            // Protection / Phase 4 Info Banner
+                            if selected-item.protection-reason != "" : Rectangle {
+                                border-radius: 8px;
+                                border-width: 1px;
+                                border-color: Theme.border;
+                                background: selected-item.is-protected ? Theme.warning-bg : Theme.bg-subtle;
+                                HorizontalLayout {
+                                    padding: 10px;
+                                    Text {
+                                        text: selected-item.protection-reason;
+                                        font-size: 11.5px;
+                                        color: selected-item.is-protected ? Theme.warning-fg : Theme.text-secondary;
+                                        wrap: word-wrap;
+                                    }
+                                }
+                            }
+
+                            if !selected-item.can-toggle && !selected-item.is-protected : Rectangle {
+                                border-radius: 8px;
+                                border-width: 1px;
+                                border-color: Theme.border;
+                                background: Theme.bg-subtle;
+                                HorizontalLayout {
+                                    padding: 10px;
+                                    Text {
+                                        text: I18n.phase4-note;
+                                        font-size: 11.5px;
+                                        color: Theme.text-secondary;
+                                        wrap: word-wrap;
+                                    }
+                                }
+                            }
+
+                            // Registry Path
+                            VerticalLayout {
+                                spacing: 5px;
+                                Text {
+                                    text: I18n.detail-reg-path;
+                                    font-size: 11.5px;
+                                    font-weight: 600;
+                                    color: Theme.text-muted;
+                                }
+                                Rectangle {
+                                    border-radius: 6px;
+                                    border-width: 1px;
+                                    border-color: Theme.border;
+                                    background: Theme.bg-subtle;
+                                    HorizontalLayout {
+                                        padding: 8px;
+                                        Text {
+                                            text: selected-item.registry-path;
+                                            font-size: 11px;
+                                            color: Theme.text-primary;
+                                            wrap: word-wrap;
+                                        }
+                                    }
+                                }
+                            }
+
+                            // Command / Target
+                            if selected-item.command-or-target != "" : VerticalLayout {
+                                spacing: 5px;
+                                Text {
+                                    text: I18n.detail-target;
+                                    font-size: 11.5px;
+                                    font-weight: 600;
+                                    color: Theme.text-muted;
+                                }
+                                Rectangle {
+                                    border-radius: 6px;
+                                    border-width: 1px;
+                                    border-color: Theme.border;
+                                    background: Theme.bg-subtle;
+                                    HorizontalLayout {
+                                        padding: 8px;
+                                        Text {
+                                            text: selected-item.command-or-target;
+                                            font-size: 11px;
+                                            color: Theme.text-secondary;
+                                            wrap: word-wrap;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // Drawer Action Buttons
+                        VerticalLayout {
+                            spacing: 8px;
+
+                            HorizontalLayout {
+                                spacing: 8px;
+                                ActionButton {
+                                    horizontal-stretch: 1;
+                                    label: I18n.btn-copy-path;
+                                    clicked => { root.copy-path-clicked(selected-item.registry-path); }
+                                }
+                                ActionButton {
+                                    horizontal-stretch: 1;
+                                    label: I18n.btn-open-regedit;
+                                    clicked => { root.open-regedit-clicked(selected-item.registry-path); }
+                                }
+                            }
+
+                            if selected-item.can-delete && !selected-item.is-protected : ActionButton {
+                                label: delete-armed ? I18n.btn-delete-confirm : I18n.btn-delete-arm;
+                                danger: true;
+                                clicked => {
+                                    if (!delete-armed) {
+                                        delete-armed = true;
+                                    } else {
+                                        delete-armed = false;
+                                        root.item-deleted(selected-item.id);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Bottom Floating Toast Notification
+                if toast-visible : Rectangle {
+                    x: (parent.width - self.width) / 2;
+                    y: parent.height - self.height - 16px;
+                    width: min(parent.width - 40px, 640px);
+                    height: 44px;
+                    border-radius: 9px;
+                    border-width: 1px;
+                    border-color: toast-is-error ? Theme.danger : Theme.accent;
+                    background: Theme.bg-card;
+
+                    HorizontalLayout {
+                        padding-left: 14px;
+                        padding-right: 10px;
+                        spacing: 10px;
+                        alignment: space-between;
+
+                        Text {
+                            text: toast-message;
+                            font-size: 12px;
+                            font-weight: 500;
+                            color: toast-is-error ? Theme.danger : Theme.text-primary;
+                            vertical-alignment: center;
+                            overflow: elide;
+                            horizontal-stretch: 1;
+                        }
+
+                        HorizontalLayout {
+                            spacing: 6px;
+                            if toast-show-restart : VerticalLayout {
+                                alignment: center;
+                                ActionButton {
+                                    label: I18n.restart-explorer-btn;
+                                    primary: true;
+                                    clicked => { root.restart-explorer-clicked(); }
+                                }
+                            }
+                            VerticalLayout {
+                                alignment: center;
+                                ActionButton {
+                                    label: "✕";
+                                    clicked => { root.dismiss-toast(); }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,73 @@
+export global I18n {
+    in-out property <bool> zh: true;
+
+    out property <string> app-title: "Fuck Right-Click Menu";
+    out property <string> admin-badge: zh ? "管理员" : "Admin";
+    out property <string> non-admin-badge: zh ? "普通权限" : "Standard";
+
+    // Sidebar categories
+    out property <string> nav-all: zh ? "全部菜单" : "All Items";
+    out property <string> nav-file: zh ? "文件右键" : "Files";
+    out property <string> nav-folder: zh ? "文件夹与背景" : "Folders & BG";
+    out property <string> nav-desktop: zh ? "桌面空白" : "Desktop";
+    out property <string> nav-win11: zh ? "Win11 新版扩展" : "Win11 Modern";
+    out property <string> nav-new: zh ? "新建菜单" : "New Menu";
+    out property <string> nav-sendto: zh ? "发送到" : "Send To";
+
+    // Top bar actions
+    out property <string> search-placeholder: zh ? "搜索菜单名、软件来源或注册表路径..." : "Search menu name, app source or registry path...";
+    out property <string> refresh-btn: zh ? "重新扫描" : "Rescan";
+    out property <string> win11-classic-label: zh ? "Win11 菜单：经典风格" : "Win11 Menu: Classic";
+    out property <string> win11-modern-label: zh ? "Win11 菜单：新版现代" : "Win11 Menu: Modern";
+    out property <string> theme-dark: zh ? "浅色" : "Light";
+    out property <string> theme-light: zh ? "深色" : "Dark";
+    out property <string> lang-switch: zh ? "EN" : "中文";
+
+    // Density switcher
+    out property <string> density-grid: zh ? "小卡片" : "Grid";
+    out property <string> density-cards: zh ? "单列" : "Cards";
+    out property <string> density-compact: zh ? "紧凑" : "List";
+
+    // Filter pills
+    out property <string> filter-all: zh ? "全部" : "All";
+    out property <string> filter-third-party: zh ? "第三方软件" : "Third-Party";
+    out property <string> filter-disabled: zh ? "已禁用" : "Disabled";
+    out property <string> filter-dead: zh ? "失效残余" : "Dead Entries";
+    out property <string> filter-protected: zh ? "系统保护" : "Protected";
+
+    // Snapshot sidebar footer
+    out property <string> snapshot-title: zh ? "自动快照保护" : "Snapshot Shield";
+    out property <string> snapshot-unit: zh ? "份" : "saved";
+    out property <string> undo-latest-btn: zh ? "一键撤销上次改动" : "Undo Last Change";
+    out property <string> open-backups-btn: zh ? "打开备份目录" : "Open Backups";
+
+    // Dead cleaner & Explorer restart
+    out property <string> clean-dead-prefix: zh ? "清理失效残余" : "Clean Dead";
+    out property <string> restart-explorer-btn: zh ? "重启资源管理器" : "Restart Explorer";
+    out property <string> empty-list-title: zh ? "当前筛选条件下没有匹配的右键菜单项" : "No context menu items match this filter";
+    out property <string> empty-list-hint: zh ? "尝试切换分类、清空搜索词或点击「重新扫描」" : "Try another category, clear the search query, or rescan";
+
+    // Compact table header
+    out property <string> col-name: zh ? "菜单名称 / 软件来源" : "Menu Item / Source";
+    out property <string> col-scope: zh ? "生效位置" : "Scope";
+    out property <string> col-type: zh ? "机制" : "Type";
+    out property <string> col-status: zh ? "启用" : "Active";
+
+    // Detail drawer
+    out property <string> drawer-close: zh ? "关闭" : "Close";
+    out property <string> detail-status: zh ? "当前状态" : "Status";
+    out property <string> detail-scope: zh ? "生效位置" : "Scope";
+    out property <string> detail-kind: zh ? "实现机制" : "Mechanism";
+    out property <string> detail-types: zh ? "匹配文件类型" : "File Types";
+    out property <string> detail-shift: zh ? "仅按住 Shift 显示" : "Shift-Only Extended";
+    out property <string> detail-yes: zh ? "是" : "Yes";
+    out property <string> detail-no: zh ? "否" : "No";
+    out property <string> detail-reg-path: zh ? "注册表 / 文件路径" : "Registry / File Path";
+    out property <string> detail-target: zh ? "命令 / 目标文件" : "Command / Target";
+    out property <string> btn-copy-path: zh ? "复制路径" : "Copy Path";
+    out property <string> btn-open-regedit: zh ? "在注册表编辑器中定位" : "Open in Regedit";
+    out property <string> btn-delete-arm: zh ? "备份并物理删除" : "Backup & Delete";
+    out property <string> btn-delete-confirm: zh ? "再次点击确认删除（已保护备份）" : "Click Again to Confirm Delete";
+    out property <string> phase4-note: zh ? "「新建」与「发送到」专项修改将在阶段 4 开放" : "New / SendTo editing arrives in Phase 4";
+    out property <string> items-unit: zh ? "项" : "items";
+}

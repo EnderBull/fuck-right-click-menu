@@ -1,414 +1,678 @@
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
+mod ui_state;
+
 use frcm_core::{
-    resolve_portable_data_dir, ContextMenuScanner, FileSnapshotStore, MenuEntry, MenuScope,
-    MutationEngine, ProtectionLevel, SnapshotStore,
+    resolve_portable_data_dir, AppConfig, ContextMenuScanner, DensityMode, FileSnapshotStore,
+    LanguagePreference, MenuEntry, MenuKind, MutationEngine, ProtectionLevel, ScanReport,
+    SnapshotStore, ThemePreference,
 };
 use frcm_win_backend::{
-    notify_shell_assoc_changed, restart_explorer, WinRegistryStore, WinRegistryView, WinSystemEnv,
+    copy_text_to_clipboard, detect_windows_dark_theme, detect_windows_prefers_chinese,
+    detect_windows_reduced_motion, is_process_elevated, notify_shell_assoc_changed,
+    open_folder_in_explorer, open_in_regedit, restart_explorer, WinRegistryStore, WinRegistryView,
+    WinSystemEnv,
 };
+use slint::{Color, ComponentHandle, ModelRc, SharedString, VecModel};
+use std::cell::RefCell;
 use std::path::PathBuf;
+use std::rc::Rc;
+use ui_state::{
+    badge_initials, badge_rgb, filter_entries, kind_label, scope_label, status_label, NavCategory,
+    QuickFilter,
+};
 
-fn main() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    if args.is_empty() || args[0].starts_with('-') {
-        run_scan(&args);
-        return;
-    }
+slint::include_modules!();
 
-    match args[0].as_str() {
-        "scan" => run_scan(&args[1..]),
-        "disable" => run_toggle(&args[1..], false),
-        "enable" => run_toggle(&args[1..], true),
-        "delete" => run_delete(&args[1..]),
-        "clean-dead" => run_clean_dead(&args[1..]),
-        "win11-style" => run_win11_style(&args[1..]),
-        "snapshots" => run_snapshots(),
-        "rollback" => run_rollback(&args[1..]),
-        "refresh-shell" => run_refresh_shell(&args[1..]),
-        "help" | "-h" | "--help" => print_usage(),
-        other => {
-            eprintln!("未知子命令: {other}");
-            print_usage();
-            std::process::exit(2);
+struct Controller {
+    data_dir: PathBuf,
+    backups_dir: PathBuf,
+    config: AppConfig,
+    report: ScanReport,
+    nav: NavCategory,
+    filter: QuickFilter,
+    query: String,
+    grid_cols: usize,
+    zh: bool,
+    dark_mode: bool,
+    selected_id: String,
+}
+
+impl Controller {
+    fn new() -> Self {
+        let exe_dir = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(PathBuf::from))
+            .unwrap_or_else(|| PathBuf::from("."));
+        let local_appdata = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+        let resolved = resolve_portable_data_dir(&exe_dir, local_appdata.as_deref());
+        let data_dir = resolved.data_dir;
+        let backups_dir = data_dir.join("backups");
+
+        let config = AppConfig::load_or_default(&data_dir);
+        let dark_mode = match config.theme {
+            ThemePreference::System => detect_windows_dark_theme(),
+            ThemePreference::Light => false,
+            ThemePreference::Dark => true,
+        };
+        let zh = match config.language {
+            LanguagePreference::Auto => detect_windows_prefers_chinese(),
+            LanguagePreference::ZhCn => true,
+            LanguagePreference::EnUs => false,
+        };
+
+        let reg = WinRegistryView::new();
+        let env = WinSystemEnv::new();
+        let report = ContextMenuScanner::new(&reg, &env).scan_all();
+
+        Self {
+            data_dir,
+            backups_dir,
+            config,
+            report,
+            nav: NavCategory::All,
+            filter: QuickFilter::All,
+            query: String::new(),
+            grid_cols: 3,
+            zh,
+            dark_mode,
+            selected_id: String::new(),
         }
     }
+
+    fn rescan(&mut self) {
+        let reg = WinRegistryView::new();
+        let env = WinSystemEnv::new();
+        self.report = ContextMenuScanner::new(&reg, &env).scan_all();
+    }
+
+    fn snapshot_stats(&self) -> (i32, bool) {
+        let store = FileSnapshotStore::new(self.backups_dir.clone());
+        match store.list() {
+            Ok(list) => {
+                let total = list.len() as i32;
+                let has_undoable = list.iter().any(|r| !r.rolled_back);
+                (total, has_undoable)
+            }
+            Err(_) => (0, false),
+        }
+    }
+
+    fn to_item_data(&self, entry: &MenuEntry) -> MenuItemData {
+        let (r, g, b) = badge_rgb(entry);
+        let can_toggle = matches!(
+            entry.kind,
+            MenuKind::ClassicShell | MenuKind::ClassicCom | MenuKind::Win11ModernCom
+        );
+        let can_delete = matches!(entry.kind, MenuKind::ClassicShell | MenuKind::ClassicCom);
+        let command_or_target = entry
+            .command
+            .clone()
+            .or_else(|| entry.target_path.clone())
+            .or_else(|| entry.clsid.clone())
+            .unwrap_or_default();
+
+        MenuItemData {
+            id: SharedString::from(entry.id.as_str()),
+            display_name: SharedString::from(entry.display_name.as_str()),
+            source_app: SharedString::from(entry.source_app.as_str()),
+            scope_label: SharedString::from(scope_label(entry.scope, self.zh)),
+            kind_label: SharedString::from(kind_label(entry.kind, entry.is_dead_entry, self.zh)),
+            status_label: SharedString::from(status_label(
+                entry.status,
+                entry.protection,
+                self.zh,
+            )),
+            enabled: entry.status.is_enabled(),
+            is_dead: entry.is_dead_entry,
+            is_protected: entry.protection == ProtectionLevel::SystemCritical,
+            protection_reason: SharedString::from(
+                entry.protection_reason.as_deref().unwrap_or(""),
+            ),
+            registry_path: SharedString::from(entry.registry_path.as_str()),
+            command_or_target: SharedString::from(command_or_target.as_str()),
+            item_type_filter: SharedString::from(entry.item_type_filter.as_deref().unwrap_or("")),
+            badge_text: SharedString::from(badge_initials(entry)),
+            badge_color: Color::from_rgb_u8(r, g, b),
+            can_toggle,
+            can_delete,
+            extended_shift_only: entry.extended_shift_only,
+        }
+    }
+
+    fn sync_ui(&self, ui: &AppWindow) {
+        ui.global::<Theme>().set_dark_mode(self.dark_mode);
+        ui.global::<I18n>().set_zh(self.zh);
+
+        ui.set_win11_classic_enabled(self.report.summary.win11_classic_menu_enabled);
+        ui.set_density_mode(self.config.density.as_index());
+        ui.set_active_section_title(SharedString::from(self.nav.title(self.zh)));
+
+        // Nav category counts
+        let entries = &self.report.entries;
+        ui.set_count_all(entries.len() as i32);
+        ui.set_count_file(
+            entries
+                .iter()
+                .filter(|e| NavCategory::File.matches(e.scope))
+                .count() as i32,
+        );
+        ui.set_count_folder(
+            entries
+                .iter()
+                .filter(|e| NavCategory::FolderAndBg.matches(e.scope))
+                .count() as i32,
+        );
+        ui.set_count_desktop(
+            entries
+                .iter()
+                .filter(|e| NavCategory::Desktop.matches(e.scope))
+                .count() as i32,
+        );
+        ui.set_count_win11(
+            entries
+                .iter()
+                .filter(|e| NavCategory::Win11Modern.matches(e.scope))
+                .count() as i32,
+        );
+        ui.set_count_new(
+            entries
+                .iter()
+                .filter(|e| NavCategory::ShellNew.matches(e.scope))
+                .count() as i32,
+        );
+        ui.set_count_sendto(
+            entries
+                .iter()
+                .filter(|e| NavCategory::SendTo.matches(e.scope))
+                .count() as i32,
+        );
+
+        let dead_count = entries
+            .iter()
+            .filter(|e| {
+                e.is_dead_entry
+                    && e.protection != ProtectionLevel::SystemCritical
+                    && matches!(e.kind, MenuKind::ClassicShell | MenuKind::ClassicCom)
+            })
+            .count() as i32;
+        ui.set_dead_count(dead_count);
+
+        let (snap_count, has_undoable) = self.snapshot_stats();
+        ui.set_snapshot_count(snap_count);
+        ui.set_has_undoable_snapshot(has_undoable);
+
+        // Filtered items
+        let filtered = filter_entries(entries, self.nav, self.filter, &self.query);
+        let ui_items: Vec<MenuItemData> = filtered.iter().map(|e| self.to_item_data(e)).collect();
+        ui.set_filtered_count(ui_items.len() as i32);
+
+        // Pack into responsive 2-column or 3-column GridRowData
+        let cols = self.grid_cols.clamp(2, 3);
+        let mut rows = Vec::with_capacity(ui_items.len().div_ceil(cols));
+        for chunk in ui_items.chunks(cols) {
+            let c0 = chunk[0].clone();
+            let (has_c1, c1) = if let Some(item) = chunk.get(1) {
+                (true, item.clone())
+            } else {
+                (false, MenuItemData::default())
+            };
+            let (has_c2, c2) = if let Some(item) = chunk.get(2) {
+                (true, item.clone())
+            } else {
+                (false, MenuItemData::default())
+            };
+            rows.push(GridRowData {
+                cols: cols as i32,
+                c0,
+                has_c1,
+                c1,
+                has_c2,
+                c2,
+            });
+        }
+
+        ui.set_flat_items(ModelRc::new(VecModel::from(ui_items)));
+        ui.set_grid_rows(ModelRc::new(VecModel::from(rows)));
+
+        // Refresh selected drawer item if still present
+        if !self.selected_id.is_empty() {
+            if let Some(entry) = entries.iter().find(|e| e.id == self.selected_id) {
+                ui.set_selected_item(self.to_item_data(entry));
+            } else {
+                ui.set_drawer_open(false);
+            }
+        }
+    }
+
+    fn show_toast(&self, ui: &AppWindow, msg: String, is_error: bool, show_restart: bool) {
+        ui.set_toast_message(SharedString::from(msg));
+        ui.set_toast_is_error(is_error);
+        ui.set_toast_show_restart(show_restart);
+        ui.set_toast_visible(true);
+    }
+
+    fn save_config(&self) {
+        let _ = self.config.save(&self.data_dir);
+    }
 }
 
-fn open_snapshot_store() -> (FileSnapshotStore, PathBuf, bool) {
-    let exe_dir = std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(PathBuf::from))
-        .unwrap_or_else(|| PathBuf::from("."));
-    let local_appdata = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
-    let resolved = resolve_portable_data_dir(&exe_dir, local_appdata.as_deref());
-    let backups_dir = resolved.data_dir.join("backups");
-    let store = FileSnapshotStore::new(backups_dir.clone());
-    (store, backups_dir, resolved.is_portable)
-}
+fn main() {
+    let ui = AppWindow::new().expect("Failed to initialize Slint UI window");
+    ui.global::<Theme>()
+        .set_reduced_motion(detect_windows_reduced_motion());
+    ui.set_is_admin(is_process_elevated());
 
-fn run_scan(args: &[String]) {
-    let mut json_output = false;
-    let mut dead_only = false;
-    let mut third_party_only = false;
-    let mut show_id = false;
-    let mut scope_filter: Option<MenuScope> = None;
-    let mut limit: usize = 30;
+    let ctrl = Rc::new(RefCell::new(Controller::new()));
+    ctrl.borrow().sync_ui(&ui);
 
-    let mut idx = 0;
-    while idx < args.len() {
-        match args[idx].as_str() {
-            "--summary" => {}
-            "--json" => json_output = true,
-            "--dead-only" => dead_only = true,
-            "--third-party-only" => third_party_only = true,
-            "--show-id" => show_id = true,
-            "--scope" => {
-                idx += 1;
-                if let Some(val) = args.get(idx) {
-                    scope_filter = parse_scope(val);
-                    if scope_filter.is_none() {
-                        eprintln!("未知 scope 参数: {val}");
-                        print_usage();
-                        std::process::exit(2);
+    // Navigation & Filter & Search & Density
+    {
+        let ctrl = Rc::clone(&ctrl);
+        let ui_weak = ui.as_weak();
+        ui.on_nav_changed(move |idx| {
+            let mut c = ctrl.borrow_mut();
+            c.nav = NavCategory::from_index(idx);
+            if let Some(ui) = ui_weak.upgrade() {
+                c.sync_ui(&ui);
+            }
+        });
+    }
+
+    {
+        let ctrl = Rc::clone(&ctrl);
+        let ui_weak = ui.as_weak();
+        ui.on_filter_changed(move |idx| {
+            let mut c = ctrl.borrow_mut();
+            c.filter = QuickFilter::from_index(idx);
+            if let Some(ui) = ui_weak.upgrade() {
+                c.sync_ui(&ui);
+            }
+        });
+    }
+
+    {
+        let ctrl = Rc::clone(&ctrl);
+        let ui_weak = ui.as_weak();
+        ui.on_search_changed(move |text| {
+            let mut c = ctrl.borrow_mut();
+            c.query = text.to_string();
+            if let Some(ui) = ui_weak.upgrade() {
+                c.sync_ui(&ui);
+            }
+        });
+    }
+
+    {
+        let ctrl = Rc::clone(&ctrl);
+        let ui_weak = ui.as_weak();
+        ui.on_density_changed(move |mode| {
+            let mut c = ctrl.borrow_mut();
+            c.config.density = DensityMode::from_index(mode);
+            c.save_config();
+            if let Some(ui) = ui_weak.upgrade() {
+                c.sync_ui(&ui);
+            }
+        });
+    }
+
+    {
+        let ctrl = Rc::clone(&ctrl);
+        let ui_weak = ui.as_weak();
+        ui.on_grid_columns_changed(move |cols| {
+            let mut c = ctrl.borrow_mut();
+            c.grid_cols = cols.clamp(2, 3) as usize;
+            if let Some(ui) = ui_weak.upgrade() {
+                c.sync_ui(&ui);
+            }
+        });
+    }
+
+    // Selection & Drawer
+    {
+        let ctrl = Rc::clone(&ctrl);
+        let ui_weak = ui.as_weak();
+        ui.on_item_selected(move |id| {
+            let mut c = ctrl.borrow_mut();
+            c.selected_id = id.to_string();
+            if let Some(ui) = ui_weak.upgrade() {
+                if let Some(entry) = c.report.entries.iter().find(|e| e.id == c.selected_id) {
+                    ui.set_selected_id(id);
+                    ui.set_selected_item(c.to_item_data(entry));
+                    ui.set_delete_armed(false);
+                    ui.set_drawer_open(true);
+                }
+            }
+        });
+    }
+
+    // Toggle Enable / Disable
+    {
+        let ctrl = Rc::clone(&ctrl);
+        let ui_weak = ui.as_weak();
+        ui.on_item_toggled(move |id| {
+            let mut c = ctrl.borrow_mut();
+            let Some(entry) = c
+                .report
+                .entries
+                .iter()
+                .find(|e| e.id == id.as_str())
+                .cloned()
+            else {
+                return;
+            };
+
+            let mut store = WinRegistryStore::new();
+            let mut snaps = FileSnapshotStore::new(c.backups_dir.clone());
+            let mut engine = MutationEngine::new(&mut store, &mut snaps);
+            let res = if entry.status.is_enabled() {
+                engine.disable_entry(&entry)
+            } else {
+                engine.enable_entry(&entry)
+            };
+
+            if let Some(ui) = ui_weak.upgrade() {
+                match res {
+                    Ok(out) => {
+                        notify_shell_assoc_changed();
+                        c.rescan();
+                        c.sync_ui(&ui);
+                        let msg = if c.zh {
+                            format!("已自动备份并{}（快照 {}）", out.action, out.snapshot_id)
+                        } else {
+                            format!("Saved snapshot {} — updated {}", out.snapshot_id, entry.display_name)
+                        };
+                        c.show_toast(&ui, msg, false, out.requires_explorer_restart);
+                    }
+                    Err(err) => {
+                        c.show_toast(&ui, err.to_string(), true, false);
                     }
                 }
             }
-            "--limit" => {
-                idx += 1;
-                if let Some(val) = args.get(idx) {
-                    limit = val.parse().unwrap_or(30);
+        });
+    }
+
+    // Delete single entry (after 2-step confirmation)
+    {
+        let ctrl = Rc::clone(&ctrl);
+        let ui_weak = ui.as_weak();
+        ui.on_item_deleted(move |id| {
+            let mut c = ctrl.borrow_mut();
+            let Some(entry) = c
+                .report
+                .entries
+                .iter()
+                .find(|e| e.id == id.as_str())
+                .cloned()
+            else {
+                return;
+            };
+
+            let mut store = WinRegistryStore::new();
+            let mut snaps = FileSnapshotStore::new(c.backups_dir.clone());
+            let res = MutationEngine::new(&mut store, &mut snaps).delete_entry(&entry);
+
+            if let Some(ui) = ui_weak.upgrade() {
+                match res {
+                    Ok(out) => {
+                        notify_shell_assoc_changed();
+                        c.selected_id.clear();
+                        ui.set_drawer_open(false);
+                        c.rescan();
+                        c.sync_ui(&ui);
+                        let msg = if c.zh {
+                            format!("已备份 .reg 并删除（可一键撤销，快照 {}）", out.snapshot_id)
+                        } else {
+                            format!("Backed up .reg & deleted (snapshot {})", out.snapshot_id)
+                        };
+                        c.show_toast(&ui, msg, false, out.requires_explorer_restart);
+                    }
+                    Err(err) => {
+                        c.show_toast(&ui, err.to_string(), true, false);
+                    }
                 }
             }
-            "-h" | "--help" => {
-                print_usage();
-                return;
+        });
+    }
+
+    // Batch Clean Dead Entries
+    {
+        let ctrl = Rc::clone(&ctrl);
+        let ui_weak = ui.as_weak();
+        ui.on_clean_dead_clicked(move || {
+            let mut c = ctrl.borrow_mut();
+            let entries = c.report.entries.clone();
+            let mut store = WinRegistryStore::new();
+            let mut snaps = FileSnapshotStore::new(c.backups_dir.clone());
+            let res = MutationEngine::new(&mut store, &mut snaps).clean_dead_entries(&entries);
+
+            if let Some(ui) = ui_weak.upgrade() {
+                match res {
+                    Ok(out) => {
+                        notify_shell_assoc_changed();
+                        c.rescan();
+                        c.sync_ui(&ui);
+                        let msg = if c.zh {
+                            format!(
+                                "已备份并清理 {} 个失效残余（快照 {}）",
+                                out.affected_count, out.snapshot_id
+                            )
+                        } else {
+                            format!(
+                                "Cleaned {} dead entries (snapshot {})",
+                                out.affected_count, out.snapshot_id
+                            )
+                        };
+                        c.show_toast(&ui, msg, false, out.requires_explorer_restart);
+                    }
+                    Err(err) => c.show_toast(&ui, err.to_string(), true, false),
+                }
             }
-            other => {
-                eprintln!("未知参数: {other}");
-                print_usage();
-                std::process::exit(2);
+        });
+    }
+
+    // Win11 Classic / Modern Style Switch
+    {
+        let ctrl = Rc::clone(&ctrl);
+        let ui_weak = ui.as_weak();
+        ui.on_toggle_win11_style(move || {
+            let mut c = ctrl.borrow_mut();
+            let target_classic = !c.report.summary.win11_classic_menu_enabled;
+            let mut store = WinRegistryStore::new();
+            let mut snaps = FileSnapshotStore::new(c.backups_dir.clone());
+            let res = MutationEngine::new(&mut store, &mut snaps)
+                .set_win11_classic_menu(target_classic);
+
+            if let Some(ui) = ui_weak.upgrade() {
+                match res {
+                    Ok(out) => {
+                        c.rescan();
+                        c.sync_ui(&ui);
+                        let msg = if c.zh {
+                            format!("{} — 请点击右侧按钮重启资源管理器生效", out.action)
+                        } else {
+                            format!("Switched Win11 menu style (snapshot {}) — restart Explorer to apply", out.snapshot_id)
+                        };
+                        c.show_toast(&ui, msg, false, true);
+                    }
+                    Err(err) => c.show_toast(&ui, err.to_string(), true, false),
+                }
             }
-        }
-        idx += 1;
+        });
     }
 
-    let reg = WinRegistryView::new();
-    let env = WinSystemEnv::new();
-    let report = ContextMenuScanner::new(&reg, &env).scan_all();
+    // Undo Latest Snapshot
+    {
+        let ctrl = Rc::clone(&ctrl);
+        let ui_weak = ui.as_weak();
+        ui.on_undo_latest_clicked(move || {
+            let mut c = ctrl.borrow_mut();
+            let mut store = WinRegistryStore::new();
+            let mut snaps = FileSnapshotStore::new(c.backups_dir.clone());
+            let res = MutationEngine::new(&mut store, &mut snaps).rollback_latest();
 
-    if json_output {
-        match serde_json::to_string_pretty(&report) {
-            Ok(text) => println!("{text}"),
-            Err(err) => {
-                eprintln!("JSON 序列化失败: {err}");
-                std::process::exit(1);
+            if let Some(ui) = ui_weak.upgrade() {
+                match res {
+                    Ok(rec) => {
+                        notify_shell_assoc_changed();
+                        c.rescan();
+                        c.sync_ui(&ui);
+                        let msg = if c.zh {
+                            format!("已一键撤销：{}（{}）", rec.action, rec.id)
+                        } else {
+                            format!("Rolled back snapshot {}", rec.id)
+                        };
+                        c.show_toast(&ui, msg, false, true);
+                    }
+                    Err(err) => c.show_toast(&ui, err.to_string(), true, false),
+                }
             }
-        }
-        return;
+        });
     }
 
-    let s = &report.summary;
-    println!("=== Fuck Right-Click Menu (只读扫描报告) ===");
-    println!(
-        "总计: {} 项 | 已启用: {} | 已禁用: {} | 失效残余: {}",
-        s.total, s.enabled, s.disabled, s.dead_entries
-    );
-    println!(
-        "保护分类: 系统核心(锁定) {} | 系统可选 {} | 第三方 {}",
-        s.system_critical, s.system_optional, s.third_party
-    );
-    println!(
-        "Shell Extensions\\Blocked 屏蔽数: {} | Win11 经典菜单覆盖: {}",
-        s.blocked_clsid_count,
-        if s.win11_classic_menu_enabled {
-            "已启用(经典)"
-        } else {
-            "默认(Win11 新版现代)"
-        }
-    );
-    println!("\n按生效位置统计:");
-    for (scope_key, count) in &s.by_scope {
-        println!("  - {:<14} : {}", scope_key, count);
-    }
-
-    let filtered: Vec<_> = report
-        .entries
-        .iter()
-        .filter(|e| scope_filter.is_none_or(|sc| e.scope == sc))
-        .filter(|e| !dead_only || e.is_dead_entry)
-        .filter(|e| !third_party_only || e.protection == ProtectionLevel::ThirdParty)
-        .collect();
-
-    println!(
-        "\n匹配条目 {} 项（最多展示 {} 项，可加 --limit / --scope / --show-id）:",
-        filtered.len(),
-        limit
-    );
-    for entry in filtered.into_iter().take(limit) {
-        let dead_tag = if entry.is_dead_entry { " [失效]" } else { "" };
-        let filter_tag = match (&entry.scope, &entry.item_type_filter) {
-            (MenuScope::Win11Modern, Some(f)) => format!(" ({f})"),
-            _ => String::new(),
-        };
-        if show_id {
-            println!(
-                "  [{}] [{}][{}] {} — {}{}{}",
-                entry.id,
-                entry.protection.as_str(),
-                entry.status.as_str(),
-                entry.display_name,
-                entry.source_app,
-                filter_tag,
-                dead_tag
-            );
-        } else {
-            println!(
-                "  [{:<12}][{:<15}][{:<16}] {} — 来源: {}{}{}",
-                entry.scope.as_str(),
-                entry.protection.as_str(),
-                entry.status.as_str(),
-                entry.display_name,
-                entry.source_app,
-                filter_tag,
-                dead_tag
-            );
-        }
-    }
-}
-
-fn find_entry_by_id(id: &str) -> MenuEntry {
-    let reg = WinRegistryView::new();
-    let env = WinSystemEnv::new();
-    let report = ContextMenuScanner::new(&reg, &env).scan_all();
-    match report.entries.into_iter().find(|e| e.id == id) {
-        Some(e) => e,
-        None => {
-            eprintln!("未找到条目 ID: {id}（可先运行 `frcm scan --show-id` 查看准确 ID）");
-            std::process::exit(1);
-        }
-    }
-}
-
-fn run_toggle(args: &[String], enable: bool) {
-    let Some(id) = args.first() else {
-        eprintln!("请提供条目 ID，例如: frcm {} <entry_id>", if enable { "enable" } else { "disable" });
-        std::process::exit(2);
-    };
-    let entry = find_entry_by_id(id);
-    let mut store = WinRegistryStore::new();
-    let (mut snaps, backups_dir, _) = open_snapshot_store();
-    let mut engine = MutationEngine::new(&mut store, &mut snaps);
-
-    let res = if enable {
-        engine.enable_entry(&entry)
-    } else {
-        engine.disable_entry(&entry)
-    };
-
-    match res {
-        Ok(outcome) => {
-            notify_shell_assoc_changed();
-            println!("操作成功: {}", outcome.action);
-            println!(
-                "自动快照 ID: {}（备份目录: {}）",
-                outcome.snapshot_id,
-                backups_dir.display()
-            );
-            if outcome.requires_explorer_restart {
-                println!(
-                    "提示: COM/Win11 现代扩展变更可能需要重启资源管理器生效，可执行 `frcm refresh-shell --restart-explorer`。"
-                );
+    // Open Backups Folder
+    {
+        let ctrl = Rc::clone(&ctrl);
+        let ui_weak = ui.as_weak();
+        ui.on_open_backups_clicked(move || {
+            let c = ctrl.borrow();
+            if let Err(err) = open_folder_in_explorer(&c.backups_dir) {
+                if let Some(ui) = ui_weak.upgrade() {
+                    c.show_toast(&ui, err.to_string(), true, false);
+                }
             }
-        }
-        Err(err) => {
-            eprintln!("操作已中止: {err}");
-            std::process::exit(1);
-        }
+        });
     }
-}
 
-fn run_delete(args: &[String]) {
-    let Some(id) = args.first() else {
-        eprintln!("请提供条目 ID，并附带 `--yes` 二次确认，例如: frcm delete <entry_id> --yes");
-        std::process::exit(2);
-    };
-    if !args.iter().any(|a| a == "--yes") {
-        eprintln!("物理删除需要显式二次确认：请添加 `--yes` 参数（执行前会自动保存 JSON + .reg 快照）。");
-        std::process::exit(2);
-    }
-    let entry = find_entry_by_id(id);
-    let mut store = WinRegistryStore::new();
-    let (mut snaps, backups_dir, _) = open_snapshot_store();
-    let mut engine = MutationEngine::new(&mut store, &mut snaps);
-
-    match engine.delete_entry(&entry) {
-        Ok(outcome) => {
-            notify_shell_assoc_changed();
-            println!("已备份并删除: {}", outcome.action);
-            println!(
-                "快照 ID: {}（还原命令: `frcm rollback {}`，.reg 备份位于 {}）",
-                outcome.snapshot_id,
-                outcome.snapshot_id,
-                backups_dir.display()
-            );
-        }
-        Err(err) => {
-            eprintln!("删除已中止: {err}");
-            std::process::exit(1);
-        }
-    }
-}
-
-fn run_clean_dead(args: &[String]) {
-    if !args.iter().any(|a| a == "--yes") {
-        eprintln!("批量清理失效残余需要显式确认：请添加 `--yes` 参数（清理前会自动生成可一键还原快照）。");
-        std::process::exit(2);
-    }
-    let reg = WinRegistryView::new();
-    let env = WinSystemEnv::new();
-    let report = ContextMenuScanner::new(&reg, &env).scan_all();
-
-    let mut store = WinRegistryStore::new();
-    let (mut snaps, backups_dir, _) = open_snapshot_store();
-    let mut engine = MutationEngine::new(&mut store, &mut snaps);
-    match engine.clean_dead_entries(&report.entries) {
-        Ok(outcome) => {
-            notify_shell_assoc_changed();
-            println!("清理完成: {}", outcome.action);
-            println!(
-                "快照 ID: {}（备份目录: {}）",
-                outcome.snapshot_id,
-                backups_dir.display()
-            );
-        }
-        Err(err) => {
-            eprintln!("未执行清理: {err}");
-            std::process::exit(1);
-        }
-    }
-}
-
-fn run_win11_style(args: &[String]) {
-    let enable_classic = match args.first().map(String::as_str) {
-        Some("classic") => true,
-        Some("modern") => false,
-        _ => {
-            eprintln!("用法: frcm win11-style <classic|modern>");
-            std::process::exit(2);
-        }
-    };
-
-    let mut store = WinRegistryStore::new();
-    let (mut snaps, backups_dir, _) = open_snapshot_store();
-    let mut engine = MutationEngine::new(&mut store, &mut snaps);
-    match engine.set_win11_classic_menu(enable_classic) {
-        Ok(outcome) => {
-            println!("切换成功: {}", outcome.action);
-            println!(
-                "自动快照 ID: {}（备份目录: {}）",
-                outcome.snapshot_id,
-                backups_dir.display()
-            );
-            println!(
-                "提示: 需重启资源管理器生效，可执行 `frcm refresh-shell --restart-explorer`。"
-            );
-        }
-        Err(err) => {
-            eprintln!("切换失败: {err}");
-            std::process::exit(1);
-        }
-    }
-}
-
-fn run_snapshots() {
-    let (snaps, backups_dir, is_portable) = open_snapshot_store();
-    println!(
-        "快照备份目录 ({}): {}",
-        if is_portable { "绿色便携" } else { "本地降级" },
-        backups_dir.display()
-    );
-    match snaps.list() {
-        Ok(list) if list.is_empty() => println!("暂无快照记录。"),
-        Ok(list) => {
-            for rec in list {
-                let state = if rec.rolled_back { "已回滚" } else { "可回滚" };
-                println!(
-                    "  [{}] [{}] {} ({} 项操作, reg={})",
-                    rec.id,
-                    state,
-                    rec.action,
-                    rec.operations.len(),
-                    rec.reg_backup_file.as_deref().unwrap_or("-")
-                );
+    // Rescan
+    {
+        let ctrl = Rc::clone(&ctrl);
+        let ui_weak = ui.as_weak();
+        ui.on_rescan_clicked(move || {
+            let mut c = ctrl.borrow_mut();
+            c.rescan();
+            if let Some(ui) = ui_weak.upgrade() {
+                c.sync_ui(&ui);
+                let msg = if c.zh {
+                    format!("重新扫描完成，共发现 {} 个右键菜单项", c.report.summary.total)
+                } else {
+                    format!("Rescan complete: {} entries found", c.report.summary.total)
+                };
+                c.show_toast(&ui, msg, false, false);
             }
-        }
-        Err(err) => {
-            eprintln!("读取快照列表失败: {err}");
-            std::process::exit(1);
-        }
+        });
     }
-}
 
-fn run_rollback(args: &[String]) {
-    let mut store = WinRegistryStore::new();
-    let (mut snaps, _, _) = open_snapshot_store();
-    let mut engine = MutationEngine::new(&mut store, &mut snaps);
-
-    let res = match args.first() {
-        Some(id) => engine.rollback_snapshot(id),
-        None => engine.rollback_latest(),
-    };
-    match res {
-        Ok(rec) => {
-            notify_shell_assoc_changed();
-            println!("已回滚快照 [{}]: {}", rec.id, rec.action);
-            println!("提示: 如涉及 COM/Win11 现代扩展或菜单风格切换，可执行 `frcm refresh-shell --restart-explorer` 立即生效。");
-        }
-        Err(err) => {
-            eprintln!("回滚失败: {err}");
-            std::process::exit(1);
-        }
-    }
-}
-
-fn run_refresh_shell(args: &[String]) {
-    notify_shell_assoc_changed();
-    if args.iter().any(|a| a == "--restart-explorer") {
-        match restart_explorer() {
-            Ok(()) => println!("已广播 Shell 刷新通知并安全重启 explorer.exe。"),
-            Err(err) => {
-                eprintln!("重启 explorer.exe 失败: {err}");
-                std::process::exit(1);
+    // Restart Explorer
+    {
+        let ctrl = Rc::clone(&ctrl);
+        let ui_weak = ui.as_weak();
+        ui.on_restart_explorer_clicked(move || {
+            let c = ctrl.borrow();
+            if let Some(ui) = ui_weak.upgrade() {
+                match restart_explorer() {
+                    Ok(()) => {
+                        let msg = if c.zh {
+                            "已安全重启资源管理器，最新右键菜单设置已生效".to_string()
+                        } else {
+                            "Explorer restarted — context menu changes are now active".to_string()
+                        };
+                        c.show_toast(&ui, msg, false, false);
+                    }
+                    Err(err) => c.show_toast(&ui, err.to_string(), true, false),
+                }
             }
-        }
-    } else {
-        println!("已发送轻量 Shell 刷新通知 (SHCNE_ASSOCCHANGED)。如需彻底生效请加 `--restart-explorer`。");
+        });
     }
-}
 
-fn parse_scope(raw: &str) -> Option<MenuScope> {
-    match raw.to_ascii_lowercase().as_str() {
-        "file" | "*" => Some(MenuScope::AllFiles),
-        "directory" | "dir" => Some(MenuScope::Directory),
-        "directory_bg" | "bg" => Some(MenuScope::DirectoryBackground),
-        "folder" => Some(MenuScope::Folder),
-        "drive" => Some(MenuScope::Drive),
-        "desktop_bg" | "desktop" => Some(MenuScope::DesktopBackground),
-        "win11" | "win11_modern" | "modern" => Some(MenuScope::Win11Modern),
-        "new" | "shell_new" => Some(MenuScope::ShellNew),
-        "sendto" | "send_to" => Some(MenuScope::SendTo),
-        _ => None,
+    // Regedit & Copy Path
+    {
+        let ctrl = Rc::clone(&ctrl);
+        let ui_weak = ui.as_weak();
+        ui.on_open_regedit_clicked(move |path| {
+            let c = ctrl.borrow();
+            if let Some(ui) = ui_weak.upgrade() {
+                match open_in_regedit(path.as_str()) {
+                    Ok(()) => {
+                        let msg = if c.zh {
+                            "已启动注册表编辑器并尝试定位该路径".to_string()
+                        } else {
+                            "Opened Registry Editor at target path".to_string()
+                        };
+                        c.show_toast(&ui, msg, false, false);
+                    }
+                    Err(err) => c.show_toast(&ui, err.to_string(), true, false),
+                }
+            }
+        });
     }
-}
 
-fn print_usage() {
-    println!("Fuck Right-Click Menu CLI (阶段 2 核心验证入口)");
-    println!("  frcm scan [--scope <file|dir|bg|folder|drive|desktop|win11|new|sendto>] [--third-party-only] [--dead-only] [--show-id] [--limit N] [--json]");
-    println!("  frcm disable <entry_id>            无损禁用并自动创建快照");
-    println!("  frcm enable <entry_id>             恢复启用并自动创建快照");
-    println!("  frcm delete <entry_id> --yes       自动备份 JSON+.reg 后物理删除");
-    println!("  frcm clean-dead --yes              自动备份后批量清理失效残余项");
-    println!("  frcm win11-style <classic|modern>  切换 Win11 经典/新版菜单风格");
-    println!("  frcm snapshots                     查看历史自动备份快照");
-    println!("  frcm rollback [snapshot_id]        一键回滚最近一次或指定快照");
-    println!("  frcm refresh-shell [--restart-explorer]");
+    {
+        let ctrl = Rc::clone(&ctrl);
+        let ui_weak = ui.as_weak();
+        ui.on_copy_path_clicked(move |path| {
+            let c = ctrl.borrow();
+            if let Some(ui) = ui_weak.upgrade() {
+                match copy_text_to_clipboard(path.as_str()) {
+                    Ok(()) => {
+                        let msg = if c.zh {
+                            "已复制路径到剪贴板".to_string()
+                        } else {
+                            "Copied path to clipboard".to_string()
+                        };
+                        c.show_toast(&ui, msg, false, false);
+                    }
+                    Err(err) => c.show_toast(&ui, err.to_string(), true, false),
+                }
+            }
+        });
+    }
+
+    // Theme & Language toggles
+    {
+        let ctrl = Rc::clone(&ctrl);
+        let ui_weak = ui.as_weak();
+        ui.on_toggle_theme_clicked(move || {
+            let mut c = ctrl.borrow_mut();
+            c.dark_mode = !c.dark_mode;
+            c.config.theme = if c.dark_mode {
+                ThemePreference::Dark
+            } else {
+                ThemePreference::Light
+            };
+            c.save_config();
+            if let Some(ui) = ui_weak.upgrade() {
+                c.sync_ui(&ui);
+            }
+        });
+    }
+
+    {
+        let ctrl = Rc::clone(&ctrl);
+        let ui_weak = ui.as_weak();
+        ui.on_toggle_language_clicked(move || {
+            let mut c = ctrl.borrow_mut();
+            c.zh = !c.zh;
+            c.config.language = if c.zh {
+                LanguagePreference::ZhCn
+            } else {
+                LanguagePreference::EnUs
+            };
+            c.save_config();
+            if let Some(ui) = ui_weak.upgrade() {
+                c.sync_ui(&ui);
+            }
+        });
+    }
+
+    {
+        let ui_weak = ui.as_weak();
+        ui.on_dismiss_toast(move || {
+            if let Some(ui) = ui_weak.upgrade() {
+                ui.set_toast_visible(false);
+            }
+        });
+    }
+
+    ui.run().expect("Slint event loop failed");
 }

@@ -1,0 +1,414 @@
+use frcm_core::{
+    resolve_portable_data_dir, ContextMenuScanner, FileSnapshotStore, MenuEntry, MenuScope,
+    MutationEngine, ProtectionLevel, SnapshotStore,
+};
+use frcm_win_backend::{
+    notify_shell_assoc_changed, restart_explorer, WinRegistryStore, WinRegistryView, WinSystemEnv,
+};
+use std::path::PathBuf;
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.is_empty() || args[0].starts_with('-') {
+        run_scan(&args);
+        return;
+    }
+
+    match args[0].as_str() {
+        "scan" => run_scan(&args[1..]),
+        "disable" => run_toggle(&args[1..], false),
+        "enable" => run_toggle(&args[1..], true),
+        "delete" => run_delete(&args[1..]),
+        "clean-dead" => run_clean_dead(&args[1..]),
+        "win11-style" => run_win11_style(&args[1..]),
+        "snapshots" => run_snapshots(),
+        "rollback" => run_rollback(&args[1..]),
+        "refresh-shell" => run_refresh_shell(&args[1..]),
+        "help" | "-h" | "--help" => print_usage(),
+        other => {
+            eprintln!("未知子命令: {other}");
+            print_usage();
+            std::process::exit(2);
+        }
+    }
+}
+
+fn open_snapshot_store() -> (FileSnapshotStore, PathBuf, bool) {
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(PathBuf::from))
+        .unwrap_or_else(|| PathBuf::from("."));
+    let local_appdata = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+    let resolved = resolve_portable_data_dir(&exe_dir, local_appdata.as_deref());
+    let backups_dir = resolved.data_dir.join("backups");
+    let store = FileSnapshotStore::new(backups_dir.clone());
+    (store, backups_dir, resolved.is_portable)
+}
+
+fn run_scan(args: &[String]) {
+    let mut json_output = false;
+    let mut dead_only = false;
+    let mut third_party_only = false;
+    let mut show_id = false;
+    let mut scope_filter: Option<MenuScope> = None;
+    let mut limit: usize = 30;
+
+    let mut idx = 0;
+    while idx < args.len() {
+        match args[idx].as_str() {
+            "--summary" => {}
+            "--json" => json_output = true,
+            "--dead-only" => dead_only = true,
+            "--third-party-only" => third_party_only = true,
+            "--show-id" => show_id = true,
+            "--scope" => {
+                idx += 1;
+                if let Some(val) = args.get(idx) {
+                    scope_filter = parse_scope(val);
+                    if scope_filter.is_none() {
+                        eprintln!("未知 scope 参数: {val}");
+                        print_usage();
+                        std::process::exit(2);
+                    }
+                }
+            }
+            "--limit" => {
+                idx += 1;
+                if let Some(val) = args.get(idx) {
+                    limit = val.parse().unwrap_or(30);
+                }
+            }
+            "-h" | "--help" => {
+                print_usage();
+                return;
+            }
+            other => {
+                eprintln!("未知参数: {other}");
+                print_usage();
+                std::process::exit(2);
+            }
+        }
+        idx += 1;
+    }
+
+    let reg = WinRegistryView::new();
+    let env = WinSystemEnv::new();
+    let report = ContextMenuScanner::new(&reg, &env).scan_all();
+
+    if json_output {
+        match serde_json::to_string_pretty(&report) {
+            Ok(text) => println!("{text}"),
+            Err(err) => {
+                eprintln!("JSON 序列化失败: {err}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+
+    let s = &report.summary;
+    println!("=== Fuck Right-Click Menu (只读扫描报告) ===");
+    println!(
+        "总计: {} 项 | 已启用: {} | 已禁用: {} | 失效残余: {}",
+        s.total, s.enabled, s.disabled, s.dead_entries
+    );
+    println!(
+        "保护分类: 系统核心(锁定) {} | 系统可选 {} | 第三方 {}",
+        s.system_critical, s.system_optional, s.third_party
+    );
+    println!(
+        "Shell Extensions\\Blocked 屏蔽数: {} | Win11 经典菜单覆盖: {}",
+        s.blocked_clsid_count,
+        if s.win11_classic_menu_enabled {
+            "已启用(经典)"
+        } else {
+            "默认(Win11 新版现代)"
+        }
+    );
+    println!("\n按生效位置统计:");
+    for (scope_key, count) in &s.by_scope {
+        println!("  - {:<14} : {}", scope_key, count);
+    }
+
+    let filtered: Vec<_> = report
+        .entries
+        .iter()
+        .filter(|e| scope_filter.is_none_or(|sc| e.scope == sc))
+        .filter(|e| !dead_only || e.is_dead_entry)
+        .filter(|e| !third_party_only || e.protection == ProtectionLevel::ThirdParty)
+        .collect();
+
+    println!(
+        "\n匹配条目 {} 项（最多展示 {} 项，可加 --limit / --scope / --show-id）:",
+        filtered.len(),
+        limit
+    );
+    for entry in filtered.into_iter().take(limit) {
+        let dead_tag = if entry.is_dead_entry { " [失效]" } else { "" };
+        let filter_tag = match (&entry.scope, &entry.item_type_filter) {
+            (MenuScope::Win11Modern, Some(f)) => format!(" ({f})"),
+            _ => String::new(),
+        };
+        if show_id {
+            println!(
+                "  [{}] [{}][{}] {} — {}{}{}",
+                entry.id,
+                entry.protection.as_str(),
+                entry.status.as_str(),
+                entry.display_name,
+                entry.source_app,
+                filter_tag,
+                dead_tag
+            );
+        } else {
+            println!(
+                "  [{:<12}][{:<15}][{:<16}] {} — 来源: {}{}{}",
+                entry.scope.as_str(),
+                entry.protection.as_str(),
+                entry.status.as_str(),
+                entry.display_name,
+                entry.source_app,
+                filter_tag,
+                dead_tag
+            );
+        }
+    }
+}
+
+fn find_entry_by_id(id: &str) -> MenuEntry {
+    let reg = WinRegistryView::new();
+    let env = WinSystemEnv::new();
+    let report = ContextMenuScanner::new(&reg, &env).scan_all();
+    match report.entries.into_iter().find(|e| e.id == id) {
+        Some(e) => e,
+        None => {
+            eprintln!("未找到条目 ID: {id}（可先运行 `frcm scan --show-id` 查看准确 ID）");
+            std::process::exit(1);
+        }
+    }
+}
+
+fn run_toggle(args: &[String], enable: bool) {
+    let Some(id) = args.first() else {
+        eprintln!("请提供条目 ID，例如: frcm {} <entry_id>", if enable { "enable" } else { "disable" });
+        std::process::exit(2);
+    };
+    let entry = find_entry_by_id(id);
+    let mut store = WinRegistryStore::new();
+    let (mut snaps, backups_dir, _) = open_snapshot_store();
+    let mut engine = MutationEngine::new(&mut store, &mut snaps);
+
+    let res = if enable {
+        engine.enable_entry(&entry)
+    } else {
+        engine.disable_entry(&entry)
+    };
+
+    match res {
+        Ok(outcome) => {
+            notify_shell_assoc_changed();
+            println!("操作成功: {}", outcome.action);
+            println!(
+                "自动快照 ID: {}（备份目录: {}）",
+                outcome.snapshot_id,
+                backups_dir.display()
+            );
+            if outcome.requires_explorer_restart {
+                println!(
+                    "提示: COM/Win11 现代扩展变更可能需要重启资源管理器生效，可执行 `frcm refresh-shell --restart-explorer`。"
+                );
+            }
+        }
+        Err(err) => {
+            eprintln!("操作已中止: {err}");
+            std::process::exit(1);
+        }
+    }
+}
+
+fn run_delete(args: &[String]) {
+    let Some(id) = args.first() else {
+        eprintln!("请提供条目 ID，并附带 `--yes` 二次确认，例如: frcm delete <entry_id> --yes");
+        std::process::exit(2);
+    };
+    if !args.iter().any(|a| a == "--yes") {
+        eprintln!("物理删除需要显式二次确认：请添加 `--yes` 参数（执行前会自动保存 JSON + .reg 快照）。");
+        std::process::exit(2);
+    }
+    let entry = find_entry_by_id(id);
+    let mut store = WinRegistryStore::new();
+    let (mut snaps, backups_dir, _) = open_snapshot_store();
+    let mut engine = MutationEngine::new(&mut store, &mut snaps);
+
+    match engine.delete_entry(&entry) {
+        Ok(outcome) => {
+            notify_shell_assoc_changed();
+            println!("已备份并删除: {}", outcome.action);
+            println!(
+                "快照 ID: {}（还原命令: `frcm rollback {}`，.reg 备份位于 {}）",
+                outcome.snapshot_id,
+                outcome.snapshot_id,
+                backups_dir.display()
+            );
+        }
+        Err(err) => {
+            eprintln!("删除已中止: {err}");
+            std::process::exit(1);
+        }
+    }
+}
+
+fn run_clean_dead(args: &[String]) {
+    if !args.iter().any(|a| a == "--yes") {
+        eprintln!("批量清理失效残余需要显式确认：请添加 `--yes` 参数（清理前会自动生成可一键还原快照）。");
+        std::process::exit(2);
+    }
+    let reg = WinRegistryView::new();
+    let env = WinSystemEnv::new();
+    let report = ContextMenuScanner::new(&reg, &env).scan_all();
+
+    let mut store = WinRegistryStore::new();
+    let (mut snaps, backups_dir, _) = open_snapshot_store();
+    let mut engine = MutationEngine::new(&mut store, &mut snaps);
+    match engine.clean_dead_entries(&report.entries) {
+        Ok(outcome) => {
+            notify_shell_assoc_changed();
+            println!("清理完成: {}", outcome.action);
+            println!(
+                "快照 ID: {}（备份目录: {}）",
+                outcome.snapshot_id,
+                backups_dir.display()
+            );
+        }
+        Err(err) => {
+            eprintln!("未执行清理: {err}");
+            std::process::exit(1);
+        }
+    }
+}
+
+fn run_win11_style(args: &[String]) {
+    let enable_classic = match args.first().map(String::as_str) {
+        Some("classic") => true,
+        Some("modern") => false,
+        _ => {
+            eprintln!("用法: frcm win11-style <classic|modern>");
+            std::process::exit(2);
+        }
+    };
+
+    let mut store = WinRegistryStore::new();
+    let (mut snaps, backups_dir, _) = open_snapshot_store();
+    let mut engine = MutationEngine::new(&mut store, &mut snaps);
+    match engine.set_win11_classic_menu(enable_classic) {
+        Ok(outcome) => {
+            println!("切换成功: {}", outcome.action);
+            println!(
+                "自动快照 ID: {}（备份目录: {}）",
+                outcome.snapshot_id,
+                backups_dir.display()
+            );
+            println!(
+                "提示: 需重启资源管理器生效，可执行 `frcm refresh-shell --restart-explorer`。"
+            );
+        }
+        Err(err) => {
+            eprintln!("切换失败: {err}");
+            std::process::exit(1);
+        }
+    }
+}
+
+fn run_snapshots() {
+    let (snaps, backups_dir, is_portable) = open_snapshot_store();
+    println!(
+        "快照备份目录 ({}): {}",
+        if is_portable { "绿色便携" } else { "本地降级" },
+        backups_dir.display()
+    );
+    match snaps.list() {
+        Ok(list) if list.is_empty() => println!("暂无快照记录。"),
+        Ok(list) => {
+            for rec in list {
+                let state = if rec.rolled_back { "已回滚" } else { "可回滚" };
+                println!(
+                    "  [{}] [{}] {} ({} 项操作, reg={})",
+                    rec.id,
+                    state,
+                    rec.action,
+                    rec.operations.len(),
+                    rec.reg_backup_file.as_deref().unwrap_or("-")
+                );
+            }
+        }
+        Err(err) => {
+            eprintln!("读取快照列表失败: {err}");
+            std::process::exit(1);
+        }
+    }
+}
+
+fn run_rollback(args: &[String]) {
+    let mut store = WinRegistryStore::new();
+    let (mut snaps, _, _) = open_snapshot_store();
+    let mut engine = MutationEngine::new(&mut store, &mut snaps);
+
+    let res = match args.first() {
+        Some(id) => engine.rollback_snapshot(id),
+        None => engine.rollback_latest(),
+    };
+    match res {
+        Ok(rec) => {
+            notify_shell_assoc_changed();
+            println!("已回滚快照 [{}]: {}", rec.id, rec.action);
+            println!("提示: 如涉及 COM/Win11 现代扩展或菜单风格切换，可执行 `frcm refresh-shell --restart-explorer` 立即生效。");
+        }
+        Err(err) => {
+            eprintln!("回滚失败: {err}");
+            std::process::exit(1);
+        }
+    }
+}
+
+fn run_refresh_shell(args: &[String]) {
+    notify_shell_assoc_changed();
+    if args.iter().any(|a| a == "--restart-explorer") {
+        match restart_explorer() {
+            Ok(()) => println!("已广播 Shell 刷新通知并安全重启 explorer.exe。"),
+            Err(err) => {
+                eprintln!("重启 explorer.exe 失败: {err}");
+                std::process::exit(1);
+            }
+        }
+    } else {
+        println!("已发送轻量 Shell 刷新通知 (SHCNE_ASSOCCHANGED)。如需彻底生效请加 `--restart-explorer`。");
+    }
+}
+
+fn parse_scope(raw: &str) -> Option<MenuScope> {
+    match raw.to_ascii_lowercase().as_str() {
+        "file" | "*" => Some(MenuScope::AllFiles),
+        "directory" | "dir" => Some(MenuScope::Directory),
+        "directory_bg" | "bg" => Some(MenuScope::DirectoryBackground),
+        "folder" => Some(MenuScope::Folder),
+        "drive" => Some(MenuScope::Drive),
+        "desktop_bg" | "desktop" => Some(MenuScope::DesktopBackground),
+        "win11" | "win11_modern" | "modern" => Some(MenuScope::Win11Modern),
+        "new" | "shell_new" => Some(MenuScope::ShellNew),
+        "sendto" | "send_to" => Some(MenuScope::SendTo),
+        _ => None,
+    }
+}
+
+fn print_usage() {
+    println!("Fuck Right-Click Menu CLI (阶段 2 核心验证入口)");
+    println!("  frcm scan [--scope <file|dir|bg|folder|drive|desktop|win11|new|sendto>] [--third-party-only] [--dead-only] [--show-id] [--limit N] [--json]");
+    println!("  frcm disable <entry_id>            无损禁用并自动创建快照");
+    println!("  frcm enable <entry_id>             恢复启用并自动创建快照");
+    println!("  frcm delete <entry_id> --yes       自动备份 JSON+.reg 后物理删除");
+    println!("  frcm clean-dead --yes              自动备份后批量清理失效残余项");
+    println!("  frcm win11-style <classic|modern>  切换 Win11 经典/新版菜单风格");
+    println!("  frcm snapshots                     查看历史自动备份快照");
+    println!("  frcm rollback [snapshot_id]        一键回滚最近一次或指定快照");
+    println!("  frcm refresh-shell [--restart-explorer]");
+}
