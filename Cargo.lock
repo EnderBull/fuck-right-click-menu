@@ -1133,7 +1133,7 @@ dependencies = [
 
 [[package]]
 name = "frcm-app"
-version = "0.1.0-dev"
+version = "0.1.0"
 dependencies = [
  "frcm-core",
  "frcm-win-backend",
@@ -1145,7 +1145,7 @@ dependencies = [
 
 [[package]]
 name = "frcm-core"
-version = "0.1.0-dev"
+version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -1154,7 +1154,7 @@ dependencies = [
 
 [[package]]
 name = "frcm-win-backend"
-version = "0.1.0-dev"
+version = "0.1.0"
 dependencies = [
  "frcm-core",
  "serde",
