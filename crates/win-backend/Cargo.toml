@@ -1,0 +1,11 @@
+[package]
+name = "frcm-win-backend"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+frcm-core = { path = "../core" }
+winreg.workspace = true
+windows-sys.workspace = true
