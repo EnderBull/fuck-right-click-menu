@@ -1,0 +1,220 @@
+import { Theme } from "theme.slint";
+
+export component ToggleSwitch inherits Rectangle {
+    in property <bool> checked: false;
+    in property <bool> disabled: false;
+    in property <bool> compact: false;
+    callback toggled();
+
+    width: compact ? 34px : 40px;
+    height: compact ? 18px : 21px;
+    border-radius: self.height / 2;
+    background: disabled ? Theme.toggle-off : (checked ? Theme.accent : Theme.toggle-off);
+    opacity: disabled ? 0.45 : (touch.has-hover ? 0.92 : 1.0);
+
+    animate background { duration: Theme.dur-normal; easing: ease-out; }
+    animate opacity { duration: Theme.dur-fast; easing: ease-out; }
+
+    Rectangle {
+        property <length> thumb-size: compact ? 12px : 15px;
+        width: thumb-size;
+        height: thumb-size;
+        border-radius: thumb-size / 2;
+        y: (parent.height - self.height) / 2;
+        x: checked ? (parent.width - self.width - 3px) : 3px;
+        background: (checked && !disabled) ? Theme.accent-fg : Theme.toggle-thumb-off;
+
+        animate x { duration: Theme.dur-normal; easing: cubic-bezier(0.2, 0.85, 0.25, 1.0); }
+        animate background { duration: Theme.dur-normal; easing: ease-out; }
+    }
+
+    touch := TouchArea {
+        mouse-cursor: disabled ? default : pointer;
+        clicked => {
+            if (!disabled) {
+                root.toggled();
+            }
+        }
+    }
+}
+
+export component NavItem inherits Rectangle {
+    in property <string> label;
+    in property <int> count;
+    in property <bool> active: false;
+    callback clicked();
+
+    height: 36px;
+    border-radius: 7px;
+    background: active ? Theme.accent-soft : (touch.has-hover ? Theme.bg-card-hover : transparent);
+
+    animate background { duration: Theme.dur-fast; easing: ease-out; }
+
+    // Animated Fluent left accent bar
+    Rectangle {
+        x: 4px;
+        y: (parent.height - self.height) / 2;
+        width: 3px;
+        height: active ? 16px : 0px;
+        border-radius: 2px;
+        background: Theme.accent;
+
+        animate height { duration: Theme.dur-normal; easing: ease-out; }
+    }
+
+    HorizontalLayout {
+        padding-left: 14px;
+        padding-right: 10px;
+        spacing: 6px;
+        alignment: space-between;
+
+        Text {
+            text: label;
+            font-size: 13px;
+            font-weight: active ? 600 : 400;
+            color: active ? Theme.text-primary : Theme.text-secondary;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+
+        Text {
+            text: count;
+            font-size: 11px;
+            color: active ? Theme.accent : Theme.text-muted;
+            vertical-alignment: center;
+        }
+    }
+
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+export component FilterPill inherits Rectangle {
+    in property <string> label;
+    in property <bool> active: false;
+    in property <bool> alert: false;
+    callback clicked();
+
+    height: 26px;
+    border-radius: 13px;
+    border-width: 1px;
+    border-color: active ? (alert ? Theme.danger : Theme.accent) : Theme.border;
+    background: active ? (alert ? Theme.danger-soft : Theme.accent-soft) : (touch.has-hover ? Theme.bg-card-hover : transparent);
+
+    animate background { duration: Theme.dur-fast; easing: ease-out; }
+    animate border-color { duration: Theme.dur-fast; easing: ease-out; }
+
+    HorizontalLayout {
+        padding-left: 11px;
+        padding-right: 11px;
+        Text {
+            text: label;
+            font-size: 12px;
+            font-weight: active ? 600 : 400;
+            color: active ? (alert ? Theme.danger : Theme.accent) : Theme.text-secondary;
+            vertical-alignment: center;
+        }
+    }
+
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+export component ActionButton inherits Rectangle {
+    in property <string> label;
+    in property <bool> primary: false;
+    in property <bool> danger: false;
+    in property <bool> disabled: false;
+    callback clicked();
+
+    height: 30px;
+    border-radius: 6px;
+    border-width: primary ? 0px : 1px;
+    border-color: danger ? Theme.danger-border : Theme.border;
+    background: primary
+        ? (touch.has-hover ? Theme.accent-hover : Theme.accent)
+        : (danger
+            ? (touch.has-hover ? Theme.danger-border : Theme.danger-soft)
+            : (touch.has-hover ? Theme.bg-card-hover : Theme.bg-card));
+    opacity: disabled ? 0.5 : 1.0;
+
+    animate background { duration: Theme.dur-fast; easing: ease-out; }
+
+    HorizontalLayout {
+        padding-left: 11px;
+        padding-right: 11px;
+        alignment: center;
+        Text {
+            text: label;
+            font-size: 12px;
+            font-weight: 500;
+            color: primary ? Theme.accent-fg : (danger ? Theme.danger : Theme.text-primary);
+            vertical-alignment: center;
+            horizontal-alignment: center;
+            overflow: elide;
+        }
+    }
+
+    touch := TouchArea {
+        mouse-cursor: disabled ? default : pointer;
+        clicked => {
+            if (!disabled) {
+                root.clicked();
+            }
+        }
+    }
+}
+
+export component DensitySwitcher inherits Rectangle {
+    in-out property <int> mode: 0; // 0=Grid, 1=Cards, 2=Compact
+    in property <string> label-grid;
+    in property <string> label-cards;
+    in property <string> label-compact;
+    callback changed(int);
+
+    height: 30px;
+    border-radius: 7px;
+    border-width: 1px;
+    border-color: Theme.border;
+    background: Theme.bg-subtle;
+
+    HorizontalLayout {
+        padding: 2px;
+        spacing: 2px;
+
+        for seg[idx] in [label-grid, label-cards, label-compact] : Rectangle {
+            border-radius: 5px;
+            background: mode == idx ? Theme.bg-card : (seg-touch.has-hover ? Theme.bg-card-hover : transparent);
+            border-width: mode == idx ? 1px : 0px;
+            border-color: Theme.border;
+
+            animate background { duration: Theme.dur-fast; easing: ease-out; }
+
+            HorizontalLayout {
+                padding-left: 9px;
+                padding-right: 9px;
+                Text {
+                    text: seg;
+                    font-size: 11.5px;
+                    font-weight: mode == idx ? 600 : 400;
+                    color: mode == idx ? Theme.text-primary : Theme.text-secondary;
+                    vertical-alignment: center;
+                }
+            }
+
+            seg-touch := TouchArea {
+                mouse-cursor: pointer;
+                clicked => {
+                    if (mode != idx) {
+                        mode = idx;
+                        root.changed(idx);
+                    }
+                }
+            }
+        }
+    }
+}

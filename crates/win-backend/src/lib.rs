@@ -441,6 +441,154 @@ pub fn restart_explorer() -> Result<(), MutationError> {
     Ok(())
 }
 
+/// Detects whether Windows currently uses Dark mode for apps (`AppsUseLightTheme == 0`).
+pub fn detect_windows_dark_theme() -> bool {
+    let hkcu = RegKey::predef(winreg::enums::HKEY_CURRENT_USER);
+    let Ok(key) = hkcu.open_subkey_with_flags(
+        r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize",
+        KEY_READ,
+    ) else {
+        return false;
+    };
+    let val: u32 = key.get_value("AppsUseLightTheme").unwrap_or(1);
+    val == 0
+}
+
+/// Detects whether Windows "Animation effects" / client-area animations are disabled.
+pub fn detect_windows_reduced_motion() -> bool {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            SystemParametersInfoW, SPI_GETCLIENTAREAANIMATION,
+        };
+        let mut enabled: i32 = 1;
+        // SAFETY: `enabled` is a valid aligned 32-bit BOOL out-parameter for SPI_GETCLIENTAREAANIMATION.
+        let ok = unsafe {
+            SystemParametersInfoW(
+                SPI_GETCLIENTAREAANIMATION,
+                0,
+                (&mut enabled as *mut i32).cast(),
+                0,
+            )
+        };
+        if ok != 0 {
+            return enabled == 0;
+        }
+        false
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+/// Detects whether the active Windows UI language is Simplified/Traditional Chinese.
+pub fn detect_windows_prefers_chinese() -> bool {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Globalization::GetUserDefaultUILanguage;
+        // Primary language ID 0x04 = LANG_CHINESE (0x0804 zh-CN, 0x0404 zh-TW, etc.)
+        // SAFETY: Win32 query with no pointer arguments.
+        let lang_id = unsafe { GetUserDefaultUILanguage() };
+        (lang_id & 0x03FF) == 0x04
+    }
+    #[cfg(not(windows))]
+    {
+        true
+    }
+}
+
+/// Checks whether the current process holds administrative write rights to HKLM Classes.
+pub fn is_process_elevated() -> bool {
+    let hklm = RegKey::predef(winreg::enums::HKEY_LOCAL_MACHINE);
+    hklm.open_subkey_with_flags(r"SOFTWARE\Classes", KEY_WRITE)
+        .is_ok()
+}
+
+/// Opens `regedit.exe` navigated directly to the given registry path (e.g. `HKCR\*\shell\...`).
+pub fn open_in_regedit(reg_path: &str) -> Result<(), MutationError> {
+    let normalized = reg_path
+        .replace("HKCR\\", "HKEY_CLASSES_ROOT\\")
+        .replace("HKCU\\", "HKEY_CURRENT_USER\\")
+        .replace("HKLM\\", "HKEY_LOCAL_MACHINE\\");
+    let full_key = if normalized.starts_with("Computer\\") || normalized.starts_with("计算机\\") {
+        normalized
+    } else {
+        format!("Computer\\{normalized}")
+    };
+
+    let hkcu = RegKey::predef(winreg::enums::HKEY_CURRENT_USER);
+    let (key, _) = hkcu
+        .create_subkey(r"Software\Microsoft\Windows\CurrentVersion\Applets\Regedit")
+        .map_err(|e| MutationError::RegistryError(format!("无法写入 Regedit LastKey: {e}")))?;
+    key.set_value("LastKey", &full_key)
+        .map_err(|e| MutationError::RegistryError(format!("无法设置 Regedit 定位路径: {e}")))?;
+
+    Command::new("regedit.exe")
+        .arg("-m")
+        .spawn()
+        .map_err(|e| MutationError::RegistryError(format!("启动 regedit.exe 失败: {e}")))?;
+    Ok(())
+}
+
+/// Opens a local folder in Windows Explorer (or default file manager).
+pub fn open_folder_in_explorer(path: &Path) -> Result<(), MutationError> {
+    let _ = std::fs::create_dir_all(path);
+    Command::new("explorer.exe")
+        .arg(path)
+        .spawn()
+        .map_err(|e| MutationError::RegistryError(format!("打开目录失败: {e}")))?;
+    Ok(())
+}
+
+/// Copies UTF-8 text to the Windows clipboard via Win32 `CF_UNICODETEXT`.
+pub fn copy_text_to_clipboard(text: &str) -> Result<(), MutationError> {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::DataExchange::{
+            CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+        };
+        use windows_sys::Win32::System::Memory::{
+            GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE,
+        };
+        use windows_sys::Win32::System::Ole::CF_UNICODETEXT;
+
+        let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+        let byte_len = wide.len() * std::mem::size_of::<u16>();
+
+        // SAFETY: Standard Win32 clipboard sequence; GlobalAlloc memory ownership transfers to OS on SetClipboardData success.
+        unsafe {
+            if OpenClipboard(std::ptr::null_mut()) == 0 {
+                return Err(MutationError::RegistryError("无法打开系统剪贴板".to_string()));
+            }
+            let _ = EmptyClipboard();
+            let hmem = GlobalAlloc(GMEM_MOVEABLE, byte_len);
+            if hmem.is_null() {
+                let _ = CloseClipboard();
+                return Err(MutationError::RegistryError("剪贴板内存分配失败".to_string()));
+            }
+            let ptr = GlobalLock(hmem);
+            if ptr.is_null() {
+                let _ = CloseClipboard();
+                return Err(MutationError::RegistryError("剪贴板锁定失败".to_string()));
+            }
+            std::ptr::copy_nonoverlapping(wide.as_ptr(), ptr.cast::<u16>(), wide.len());
+            GlobalUnlock(hmem);
+            if SetClipboardData(CF_UNICODETEXT as u32, hmem).is_null() {
+                let _ = CloseClipboard();
+                return Err(MutationError::RegistryError("写入剪贴板失败".to_string()));
+            }
+            let _ = CloseClipboard();
+        }
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = text;
+        Ok(())
+    }
+}
+
 /// Strictly read-only Windows system environment adapter.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct WinSystemEnv;

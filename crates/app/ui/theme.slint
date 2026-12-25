@@ -1,0 +1,48 @@
+export global Theme {
+    in-out property <bool> dark-mode: true;
+    in-out property <bool> reduced-motion: false;
+
+    out property <duration> dur-fast: reduced-motion ? 0ms : 140ms;
+    out property <duration> dur-normal: reduced-motion ? 0ms : 190ms;
+    out property <duration> dur-drawer: reduced-motion ? 0ms : 220ms;
+
+    // Win11 Fluent Light / Dark Surfaces
+    out property <color> bg-window: dark-mode ? #202020 : #F3F3F3;
+    out property <color> bg-sidebar: dark-mode ? #1E1E1E : #EFEFEF;
+    out property <color> bg-main: dark-mode ? #262626 : #F9F9F9;
+    out property <color> bg-card: dark-mode ? #2E2E2E : #FFFFFF;
+    out property <color> bg-card-hover: dark-mode ? #353535 : #F5F8FC;
+    out property <color> bg-card-selected: dark-mode ? #263748 : #EEF5FD;
+    out property <color> bg-input: dark-mode ? #222222 : #FFFFFF;
+    out property <color> bg-drawer: dark-mode ? #2A2A2A : #FFFFFF;
+    out property <color> bg-subtle: dark-mode ? #232323 : #F4F5F7;
+
+    // Borders
+    out property <color> border: dark-mode ? #383838 : #E3E6EA;
+    out property <color> border-subtle: dark-mode ? #313131 : #ECEEF2;
+    out property <color> border-selected: dark-mode ? #60CDFF : #0067C0;
+
+    // Typography
+    out property <color> text-primary: dark-mode ? #F3F3F3 : #1A1A1A;
+    out property <color> text-secondary: dark-mode ? #B4B4B4 : #59606B;
+    out property <color> text-muted: dark-mode ? #888888 : #7C8490;
+
+    // Accents & Status
+    out property <color> accent: dark-mode ? #60CDFF : #0067C0;
+    out property <color> accent-hover: dark-mode ? #7DD7FF : #005AA8;
+    out property <color> accent-fg: dark-mode ? #0B1924 : #FFFFFF;
+    out property <color> accent-soft: dark-mode ? #1F3545 : #E6F1FB;
+
+    out property <color> badge-bg: dark-mode ? #3A3A3A : #F0F2F5;
+    out property <color> badge-fg: dark-mode ? #D2D2D2 : #4B5563;
+
+    out property <color> toggle-off: dark-mode ? #505050 : #C7CFD9;
+    out property <color> toggle-thumb-off: #FFFFFF;
+
+    out property <color> danger: dark-mode ? #F87171 : #C5221F;
+    out property <color> danger-soft: dark-mode ? #3C2224 : #FDECEC;
+    out property <color> danger-border: dark-mode ? #6E3135 : #F5C2C0;
+
+    out property <color> warning-bg: dark-mode ? #3A321F : #FEF7E0;
+    out property <color> warning-fg: dark-mode ? #FCD34D : #9A6700;
+}

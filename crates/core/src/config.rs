@@ -1,0 +1,94 @@
+use serde::{Deserialize, Serialize};
+use std::path::Path;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ThemePreference {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum DensityMode {
+    /// Multi-column compact cards with corner toggle switches (2-3 columns adaptive).
+    #[default]
+    Grid,
+    /// Spacious single-column Fluent cards with maximum breathing room.
+    Cards,
+    /// High-density single-line rows for rapid bulk triage.
+    Compact,
+}
+
+impl DensityMode {
+    pub fn as_index(self) -> i32 {
+        match self {
+            Self::Grid => 0,
+            Self::Cards => 1,
+            Self::Compact => 2,
+        }
+    }
+
+    pub fn from_index(idx: i32) -> Self {
+        match idx {
+            1 => Self::Cards,
+            2 => Self::Compact,
+            _ => Self::Grid,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum LanguagePreference {
+    #[default]
+    Auto,
+    ZhCn,
+    EnUs,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct AppConfig {
+    pub theme: ThemePreference,
+    pub density: DensityMode,
+    pub language: LanguagePreference,
+}
+
+impl AppConfig {
+    pub fn load_or_default(data_dir: &Path) -> Self {
+        let path = data_dir.join("config.json");
+        std::fs::read_to_string(path)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<Self>(&raw).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn save(&self, data_dir: &Path) -> std::io::Result<()> {
+        std::fs::create_dir_all(data_dir)?;
+        let path = data_dir.join("config.json");
+        let text = serde_json::to_string_pretty(self)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        std::fs::write(path, text)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn roundtrips_portable_config_json() {
+        let dir = std::env::temp_dir().join(format!("frcm_cfg_test_{}", std::process::id()));
+        let cfg = AppConfig {
+            theme: ThemePreference::Dark,
+            density: DensityMode::Compact,
+            language: LanguagePreference::EnUs,
+        };
+        cfg.save(&dir).expect("save config");
+        let loaded = AppConfig::load_or_default(&dir);
+        assert_eq!(cfg, loaded);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
