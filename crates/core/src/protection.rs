@@ -1,5 +1,32 @@
 use crate::model::{MenuKind, ProtectionLevel};
 
+const CORE_HANDLER: &str = "Windows 系统核心右键组件，默认锁定防止破坏基础操作";
+const CORE_VERB: &str = "Windows 系统核心文件命令，默认锁定防止误操作";
+const OPTIONAL_VERB: &str = "Windows 系统自带可选命令";
+const OPTIONAL_HANDLER: &str = "Windows 系统自带可选右键功能，可谨慎禁用";
+const INBOX_EXTENSION: &str = "Windows 预装应用提供的现代右键扩展";
+const CORE_COMMAND: &str = "系统核心命令";
+const SYSTEM_PATH: &str = "目标位于 Windows 系统目录，属于系统内置组件";
+pub(crate) const SHELL_NEW_REASON: &str = "常见系统默认新建文件类型";
+
+/// Translate only built-in explanations. Reports keep their original strings.
+pub fn localized_protection_reason(reason: &str, zh: bool) -> &str {
+    if zh {
+        return reason;
+    }
+    match reason {
+        CORE_HANDLER => "Locked to protect essential Windows context menu functions.",
+        CORE_VERB => "Locked to protect essential Windows file operations.",
+        OPTIONAL_VERB => "Optional Windows command.",
+        OPTIONAL_HANDLER => "Optional Windows menu item. Disable with care.",
+        INBOX_EXTENSION => "Modern menu extension from a preinstalled Windows app.",
+        CORE_COMMAND => "Essential Windows command.",
+        SYSTEM_PATH => "Built-in component in a Windows system directory.",
+        SHELL_NEW_REASON => "Standard file type in the Windows New menu.",
+        _ => reason,
+    }
+}
+
 const CRITICAL_SHELL_VERBS: &[&str] = &[
     "open",
     "openas",
@@ -108,17 +135,14 @@ pub fn classify_protection(
         if CRITICAL_CLSIDS.iter().any(|c| *c == id) {
             return (
                 ProtectionLevel::SystemCritical,
-                Some("Windows 系统核心右键组件，默认锁定防止破坏基础操作".to_string()),
+                Some(CORE_HANDLER.to_string()),
             );
         }
     }
 
     if kind == MenuKind::ClassicShell {
         if CRITICAL_SHELL_VERBS.iter().any(|v| *v == verb_lower) {
-            return (
-                ProtectionLevel::SystemCritical,
-                Some("Windows 系统核心文件命令，默认锁定防止误操作".to_string()),
-            );
+            return (ProtectionLevel::SystemCritical, Some(CORE_VERB.to_string()));
         }
         if SYSTEM_OPTIONAL_VERBS
             .iter()
@@ -126,7 +150,7 @@ pub fn classify_protection(
         {
             return (
                 ProtectionLevel::SystemOptional,
-                Some("Windows 系统自带可选命令".to_string()),
+                Some(OPTIONAL_VERB.to_string()),
             );
         }
     }
@@ -135,7 +159,7 @@ pub fn classify_protection(
         if SYSTEM_OPTIONAL_CLSIDS.iter().any(|c| *c == id) {
             return (
                 ProtectionLevel::SystemOptional,
-                Some("Windows 系统自带可选右键功能，可谨慎禁用".to_string()),
+                Some(OPTIONAL_HANDLER.to_string()),
             );
         }
     }
@@ -151,7 +175,7 @@ pub fn classify_protection(
         {
             return (
                 ProtectionLevel::SystemOptional,
-                Some("Windows 预装应用提供的现代右键扩展".to_string()),
+                Some(INBOX_EXTENSION.to_string()),
             );
         }
     }
@@ -161,12 +185,12 @@ pub fn classify_protection(
             if kind == MenuKind::ClassicShell && matches!(verb_lower.as_str(), "open" | "explore") {
                 return (
                     ProtectionLevel::SystemCritical,
-                    Some("系统核心命令".to_string()),
+                    Some(CORE_COMMAND.to_string()),
                 );
             }
             return (
                 ProtectionLevel::SystemOptional,
-                Some("目标位于 Windows 系统目录，属于系统内置组件".to_string()),
+                Some(SYSTEM_PATH.to_string()),
             );
         }
     }
@@ -177,6 +201,30 @@ pub fn classify_protection(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn translates_only_known_reasons_and_preserves_the_original_text() {
+        for reason in [
+            CORE_HANDLER,
+            CORE_VERB,
+            OPTIONAL_VERB,
+            OPTIONAL_HANDLER,
+            INBOX_EXTENSION,
+            CORE_COMMAND,
+            SYSTEM_PATH,
+            SHELL_NEW_REASON,
+        ] {
+            assert_eq!(localized_protection_reason(reason, true), reason);
+            let english = localized_protection_reason(reason, false);
+            assert!(!english.is_empty() && english.is_ascii());
+        }
+        let (_, reason) = classify_protection(MenuKind::ClassicShell, "open", None, None, None);
+        let reason = reason.unwrap();
+        assert_eq!(reason, "Windows 系统核心文件命令，默认锁定防止误操作");
+        assert!(localized_protection_reason(&reason, false).starts_with("Locked"));
+        assert_eq!(localized_protection_reason("其他说明", false), "其他说明");
+        assert_eq!(localized_protection_reason("", false), "");
+    }
 
     #[test]
     fn normalizes_valid_clsids_and_rejects_invalid_ones() {

@@ -39,6 +39,7 @@
 - **纯净绿色便携 & 无边框 Fluent 美学**：
   - 纯原生单文件 `.exe`（零 WebView2、零浏览器子进程、零开机自启），运行数据默认保存在同目录 `data/` 下，不可写时使用本地应用数据目录。
   - Windows 11 无边框原生圆角窗口、深浅色自动跟随系统、顶部居中全局搜索、单行筛选与 4 档排序下拉菜单、三档显示密度一键切换（**2–3 列角落开关小卡片 / 舒展单列卡片 / 高密度紧凑列表**）、后台扫描与过渡动画（尊重系统「减弱动态效果」），内置简体中文 / English 双语即时切换。
+  - 系统来源标签和详情中的内置保护说明随界面语言切换。英文界面可搜索 `Windows System` 或原始标签 `Windows 系统`。软件名称和自定义菜单名保留原文。
 
 ### 快速使用
 
@@ -121,6 +122,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 - **Single-File Portable & Frameless Fluent UI**:
   - Pure native Rust + Slint executable with zero WebView2 runtime or background service; portable data defaults to `./data/`.
   - Frameless Win11 rounded window, automatic light/dark sync, centered search, single-row filter + sort dropdown, three density views (**2–3 col Grid Cards / Spacious Cards / Compact Table**), smooth animations (respecting Windows reduced-motion), and instant Simplified Chinese / English switching.
+  - The system source label and built-in protection messages follow the interface language. In English, search for either `Windows System` or the original label `Windows 系统`. App names and custom menu titles keep their original wording.
 
 ### Safety and recovery
 

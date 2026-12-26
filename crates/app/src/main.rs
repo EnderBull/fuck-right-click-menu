@@ -34,7 +34,7 @@ use std::rc::Rc;
 use std::sync::{mpsc, Arc, Mutex};
 use ui_state::{
     badge_initials_from_text, badge_rgb, effective_display_name, filter_entries, filter_history,
-    kind_label, scope_label, status_label, NavCategory, QuickFilter,
+    kind_label, scope_label, source_label, status_label, NavCategory, QuickFilter,
 };
 
 slint::include_modules!();
@@ -215,14 +215,19 @@ impl Controller {
         MenuItemData {
             id: SharedString::from(entry.id.as_str()),
             display_name: SharedString::from(shown_name.as_str()),
-            source_app: SharedString::from(entry.source_app.as_str()),
+            source_app: SharedString::from(source_label(entry, self.zh)),
             scope_label: SharedString::from(scope_label(entry.scope, self.zh)),
             kind_label: SharedString::from(kind_label(entry.kind, entry.is_dead_entry, self.zh)),
             status_label: SharedString::from(status_label(entry.status, entry.protection, self.zh)),
             enabled: entry.status.is_enabled(),
             is_dead: entry.is_dead_entry,
             is_protected: entry.protection == ProtectionLevel::SystemCritical,
-            protection_reason: SharedString::from(entry.protection_reason.as_deref().unwrap_or("")),
+            protection_reason: SharedString::from(
+                frcm_core::protection::localized_protection_reason(
+                    entry.protection_reason.as_deref().unwrap_or_default(),
+                    self.zh,
+                ),
+            ),
             registry_path: SharedString::from(entry.registry_path.as_str()),
             command_or_target: SharedString::from(command_or_target.as_str()),
             item_type_filter: SharedString::from(entry.item_type_filter.as_deref().unwrap_or("")),

@@ -13,6 +13,9 @@ const WIN11_CLASSIC_OVERRIDE_PATH: &str =
 const BLOCKED_EXTENSIONS_PATH: &str =
     r"Software\Microsoft\Windows\CurrentVersion\Shell Extensions\Blocked";
 
+/// Stable source value for classic system entries in scan reports and presets.
+pub const WINDOWS_SYSTEM_SOURCE: &str = "Windows 系统";
+
 const CLASSIC_SCOPES: &[(MenuScope, &str)] = &[
     (MenuScope::AllFiles, "*"),
     (MenuScope::Directory, "Directory"),
@@ -568,7 +571,7 @@ impl<'a, R: RegistryView, E: SystemEnvView> ContextMenuScanner<'a, R, E> {
                 status,
                 protection,
                 protection_reason: if protection == ProtectionLevel::SystemOptional {
-                    Some("常见系统默认新建文件类型".to_string())
+                    Some(crate::protection::SHELL_NEW_REASON.to_string())
                 } else {
                     None
                 },
@@ -835,7 +838,7 @@ fn infer_source_app(
         return clean_package_name(pkg);
     }
     if protection != ProtectionLevel::ThirdParty {
-        return "Windows 系统".to_string();
+        return WINDOWS_SYSTEM_SOURCE.to_string();
     }
     if let Some(path) = target_path {
         let parts: Vec<&str> = path.split(['\\', '/']).filter(|s| !s.is_empty()).collect();
@@ -1054,6 +1057,7 @@ mod tests {
             .find(|e| e.raw_name == "open")
             .expect("open verb scanned");
         assert_eq!(open_item.display_name, "打开");
+        assert_eq!(open_item.source_app, "Windows 系统");
         assert_eq!(open_item.protection, ProtectionLevel::SystemCritical);
         assert_eq!(open_item.status, ItemStatus::Enabled);
 
