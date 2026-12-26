@@ -13,6 +13,9 @@ const WIN11_CLASSIC_OVERRIDE_PATH: &str =
 const BLOCKED_EXTENSIONS_PATH: &str =
     r"Software\Microsoft\Windows\CurrentVersion\Shell Extensions\Blocked";
 
+/// Stable source value for classic system entries in scan reports and presets.
+pub const WINDOWS_SYSTEM_SOURCE: &str = "Windows 系统";
+
 const CLASSIC_SCOPES: &[(MenuScope, &str)] = &[
     (MenuScope::AllFiles, "*"),
     (MenuScope::Directory, "Directory"),
@@ -109,19 +112,22 @@ impl<'a, R: RegistryView, E: SystemEnvView> ContextMenuScanner<'a, R, E> {
                 continue;
             }
 
-            let mui_verb = self.reg.value_string(RegistryHive::Hkcr, &item_path, "MUIVerb");
-            let default_val = self.reg.value_string(RegistryHive::Hkcr, &item_path, "");
-            let icon_location = self.reg.value_string(RegistryHive::Hkcr, &item_path, "Icon");
-            let legacy_disable = self
+            let mui_verb = self
                 .reg
-                .value_exists(RegistryHive::Hkcr, &item_path, "LegacyDisable");
-            let programmatic_only = self.reg.value_exists(
-                RegistryHive::Hkcr,
-                &item_path,
-                "ProgrammaticAccessOnly",
-            );
+                .value_string(RegistryHive::Hkcr, &item_path, "MUIVerb");
+            let default_val = self.reg.value_string(RegistryHive::Hkcr, &item_path, "");
+            let icon_location = self
+                .reg
+                .value_string(RegistryHive::Hkcr, &item_path, "Icon");
+            let legacy_disable =
+                self.reg
+                    .value_exists(RegistryHive::Hkcr, &item_path, "LegacyDisable");
+            let programmatic_only =
+                self.reg
+                    .value_exists(RegistryHive::Hkcr, &item_path, "ProgrammaticAccessOnly");
             let extended_shift_only =
-                self.reg.value_exists(RegistryHive::Hkcr, &item_path, "Extended");
+                self.reg
+                    .value_exists(RegistryHive::Hkcr, &item_path, "Extended");
             let position = self
                 .reg
                 .value_string(RegistryHive::Hkcr, &item_path, "Position")
@@ -142,12 +148,12 @@ impl<'a, R: RegistryView, E: SystemEnvView> ContextMenuScanner<'a, R, E> {
                 })
                 .and_then(|s| normalize_clsid(&s));
 
-            let has_subcommands = self
-                .reg
-                .value_exists(RegistryHive::Hkcr, &item_path, "SubCommands")
-                || self
-                    .reg
-                    .key_exists(RegistryHive::Hkcr, &format!(r"{item_path}\shell"));
+            let has_subcommands =
+                self.reg
+                    .value_exists(RegistryHive::Hkcr, &item_path, "SubCommands")
+                    || self
+                        .reg
+                        .key_exists(RegistryHive::Hkcr, &format!(r"{item_path}\shell"));
 
             // Skip empty placeholder keys that have neither command nor delegate nor subcommands
             if command.is_none() && delegate_clsid.is_none() && !has_subcommands {
@@ -166,10 +172,8 @@ impl<'a, R: RegistryView, E: SystemEnvView> ContextMenuScanner<'a, R, E> {
             let target_exists = target_path.as_deref().map(|p| self.env.path_exists(p));
             let is_dead_entry = matches!(target_exists, Some(false));
 
-            let display_name = self.resolve_display_name(
-                mui_verb.as_deref().or(default_val.as_deref()),
-                &subkey,
-            );
+            let display_name =
+                self.resolve_display_name(mui_verb.as_deref().or(default_val.as_deref()), &subkey);
 
             let status = if legacy_disable {
                 ItemStatus::DisabledByLegacyFlag
@@ -189,12 +193,8 @@ impl<'a, R: RegistryView, E: SystemEnvView> ContextMenuScanner<'a, R, E> {
                 None,
             );
 
-            let source_app = infer_source_app(
-                target_path.as_deref(),
-                None,
-                protection,
-                &display_name,
-            );
+            let source_app =
+                infer_source_app(target_path.as_deref(), None, protection, &display_name);
 
             entries.push(MenuEntry {
                 id,
@@ -269,9 +269,7 @@ impl<'a, R: RegistryView, E: SystemEnvView> ContextMenuScanner<'a, R, E> {
             let target_exists = target_path.as_deref().map(|p| self.env.path_exists(p));
             let is_dead_entry = matches!(target_exists, Some(false));
 
-            let is_blocked = clsid
-                .as_deref()
-                .is_some_and(|c| blocked_clsids.contains(c));
+            let is_blocked = clsid.as_deref().is_some_and(|c| blocked_clsids.contains(c));
 
             let status = if is_blocked {
                 ItemStatus::DisabledByBlockedClsid
@@ -328,17 +326,15 @@ impl<'a, R: RegistryView, E: SystemEnvView> ContextMenuScanner<'a, R, E> {
         entries: &mut Vec<MenuEntry>,
         seen_ids: &mut BTreeSet<String>,
     ) {
-        let packages = self
-            .reg
-            .subkeys(RegistryHive::Hkcr, r"PackagedCom\Package");
+        let packages = self.reg.subkeys(RegistryHive::Hkcr, r"PackagedCom\Package");
 
         for pkg in packages {
             let repo_path = format!(
                 r"Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\Repository\Packages\{pkg}"
             );
-            let external_root = self
-                .reg
-                .value_string(RegistryHive::Hkcu, &repo_path, "PackageRootFolder");
+            let external_root =
+                self.reg
+                    .value_string(RegistryHive::Hkcu, &repo_path, "PackageRootFolder");
             let all_user_manifest = self.reg.value_string(
                 RegistryHive::Hklm,
                 &format!(
@@ -352,10 +348,8 @@ impl<'a, R: RegistryView, E: SystemEnvView> ContextMenuScanner<'a, R, E> {
 
             let mut manifest_candidates = Vec::new();
             if let Some(ref root) = external_root {
-                manifest_candidates.push(format!(
-                    r"{}\AppxManifest.xml",
-                    root.trim_end_matches('\\')
-                ));
+                manifest_candidates
+                    .push(format!(r"{}\AppxManifest.xml", root.trim_end_matches('\\')));
             }
             if let Some(ref path) = all_user_manifest {
                 manifest_candidates.push(path.clone());
@@ -466,13 +460,12 @@ impl<'a, R: RegistryView, E: SystemEnvView> ContextMenuScanner<'a, R, E> {
                     Some(&pkg),
                 );
 
-                let display_name = if verb_id.is_empty()
-                    || verb_id.eq_ignore_ascii_case(&pkg_display_name)
-                {
-                    pkg_display_name.clone()
-                } else {
-                    format!("{pkg_display_name} ({verb_id})")
-                };
+                let display_name =
+                    if verb_id.is_empty() || verb_id.eq_ignore_ascii_case(&pkg_display_name) {
+                        pkg_display_name.clone()
+                    } else {
+                        format!("{pkg_display_name} ({verb_id})")
+                    };
 
                 entries.push(MenuEntry {
                     id,
@@ -553,10 +546,8 @@ impl<'a, R: RegistryView, E: SystemEnvView> ContextMenuScanner<'a, R, E> {
                 .as_deref()
                 .and_then(|pid| self.reg.value_string(RegistryHive::Hkcr, pid, ""));
 
-            let resolved_label = self.resolve_display_name(
-                item_name.as_deref().or(prog_desc.as_deref()),
-                &key,
-            );
+            let resolved_label =
+                self.resolve_display_name(item_name.as_deref().or(prog_desc.as_deref()), &key);
             let display_name = if resolved_label.eq_ignore_ascii_case(&key) {
                 format!("新建 {key}")
             } else {
@@ -580,7 +571,7 @@ impl<'a, R: RegistryView, E: SystemEnvView> ContextMenuScanner<'a, R, E> {
                 status,
                 protection,
                 protection_reason: if protection == ProtectionLevel::SystemOptional {
-                    Some("常见系统默认新建文件类型".to_string())
+                    Some(crate::protection::SHELL_NEW_REASON.to_string())
                 } else {
                     None
                 },
@@ -593,9 +584,11 @@ impl<'a, R: RegistryView, E: SystemEnvView> ContextMenuScanner<'a, R, E> {
                         self.reg
                             .value_string(RegistryHive::Hkcr, &shell_new_path, "FileName")
                     }),
-                icon_location: self
-                    .reg
-                    .value_string(RegistryHive::Hkcr, &shell_new_path, "IconPath"),
+                icon_location: self.reg.value_string(
+                    RegistryHive::Hkcr,
+                    &shell_new_path,
+                    "IconPath",
+                ),
                 clsid: None,
                 package_full_name: None,
                 item_type_filter: Some(key),
@@ -771,7 +764,9 @@ pub fn extract_executable_path(cmd: &str) -> Option<String> {
     }
 
     let lower = trimmed.to_ascii_lowercase();
-    for ext in [".exe", ".dll", ".bat", ".cmd", ".com", ".msc", ".vbs", ".ps1"] {
+    for ext in [
+        ".exe", ".dll", ".bat", ".cmd", ".com", ".msc", ".vbs", ".ps1",
+    ] {
         if let Some(idx) = lower.find(ext) {
             let end = idx + ext.len();
             let boundary_ok = trimmed.len() == end
@@ -793,7 +788,10 @@ pub fn extract_executable_path(cmd: &str) -> Option<String> {
 
 pub fn is_absolute_win_path(path: &str) -> bool {
     let bytes = path.as_bytes();
-    (bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && (bytes[2] == b'\\' || bytes[2] == b'/'))
+    (bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'\\' || bytes[2] == b'/'))
         || path.starts_with(r"\\")
 }
 
@@ -840,17 +838,13 @@ fn infer_source_app(
         return clean_package_name(pkg);
     }
     if protection != ProtectionLevel::ThirdParty {
-        return "Windows 系统".to_string();
+        return WINDOWS_SYSTEM_SOURCE.to_string();
     }
     if let Some(path) = target_path {
-        let parts: Vec<&str> = path
-            .split(['\\', '/'])
-            .filter(|s| !s.is_empty())
-            .collect();
-        if let Some(pos) = parts
-            .iter()
-            .position(|p| p.eq_ignore_ascii_case("program files") || p.eq_ignore_ascii_case("program files (x86)"))
-        {
+        let parts: Vec<&str> = path.split(['\\', '/']).filter(|s| !s.is_empty()).collect();
+        if let Some(pos) = parts.iter().position(|p| {
+            p.eq_ignore_ascii_case("program files") || p.eq_ignore_ascii_case("program files (x86)")
+        }) {
             if let Some(vendor) = parts.get(pos + 1) {
                 return (*vendor).to_string();
             }
@@ -909,6 +903,25 @@ fn build_summary(
     }
 }
 
+pub fn confirmed_missing(path: &str) -> bool {
+    #[cfg(windows)]
+    {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetDriveTypeW(root: *const u16) -> u32;
+        }
+        if !is_absolute_win_path(path) || path.starts_with('\\') {
+            return false;
+        }
+        let root: Vec<_> = path[..3].encode_utf16().chain([0]).collect();
+        // SAFETY: root is a terminated drive root.
+        if unsafe { GetDriveTypeW(root.as_ptr()) } != 3 {
+            return false;
+        }
+    }
+    std::fs::metadata(path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -923,7 +936,12 @@ mod tests {
             .insert("SystemRoot".to_string(), r"C:\Windows".to_string());
 
         // 1. Classic critical shell verb ("open")
-        reg.set_string(RegistryHive::Hkcr, r"*\shell\open", "MUIVerb", "@shell32.dll,-8500");
+        reg.set_string(
+            RegistryHive::Hkcr,
+            r"*\shell\open",
+            "MUIVerb",
+            "@shell32.dll,-8500",
+        );
         reg.set_string(
             RegistryHive::Hkcr,
             r"*\shell\open\command",
@@ -1039,6 +1057,7 @@ mod tests {
             .find(|e| e.raw_name == "open")
             .expect("open verb scanned");
         assert_eq!(open_item.display_name, "打开");
+        assert_eq!(open_item.source_app, "Windows 系统");
         assert_eq!(open_item.protection, ProtectionLevel::SystemCritical);
         assert_eq!(open_item.status, ItemStatus::Enabled);
 

@@ -26,10 +26,14 @@ pub enum RevertOp {
     RestoreFileHiddenAttr {
         path: String,
         was_hidden: bool,
+        #[serde(default)]
+        identity: Vec<u8>,
     },
     RestoreSendToFile {
         path: String,
         existed_before: bool,
+        #[serde(default)]
+        hidden: bool,
         bytes: Option<Vec<u8>>,
     },
     /// Safely restores or removes a portable template helper script inside `<data_dir>/scripts/`.
@@ -37,7 +41,7 @@ pub enum RevertOp {
     RestoreScriptFile {
         file_name: String,
         existed_before: bool,
-        content: Option<String>,
+        content: Option<Vec<u8>>,
     },
 }
 
@@ -55,6 +59,8 @@ pub struct SnapshotRecord {
     pub entry_ids: Vec<String>,
     pub operations: Vec<RevertOp>,
     pub reg_backup_file: Option<String>,
+    #[serde(default)]
+    pub expected: Option<Vec<RevertOp>>,
     pub rolled_back: bool,
 }
 
@@ -62,7 +68,7 @@ impl SnapshotRecord {
     /// Returns human-readable `(before, after)` state descriptions, automatically
     /// synthesizing them from `operations` for older snapshot files created before diff fields existed.
     pub fn resolved_before_after(&self, zh: bool) -> (String, String) {
-        if !self.before_summary.is_empty() && !self.after_summary.is_empty() {
+        if zh && !self.before_summary.is_empty() && !self.after_summary.is_empty() {
             return (self.before_summary.clone(), self.after_summary.clone());
         }
         let Some(first) = self.operations.first() else {
@@ -73,11 +79,9 @@ impl SnapshotRecord {
             };
         };
         match first {
-            RevertOp::RestoreValue {
-                name, previous, ..
-            } => {
-                let is_block_or_disable = name.eq_ignore_ascii_case("LegacyDisable")
-                    || name.starts_with('{');
+            RevertOp::RestoreValue { name, previous, .. } => {
+                let is_block_or_disable =
+                    name.eq_ignore_ascii_case("LegacyDisable") || name.starts_with('{');
                 match (previous.is_some(), is_block_or_disable, zh) {
                     (false, true, true) => (
                         "已启用（未设置禁用/屏蔽标记）".to_string(),
@@ -95,10 +99,9 @@ impl SnapshotRecord {
                         format!("Disabled / Blocked ({name} set)"),
                         "Restored to Enabled (flag removed)".to_string(),
                     ),
-                    (false, false, true) => (
-                        format!("原无键值 {name}"),
-                        format!("已写入键值 {name}"),
-                    ),
+                    (false, false, true) => {
+                        (format!("原无键值 {name}"), format!("已写入键值 {name}"))
+                    }
                     (false, false, false) => (
                         format!("Value {name} absent"),
                         format!("Value {name} written"),
@@ -131,7 +134,10 @@ impl SnapshotRecord {
                     format!("Backed up & deleted key tree ({path})"),
                 ),
                 (None, true) => ("原键不存在".to_string(), format!("已创建注册表键 ({path})")),
-                (None, false) => ("Key did not exist".to_string(), format!("Created key ({path})")),
+                (None, false) => (
+                    "Key did not exist".to_string(),
+                    format!("Created key ({path})"),
+                ),
             },
             RevertOp::RestoreFileHiddenAttr { was_hidden, .. } => match (*was_hidden, zh) {
                 (false, true) => (
@@ -156,10 +162,22 @@ impl SnapshotRecord {
                 path,
                 ..
             } => match (*existed_before, zh) {
-                (false, true) => ("原无此发送到目标".to_string(), format!("已新增发送到快捷方式 ({path})")),
-                (false, false) => ("SendTo target absent".to_string(), format!("Created SendTo shortcut ({path})")),
-                (true, true) => ("原发送到文件存在".to_string(), format!("已备份并删除发送到项 ({path})")),
-                (true, false) => ("SendTo file existed".to_string(), format!("Backed up & removed ({path})")),
+                (false, true) => (
+                    "原无此发送到目标".to_string(),
+                    format!("已新增发送到快捷方式 ({path})"),
+                ),
+                (false, false) => (
+                    "SendTo target absent".to_string(),
+                    format!("Created SendTo shortcut ({path})"),
+                ),
+                (true, true) => (
+                    "原发送到文件存在".to_string(),
+                    format!("已备份并删除发送到项 ({path})"),
+                ),
+                (true, false) => (
+                    "SendTo file existed".to_string(),
+                    format!("Backed up & removed ({path})"),
+                ),
             },
             RevertOp::RestoreScriptFile {
                 existed_before,
@@ -278,11 +296,11 @@ pub fn resolve_portable_data_dir(
 }
 
 fn is_dir_writable(dir: &Path) -> bool {
-    if std::fs::create_dir_all(dir).is_err() {
+    if reject_links(dir).is_err() || std::fs::create_dir_all(dir).is_err() {
         return false;
     }
     let probe = dir.join(format!(".frcm_write_probe_{}", std::process::id()));
-    match std::fs::write(&probe, b"ok") {
+    match atomic_write(&probe, b"ok", false) {
         Ok(()) => {
             let _ = std::fs::remove_file(&probe);
             true
@@ -298,14 +316,26 @@ pub fn new_snapshot_id() -> (String, u64) {
     let secs = now.as_secs();
     let millis = now.subsec_millis();
     let seq = SNAPSHOT_SEQ.fetch_add(1, Ordering::Relaxed);
-    (format!("snap-{secs}-{millis:03}-{seq:03}"), secs)
+    (
+        format!(
+            "snap-{secs}-{millis:03}-{seq:03}-{}-{}",
+            std::process::id(),
+            now.subsec_nanos()
+        ),
+        secs,
+    )
 }
 
 pub trait SnapshotStore {
     fn save(&mut self, record: &mut SnapshotRecord) -> Result<(), MutationError>;
     fn list(&self) -> Result<Vec<SnapshotRecord>, MutationError>;
     fn load(&self, id: &str) -> Result<SnapshotRecord, MutationError>;
-    fn mark_rolled_back(&mut self, id: &str) -> Result<(), MutationError>;
+    fn update(&mut self, record: SnapshotRecord) -> Result<(), MutationError>;
+    fn mark_rolled_back(&mut self, id: &str) -> Result<(), MutationError> {
+        let mut rec = self.load(id)?;
+        rec.rolled_back = true;
+        self.update(rec)
+    }
 }
 
 /// Portable filesystem snapshot store saving `<id>.json` and `<id>.reg` inside `data/backups/`.
@@ -328,7 +358,12 @@ impl FileSnapshotStore {
 /// (`[A-Za-z0-9_-]`) so caller-supplied IDs (e.g., via MCP) can never traverse
 /// outside the backups directory.
 pub fn validate_snapshot_id(id: &str) -> Result<(), MutationError> {
-    if id.is_empty()
+    let upper = id.to_ascii_uppercase();
+    if matches!(upper.as_str(), "CON" | "NUL" | "AUX" | "PRN")
+        || (upper.len() == 4
+            && (upper.starts_with("COM") || upper.starts_with("LPT"))
+            && upper.as_bytes()[3].is_ascii_digit())
+        || id.is_empty()
         || id.len() > 128
         || !id
             .bytes()
@@ -345,6 +380,7 @@ impl FileSnapshotStore {
     fn safe_snapshot_path(&self, id: &str, ext: &str) -> Result<PathBuf, MutationError> {
         validate_snapshot_id(id)?;
         let candidate = self.backups_dir.join(format!("{id}.{ext}"));
+        reject_links(&candidate).map_err(|e| MutationError::SnapshotFailed(e.to_string()))?;
         if self.backups_dir.exists() && candidate.exists() {
             let base = std::fs::canonicalize(&self.backups_dir)
                 .map_err(|e| MutationError::SnapshotFailed(format!("校验备份目录失败: {e}")))?;
@@ -360,9 +396,122 @@ impl FileSnapshotStore {
     }
 }
 
+// The JSON stays readable. The seal binds its semantic contents to the Windows
+// account. This cannot distinguish malicious code running as the same account.
+#[cfg(windows)]
+#[derive(serde::Serialize, serde::Deserialize)]
+struct SignedRecord {
+    #[serde(flatten)]
+    record: SnapshotRecord,
+    seal: Vec<u8>,
+}
+
+#[cfg(windows)]
+fn record_digest(rec: &SnapshotRecord) -> Result<[u8; 32], MutationError> {
+    use windows_sys::Win32::Security::Cryptography::{
+        CryptHashCertificate2, BCRYPT_SHA256_ALGORITHM,
+    };
+    let raw = serde_json::to_vec(rec).map_err(|e| MutationError::SnapshotFailed(e.to_string()))?;
+    let mut digest = [0u8; 32];
+    let mut len = 32;
+    let count = raw
+        .len()
+        .try_into()
+        .map_err(|_| MutationError::SnapshotFailed("Snapshot too large".into()))?;
+    // SAFETY: both buffers remain valid for the lengths passed to CNG.
+    if unsafe {
+        CryptHashCertificate2(
+            BCRYPT_SHA256_ALGORITHM,
+            0,
+            std::ptr::null(),
+            raw.as_ptr(),
+            count,
+            digest.as_mut_ptr(),
+            &mut len,
+        )
+    } == 0
+        || len != 32
+    {
+        return Err(MutationError::SnapshotFailed("Digest failed".into()));
+    }
+    Ok(digest)
+}
+
+#[cfg(windows)]
+fn protect_bytes(bytes: &mut [u8], seal: bool) -> Result<Vec<u8>, MutationError> {
+    use std::ptr::{null, null_mut};
+    use windows_sys::Win32::{Foundation::LocalFree, Security::Cryptography::*};
+    let error = || MutationError::SnapshotFailed("Windows snapshot integrity check failed".into());
+    let input = CRYPT_INTEGER_BLOB {
+        cbData: bytes.len().try_into().map_err(|_| error())?,
+        pbData: bytes.as_mut_ptr(),
+    };
+    let mut out = CRYPT_INTEGER_BLOB {
+        cbData: 0,
+        pbData: null_mut(),
+    };
+    // SAFETY: DPAPI retains no pointers. Successful output belongs to LocalFree.
+    unsafe {
+        let ok = if seal {
+            CryptProtectData(
+                &input,
+                null(),
+                null(),
+                null(),
+                null(),
+                CRYPTPROTECT_UI_FORBIDDEN,
+                &mut out,
+            )
+        } else {
+            CryptUnprotectData(
+                &input,
+                null_mut(),
+                null(),
+                null(),
+                null(),
+                CRYPTPROTECT_UI_FORBIDDEN,
+                &mut out,
+            )
+        };
+        if ok == 0 || out.pbData.is_null() {
+            return Err(error());
+        }
+        let result = std::slice::from_raw_parts(out.pbData, out.cbData as usize).to_vec();
+        LocalFree(out.pbData.cast());
+        Ok(result)
+    }
+}
+
+fn encode_record(record: &SnapshotRecord) -> Result<Vec<u8>, MutationError> {
+    #[cfg(windows)]
+    let record = SignedRecord {
+        seal: protect_bytes(&mut record_digest(record)?, true)?,
+        record: record.clone(),
+    };
+    serde_json::to_vec_pretty(&record).map_err(|e| MutationError::SnapshotFailed(e.to_string()))
+}
+
+fn decode_record(content: &str) -> Result<SnapshotRecord, MutationError> {
+    #[cfg(windows)]
+    {
+        let mut signed: SignedRecord = serde_json::from_str(content)
+            .map_err(|e| MutationError::SnapshotFailed(e.to_string()))?;
+        if signed.seal.len() > 4096
+            || protect_bytes(&mut signed.seal, false)? != record_digest(&signed.record)?
+        {
+            return Err(MutationError::SnapshotFailed("Snapshot changed".into()));
+        }
+        Ok(signed.record)
+    }
+    #[cfg(not(windows))]
+    serde_json::from_str(content).map_err(|e| MutationError::SnapshotFailed(e.to_string()))
+}
+
 impl SnapshotStore for FileSnapshotStore {
     fn save(&mut self, record: &mut SnapshotRecord) -> Result<(), MutationError> {
         validate_snapshot_id(&record.id)?;
+        reject_links(&self.backups_dir)
+            .map_err(|e| MutationError::SnapshotFailed(e.to_string()))?;
         std::fs::create_dir_all(&self.backups_dir)
             .map_err(|e| MutationError::SnapshotFailed(format!("无法创建备份目录: {e}")))?;
 
@@ -375,21 +524,26 @@ impl SnapshotStore for FileSnapshotStore {
         for unit in reg_script.encode_utf16() {
             utf16_bytes.extend_from_slice(&unit.to_le_bytes());
         }
-        std::fs::write(&reg_path, utf16_bytes)
+        atomic_write(&reg_path, &utf16_bytes, false)
             .map_err(|e| MutationError::SnapshotFailed(format!("写入 .reg 备份失败: {e}")))?;
 
         record.reg_backup_file = Some(reg_file_name);
         let json_path = self.safe_snapshot_path(&record.id, "json")?;
-        let json = serde_json::to_string_pretty(record)
-            .map_err(|e| MutationError::SnapshotFailed(format!("序列化快照失败: {e}")))?;
-        std::fs::write(&json_path, json)
+        let json = encode_record(record)?;
+        atomic_write(&json_path, &json, false)
             .map_err(|e| MutationError::SnapshotFailed(format!("写入快照 JSON 失败: {e}")))?;
 
         Ok(())
     }
 
     fn list(&self) -> Result<Vec<SnapshotRecord>, MutationError> {
-        if !self.backups_dir.exists() {
+        reject_links(&self.backups_dir)
+            .map_err(|e| MutationError::SnapshotFailed(e.to_string()))?;
+        if !self
+            .backups_dir
+            .try_exists()
+            .map_err(|e| MutationError::SnapshotFailed(e.to_string()))?
+        {
             return Ok(Vec::new());
         }
         let entries = std::fs::read_dir(&self.backups_dir)
@@ -400,9 +554,9 @@ impl SnapshotStore for FileSnapshotStore {
             if path.extension().and_then(|s| s.to_str()) != Some("json") {
                 continue;
             }
-            if let Ok(content) = std::fs::read_to_string(&path) {
-                if let Ok(rec) = serde_json::from_str::<SnapshotRecord>(&content) {
-                    records.push(rec);
+            if let Some(id) = path.file_stem().and_then(|n| n.to_str()) {
+                if let Ok(rec) = self.load(id) {
+                    records.push(rec)
                 }
             }
         }
@@ -418,19 +572,19 @@ impl SnapshotStore for FileSnapshotStore {
         let json_path = self.safe_snapshot_path(id, "json")?;
         let content = std::fs::read_to_string(&json_path)
             .map_err(|_| MutationError::SnapshotNotFound(id.to_string()))?;
-        serde_json::from_str(&content)
-            .map_err(|e| MutationError::SnapshotFailed(format!("解析快照失败: {e}")))
+        decode_record(&content).and_then(|r| {
+            if r.id == id {
+                Ok(r)
+            } else {
+                Err(MutationError::SnapshotFailed("ID mismatch".into()))
+            }
+        })
     }
 
-    fn mark_rolled_back(&mut self, id: &str) -> Result<(), MutationError> {
-        let mut rec = self.load(id)?;
-        rec.rolled_back = true;
-        let json_path = self.safe_snapshot_path(id, "json")?;
-        let json = serde_json::to_string_pretty(&rec)
-            .map_err(|e| MutationError::SnapshotFailed(format!("序列化快照失败: {e}")))?;
-        std::fs::write(&json_path, json)
-            .map_err(|e| MutationError::SnapshotFailed(format!("更新快照状态失败: {e}")))?;
-        Ok(())
+    fn update(&mut self, rec: SnapshotRecord) -> Result<(), MutationError> {
+        let path = self.safe_snapshot_path(&rec.id, "json")?;
+        atomic_write(&path, &encode_record(&rec)?, true)
+            .map_err(|e| MutationError::SnapshotFailed(e.to_string()))
     }
 }
 
@@ -477,13 +631,99 @@ impl SnapshotStore for MemorySnapshotStore {
             .ok_or_else(|| MutationError::SnapshotNotFound(id.to_string()))
     }
 
-    fn mark_rolled_back(&mut self, id: &str) -> Result<(), MutationError> {
-        let rec = self
+    fn update(&mut self, rec: SnapshotRecord) -> Result<(), MutationError> {
+        let pos = self
             .records
-            .iter_mut()
-            .find(|r| r.id == id)
-            .ok_or_else(|| MutationError::SnapshotNotFound(id.to_string()))?;
-        rec.rolled_back = true;
+            .iter()
+            .position(|r| r.id == rec.id)
+            .ok_or_else(|| MutationError::SnapshotNotFound(rec.id.clone()))?;
+        self.records[pos] = rec;
         Ok(())
     }
+}
+
+pub fn atomic_write(path: &Path, data: &[u8], replace: bool) -> std::io::Result<()> {
+    use std::io::Write;
+    reject_links(path)?;
+    let tmp = path.with_extension(format!("{}.tmp", new_snapshot_id().0));
+    let mut file = std::fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(&tmp)?;
+    file.write_all(data)?;
+    file.sync_all()?;
+    drop(file);
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn MoveFileExW(src: *const u16, dst: *const u16, flags: u32) -> i32;
+        }
+        let wide = |p: &Path| p.as_os_str().encode_wide().chain([0]).collect::<Vec<_>>();
+        let (src, dst) = (wide(&tmp), wide(path));
+        // SAFETY: both buffers are valid for the call, NUL terminated.
+        if unsafe { MoveFileExW(src.as_ptr(), dst.as_ptr(), 8 | u32::from(replace)) } == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    if replace {
+        std::fs::rename(tmp, path)
+    } else {
+        std::fs::hard_link(&tmp, path)?;
+        std::fs::remove_file(tmp)
+    }
+}
+pub fn reject_links(path: &Path) -> std::io::Result<()> {
+    for part in path.ancestors().filter(|p| !p.as_os_str().is_empty()) {
+        match std::fs::symlink_metadata(part) {
+            Ok(m) => {
+                #[cfg(windows)]
+                let linked = {
+                    use std::os::windows::fs::MetadataExt;
+                    m.file_attributes() & 0x400 != 0
+                };
+                #[cfg(not(windows))]
+                let linked = m.is_symlink();
+                if linked {
+                    return Err(std::io::Error::other("unsafe reparse point"));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+pub fn local_offset(secs: u64) -> i64 {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn FileTimeToSystemTime(file: *const u64, time: *mut [u16; 8]) -> i32;
+        fn SystemTimeToTzSpecificLocalTime(
+            zone: *const std::ffi::c_void,
+            time: *const [u16; 8],
+            local: *mut [u16; 8],
+        ) -> i32;
+        fn SystemTimeToFileTime(time: *const [u16; 8], file: *mut u64) -> i32;
+    }
+    let utc = secs.saturating_add(11644473600).saturating_mul(10000000);
+    let (mut t, mut l, mut local) = ([0; 8], [0; 8], 0u64);
+    // SAFETY: FILETIME is two DWORDs and SYSTEMTIME is eight WORDs.
+    unsafe {
+        if FileTimeToSystemTime(&utc, &mut t) != 0
+            && SystemTimeToTzSpecificLocalTime(std::ptr::null(), &t, &mut l) != 0
+            && SystemTimeToFileTime(&l, &mut local) != 0
+        {
+            return (local / 10000000) as i64 - (utc / 10000000) as i64;
+        }
+    }
+    0
+}
+#[cfg(not(windows))]
+pub fn local_offset(_: u64) -> i64 {
+    0
 }

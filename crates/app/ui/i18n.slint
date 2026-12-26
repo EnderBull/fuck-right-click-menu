@@ -86,10 +86,10 @@ export global I18n {
     out property <string> btn-rollback-this: zh ? "一键回滚此条修改" : "Rollback This Change";
     out property <string> btn-already-rolled-back: zh ? "该记录已回滚" : "Already Rolled Back";
     out property <string> btn-copy-path: zh ? "复制路径" : "Copy Path";
-    out property <string> btn-open-regedit: zh ? "在注册表编辑器中定位" : "Open in Regedit";
+    out property <string> btn-open-regedit: zh ? "打开注册表编辑器" : "Open in Regedit";
     out property <string> btn-edit-item: zh ? "编辑此菜单项" : "Edit Menu Item";
     out property <string> btn-delete-arm: zh ? "备份并物理删除" : "Backup & Delete";
-    out property <string> btn-delete-confirm: zh ? "再次点击确认删除（已保护备份）" : "Click Again to Confirm Delete";
+    out property <string> btn-delete-confirm: zh ? "再次点击确认备份并删除" : "Click Again to Confirm Delete";
     out property <string> items-unit: zh ? "项" : "items";
 
     // Phase 4 Custom Menu & SendTo Editor Modal
@@ -181,8 +181,8 @@ export global I18n {
     out property <string> preset-copy-json-btn: zh ? "复制方案 JSON" : "Copy JSON";
     out property <string> preset-import-title: zh ? "导入方案与差异预览" : "Import Preset with Diff Preview";
     out property <string> preset-import-desc: zh
-        ? "选择一份 JSON 方案后，软件会先与本机状态逐项比对并列出变更预览；系统核心保护项自动拦截，应用后生成单份原子快照支持一次全部撤销。"
-        : "Load a JSON preset to preview every change before writing. System-critical items stay protected and one atomic snapshot lets you undo everything at once.";
+        ? "选择一份 JSON 方案后，软件会先与本机状态逐项比对并列出变更预览；系统核心保护项自动拦截，应用后生成单份批量快照支持一次全部撤销。"
+        : "Load a JSON preset to preview every change before writing. System-critical items stay protected and one batch snapshot lets you undo everything at once.";
     out property <string> preset-choose-btn: zh ? "选择方案 JSON 文件..." : "Choose Preset JSON...";
     out property <string> preset-clear-btn: zh ? "清除预览" : "Clear Preview";
     out property <string> preset-apply-btn: zh ? "自动备份并应用方案" : "Backup & Apply Preset";

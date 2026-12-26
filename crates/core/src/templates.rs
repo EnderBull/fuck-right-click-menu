@@ -160,7 +160,7 @@ pub fn template_id_from_key_name(raw_name: &str) -> Option<String> {
 
 /// Returns the curated library of zero-dependency, Windows-native practical context menu templates.
 /// Every PowerShell-based template invokes a dedicated `-File` script so Explorer arguments are
-/// strictly bound as literal strings (`param([string]$TargetPath)`) with zero code injection risk.
+/// strictly bound as literal strings (`param([string]$TargetPath)`) without interpolating Explorer arguments into source.
 pub fn builtin_templates() -> Vec<MenuTemplate> {
     vec![
         MenuTemplate {
@@ -172,9 +172,9 @@ pub fn builtin_templates() -> Vec<MenuTemplate> {
             category: TemplateCategory::Clipboard,
             shift_only_by_default: false,
             helper_script: Some(
-                "param([string]$TargetPath)\r\n\
+                "param([string]$TargetPath)\r\n$ErrorActionPreference = 'Stop'\r\nif (-not $TargetPath.EndsWith('|')) { exit 1 }\r\n\
                  if ($TargetPath) {\r\n\
-                 \t$clean = $TargetPath.TrimEnd('\"')\r\n\
+                 \t$clean = $TargetPath.Substring(0,$TargetPath.Length-1)\r\n\
                  \tSet-Clipboard -Value $clean\r\n\
                  }\r\n"
                     .to_string(),
@@ -182,14 +182,14 @@ pub fn builtin_templates() -> Vec<MenuTemplate> {
             entries: vec![
                 TemplateEntrySpec {
                     scope: MenuScope::AllFiles,
-                    command: r#"powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "{{SCRIPT_PATH}}" "%1""#.to_string(),
+                    command: r#""%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "{{SCRIPT_PATH}}" "%1|""#.to_string(),
                     icon_location: Some(r"imageres.dll,-5302".to_string()),
                     extended_shift_only: false,
                     position: CustomMenuPosition::Default,
                 },
                 TemplateEntrySpec {
                     scope: MenuScope::Directory,
-                    command: r#"powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "{{SCRIPT_PATH}}" "%1""#.to_string(),
+                    command: r#""%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "{{SCRIPT_PATH}}" "%1|""#.to_string(),
                     icon_location: Some(r"imageres.dll,-5302".to_string()),
                     extended_shift_only: false,
                     position: CustomMenuPosition::Default,
@@ -205,9 +205,9 @@ pub fn builtin_templates() -> Vec<MenuTemplate> {
             category: TemplateCategory::Clipboard,
             shift_only_by_default: false,
             helper_script: Some(
-                "param([string]$TargetPath)\r\n\
+                "param([string]$TargetPath)\r\n$ErrorActionPreference = 'Stop'\r\nif (-not $TargetPath.EndsWith('|')) { exit 1 }\r\n\
                  if ($TargetPath) {\r\n\
-                 \t$clean = $TargetPath.TrimEnd('\"')\r\n\
+                 \t$clean = $TargetPath.Substring(0,$TargetPath.Length-1)\r\n\
                  \t$name = Split-Path -Leaf -- $clean\r\n\
                  \tif ($name) { Set-Clipboard -Value $name }\r\n\
                  }\r\n"
@@ -216,14 +216,14 @@ pub fn builtin_templates() -> Vec<MenuTemplate> {
             entries: vec![
                 TemplateEntrySpec {
                     scope: MenuScope::AllFiles,
-                    command: r#"powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "{{SCRIPT_PATH}}" "%1""#.to_string(),
+                    command: r#""%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "{{SCRIPT_PATH}}" "%1|""#.to_string(),
                     icon_location: Some(r"shell32.dll,-16763".to_string()),
                     extended_shift_only: false,
                     position: CustomMenuPosition::Default,
                 },
                 TemplateEntrySpec {
                     scope: MenuScope::Directory,
-                    command: r#"powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "{{SCRIPT_PATH}}" "%1""#.to_string(),
+                    command: r#""%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "{{SCRIPT_PATH}}" "%1|""#.to_string(),
                     icon_location: Some(r"shell32.dll,-16763".to_string()),
                     extended_shift_only: false,
                     position: CustomMenuPosition::Default,
@@ -241,7 +241,7 @@ pub fn builtin_templates() -> Vec<MenuTemplate> {
             helper_script: None,
             entries: vec![TemplateEntrySpec {
                 scope: MenuScope::AllFiles,
-                command: r#"notepad.exe "%1""#.to_string(),
+                command: r#""%SystemRoot%\System32\notepad.exe" "%1""#.to_string(),
                 icon_location: Some(r"notepad.exe,0".to_string()),
                 extended_shift_only: false,
                 position: CustomMenuPosition::Default,
@@ -256,34 +256,55 @@ pub fn builtin_templates() -> Vec<MenuTemplate> {
             category: TemplateCategory::Terminal,
             shift_only_by_default: false,
             helper_script: Some(
-                "param([string]$TargetDir)\r\n\
+                "param([string]$TargetDir)\r\n$ErrorActionPreference = 'Stop'\r\nif (-not $TargetDir.EndsWith('|')) { exit 1 }\r\n\
                  if (-not $TargetDir) { exit 0 }\r\n\
-                 $dir = $TargetDir.TrimEnd('\"')\r\n\
-                 if (Get-Command wt.exe -ErrorAction SilentlyContinue) {\r\n\
-                 \tStart-Process wt.exe -WorkingDirectory $dir -ArgumentList '-d', '.'\r\n\
-                 } else {\r\n\
-                 \tStart-Process powershell.exe -WorkingDirectory $dir\r\n\
-                 }\r\n"
+                 $dir = $TargetDir.Substring(0,$TargetDir.Length-1)\r\n\
+                 $start=New-Object System.Diagnostics.ProcessStartInfo\r\n\
+                 $start.WorkingDirectory=$dir\r\n\
+                 $start.UseShellExecute=$true\r\n\
+                 $wt=Join-Path $env:LOCALAPPDATA 'Microsoft\\WindowsApps\\wt.exe'\r\n\
+                 $ps=Join-Path $PSHOME 'powershell.exe'\r\n\
+                 $psArgs='-NoProfile -NoExit -Command \"Set-Location -LiteralPath ([Environment]::CurrentDirectory)\"'\r\n\
+                 if ([IO.File]::Exists($wt)) {\r\n\
+                     $start.FileName=$wt\r\n\
+                     $start.Arguments='-d .'\r\n\
+                     if ($dir.Contains('[') -or $dir.Contains(']')) {\r\n\
+                         $start.Arguments += ' \"' + $ps + '\" ' + $psArgs\r\n\
+                     }\r\n\
+                     # The wrapper may itself own the last tab. Keep it alive for the wt.exe handoff.\r\n\
+                     $launcher=$null\r\n\
+                     try {\r\n\
+                         $launcher=[Diagnostics.Process]::Start($start)\r\n\
+                         if (!$launcher -or !$launcher.WaitForExit(2500) -or $launcher.ExitCode -eq 0) { return }\r\n\
+                     } catch [System.ComponentModel.Win32Exception] {\r\n\
+                         if ($_.Exception.NativeErrorCode -notin 2,3) { throw }\r\n\
+                     } finally {\r\n\
+                         if ($launcher) { $launcher.Dispose() }\r\n\
+                     }\r\n\
+                 }\r\n\
+                 $start.FileName=$ps\r\n\
+                 $start.Arguments=$psArgs\r\n\
+                 [void][Diagnostics.Process]::Start($start)\r\n"
                     .to_string(),
             ),
             entries: vec![
                 TemplateEntrySpec {
                     scope: MenuScope::Directory,
-                    command: r#"powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "{{SCRIPT_PATH}}" "%V""#.to_string(),
+                    command: r#""%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "{{SCRIPT_PATH}}" "%V|""#.to_string(),
                     icon_location: Some(r"powershell.exe,0".to_string()),
                     extended_shift_only: false,
                     position: CustomMenuPosition::Default,
                 },
                 TemplateEntrySpec {
                     scope: MenuScope::DirectoryBackground,
-                    command: r#"powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "{{SCRIPT_PATH}}" "%V""#.to_string(),
+                    command: r#""%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "{{SCRIPT_PATH}}" "%V|""#.to_string(),
                     icon_location: Some(r"powershell.exe,0".to_string()),
                     extended_shift_only: false,
                     position: CustomMenuPosition::Default,
                 },
                 TemplateEntrySpec {
                     scope: MenuScope::DesktopBackground,
-                    command: r#"powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "{{SCRIPT_PATH}}" "%V""#.to_string(),
+                    command: r#""%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "{{SCRIPT_PATH}}" "%V|""#.to_string(),
                     icon_location: Some(r"powershell.exe,0".to_string()),
                     extended_shift_only: false,
                     position: CustomMenuPosition::Default,
@@ -294,35 +315,33 @@ pub fn builtin_templates() -> Vec<MenuTemplate> {
             id: "open_admin_terminal".to_string(),
             name_zh: "以管理员身份打开终端".to_string(),
             name_en: "Open Admin Terminal Here".to_string(),
-            desc_zh: "在当前目录空白或桌面空白处一键拉起管理员权限的 Windows Terminal / PowerShell。".to_string(),
+            desc_zh: "在当前目录空白或桌面空白处一键拉起管理员权限的 PowerShell。".to_string(),
             desc_en: "Launch an elevated Administrator terminal at the current folder or desktop.".to_string(),
             category: TemplateCategory::Terminal,
             shift_only_by_default: false,
             helper_script: Some(
-                "param([string]$TargetDir)\r\n\
+                "param([string]$TargetDir)\r\n$ErrorActionPreference = 'Stop'\r\nif (-not $TargetDir.EndsWith('|')) { exit 1 }\r\n\
                  if (-not $TargetDir) { exit 0 }\r\n\
-                 $dir = $TargetDir.TrimEnd('\"')\r\n\
-                 $escaped = $dir.Replace(\"'\", \"''\")\r\n\
-                 $cmd = \"Set-Location -LiteralPath '$escaped'\"\r\n\
-                 $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($cmd))\r\n\
-                 if (Get-Command wt.exe -ErrorAction SilentlyContinue) {\r\n\
-                 \tStart-Process wt.exe -Verb RunAs -ArgumentList @('powershell.exe', '-NoExit', '-EncodedCommand', $encoded)\r\n\
-                 } else {\r\n\
-                 \tStart-Process powershell.exe -Verb RunAs -ArgumentList @('-NoExit', '-EncodedCommand', $encoded)\r\n\
-                 }\r\n"
+                 $dir = $TargetDir.Substring(0,$TargetDir.Length-1)\r\n\
+                 $ps = Join-Path $PSHOME 'powershell.exe'\r\n\
+                 $start=New-Object System.Diagnostics.ProcessStartInfo\r\n\
+                 $start.WorkingDirectory=$dir\r\n\
+                 $start.UseShellExecute=$true\r\n\
+                 $start.FileName=$ps; $start.Verb='runas'; $start.Arguments='-NoProfile -NoExit -Command \"Set-Location -LiteralPath ([Environment]::CurrentDirectory)\"'\r\n\
+                 [void][Diagnostics.Process]::Start($start)\r\n"
                     .to_string(),
             ),
             entries: vec![
                 TemplateEntrySpec {
                     scope: MenuScope::DirectoryBackground,
-                    command: r#"powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "{{SCRIPT_PATH}}" "%V""#.to_string(),
+                    command: r#""%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "{{SCRIPT_PATH}}" "%V|""#.to_string(),
                     icon_location: Some(r"imageres.dll,-78".to_string()),
                     extended_shift_only: false,
                     position: CustomMenuPosition::Default,
                 },
                 TemplateEntrySpec {
                     scope: MenuScope::DesktopBackground,
-                    command: r#"powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "{{SCRIPT_PATH}}" "%V""#.to_string(),
+                    command: r#""%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "{{SCRIPT_PATH}}" "%V|""#.to_string(),
                     icon_location: Some(r"imageres.dll,-78".to_string()),
                     extended_shift_only: false,
                     position: CustomMenuPosition::Default,
@@ -337,25 +356,32 @@ pub fn builtin_templates() -> Vec<MenuTemplate> {
             desc_en: "Open classic Command Prompt (cmd.exe) directly inside the selected folder.".to_string(),
             category: TemplateCategory::Terminal,
             shift_only_by_default: false,
-            helper_script: None,
+            helper_script: Some("param([string]$TargetDir)\r\n$ErrorActionPreference='Stop'\r\n\
+                 if (-not $TargetDir.EndsWith('|')) { exit 1 }\r\n\
+                 $dir=$TargetDir.Substring(0,$TargetDir.Length-1)\r\n\
+                 $start=New-Object System.Diagnostics.ProcessStartInfo\r\n\
+                 $start.WorkingDirectory=$dir\r\n\
+                 $start.UseShellExecute=$true\r\n\
+                 $start.FileName=Join-Path ([Environment]::SystemDirectory) 'cmd.exe'; $start.Arguments='/d /k'\r\n\
+                 [void][Diagnostics.Process]::Start($start)\r\n".to_string()),
             entries: vec![
                 TemplateEntrySpec {
                     scope: MenuScope::Directory,
-                    command: r#"cmd.exe /s /k "pushd "%V"""#.to_string(),
+                    command: r#""%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "{{SCRIPT_PATH}}" "%V|""#.to_string(),
                     icon_location: Some(r"cmd.exe,0".to_string()),
                     extended_shift_only: false,
                     position: CustomMenuPosition::Default,
                 },
                 TemplateEntrySpec {
                     scope: MenuScope::DirectoryBackground,
-                    command: r#"cmd.exe /s /k "pushd "%V"""#.to_string(),
+                    command: r#""%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "{{SCRIPT_PATH}}" "%V|""#.to_string(),
                     icon_location: Some(r"cmd.exe,0".to_string()),
                     extended_shift_only: false,
                     position: CustomMenuPosition::Default,
                 },
                 TemplateEntrySpec {
                     scope: MenuScope::DesktopBackground,
-                    command: r#"cmd.exe /s /k "pushd "%V"""#.to_string(),
+                    command: r#""%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "{{SCRIPT_PATH}}" "%V|""#.to_string(),
                     icon_location: Some(r"cmd.exe,0".to_string()),
                     extended_shift_only: false,
                     position: CustomMenuPosition::Default,
@@ -371,9 +397,9 @@ pub fn builtin_templates() -> Vec<MenuTemplate> {
             category: TemplateCategory::Utility,
             shift_only_by_default: false,
             helper_script: Some(
-                "param([string]$TargetPath)\r\n\
+                "param([string]$TargetPath)\r\n$ErrorActionPreference = 'Stop'\r\nif (-not $TargetPath.EndsWith('|')) { exit 1 }\r\n\
                  if (-not $TargetPath) { exit 0 }\r\n\
-                 $clean = $TargetPath.TrimEnd('\"')\r\n\
+                 $clean = $TargetPath.Substring(0,$TargetPath.Length-1)\r\n\
                  $h = (Get-FileHash -LiteralPath $clean -Algorithm SHA256).Hash\r\n\
                  Set-Clipboard -Value $h\r\n\
                  Write-Host ('File:   ' + $clean)\r\n\
@@ -384,7 +410,7 @@ pub fn builtin_templates() -> Vec<MenuTemplate> {
             ),
             entries: vec![TemplateEntrySpec {
                 scope: MenuScope::AllFiles,
-                command: r#"powershell.exe -NoProfile -ExecutionPolicy Bypass -File "{{SCRIPT_PATH}}" "%1""#.to_string(),
+                command: r#""%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -File "{{SCRIPT_PATH}}" "%1|""#.to_string(),
                 icon_location: Some(r"imageres.dll,-5356".to_string()),
                 extended_shift_only: false,
                 position: CustomMenuPosition::Default,
@@ -399,22 +425,41 @@ pub fn builtin_templates() -> Vec<MenuTemplate> {
             category: TemplateCategory::Utility,
             shift_only_by_default: true,
             helper_script: Some(
-                "param([string]$TargetDir)\r\n\
+                "param([string]$TargetDir)\r\n$ErrorActionPreference = 'Stop'\r\nif (-not $TargetDir.EndsWith('|')) { exit 1 }\r\n\
                  if (-not $TargetDir) { exit 0 }\r\n\
-                 $dir = $TargetDir.TrimEnd('\"')\r\n\
-                 if (-not (Test-Path -LiteralPath $dir -PathType Container)) { exit 0 }\r\n\
-                 Write-Host ('Target / 目标目录: ' + $dir) -ForegroundColor Yellow\r\n\
-                 $ans = Read-Host 'Type Y to permanently empty all items inside / 输入 Y 确认清空'\r\n\
-                 if ($ans -eq 'Y' -or $ans -eq 'y') {\r\n\
-                 \tGet-ChildItem -LiteralPath $dir -Force | Remove-Item -Recurse -Force\r\n\
-                 \tWrite-Host 'Done / 已清空' -ForegroundColor Green\r\n\
-                 \tStart-Sleep -Seconds 1\r\n\
-                 }\r\n"
+                 $dir = $TargetDir.Substring(0,$TargetDir.Length-1)\r\n\
+                 function Check-Local([string]$p) {\r\n\
+                   $x = Get-Item -LiteralPath $p -Force\r\n\
+                   if (!$x.PSIsContainer -or !$x.Parent -or $x.FullName.StartsWith('\\\\')) { throw 'Unsafe directory' }\r\n\
+                   $full = $x.FullName\r\n\
+                   foreach ($sys in @($env:windir,${env:ProgramFiles(x86)},$env:ProgramFiles,$env:ProgramData,$env:USERPROFILE,$env:PUBLIC)) {\r\n\
+                     if ($sys -and ($full -eq $sys -or $sys.StartsWith($full+'\\',[StringComparison]::OrdinalIgnoreCase) -or ($sys -ne $env:USERPROFILE -and $full.StartsWith($sys+'\\',[StringComparison]::OrdinalIgnoreCase)))) { throw 'Protected directory' }\r\n\
+                   }\r\n\
+                   while ($x) { if ($x.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Link refused' }; $x=$x.Parent }\r\n\
+                   return $full\r\n\
+                 }\r\n\
+                 function List-Safe([string]$p) {\r\n\
+                   foreach ($child in (Get-ChildItem -Force -LiteralPath (Check-Local $p))) {\r\n\
+                     if ($child.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Link refused' }\r\n\
+                     if ($child.PSIsContainer) { List-Safe $child.FullName }\r\n\
+                     $child\r\n\
+                   }\r\n\
+                 }\r\n\
+                 $dir=Check-Local $dir\r\n\
+                 $items=@(List-Safe $dir)\r\n\
+                 Write-Host $dir $items.Count\r\n\
+                 if ((Read-Host 'Permanently remove listed contents? Type Y') -ne 'Y') { exit }\r\n\
+                 foreach ($item in $items) {\r\n\
+                   $null=Check-Local ([IO.Path]::GetDirectoryName($item.FullName))\r\n\
+                   if ([IO.File]::GetAttributes($item.FullName) -band [IO.FileAttributes]::ReparsePoint) { throw 'Link refused' }\r\n\
+                   if ($item.PSIsContainer) { [IO.Directory]::Delete($item.FullName,$false) } else { [IO.File]::Delete($item.FullName) }\r\n\
+                 }\r\n\
+                 Write-Host 'Done / 已清空'\r\n"
                     .to_string(),
             ),
             entries: vec![TemplateEntrySpec {
                 scope: MenuScope::Directory,
-                command: r#"powershell.exe -NoProfile -ExecutionPolicy Bypass -File "{{SCRIPT_PATH}}" "%1""#.to_string(),
+                command: r#""%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -File "{{SCRIPT_PATH}}" "%1|""#.to_string(),
                 icon_location: Some(r"imageres.dll,-55".to_string()),
                 extended_shift_only: true,
                 position: CustomMenuPosition::Bottom,
@@ -431,7 +476,10 @@ pub fn find_template(id: &str) -> Option<MenuTemplate> {
 }
 
 /// Inspects a scan report and determines whether a built-in template is installed across its scopes.
-pub fn template_install_state(template: &MenuTemplate, report: &ScanReport) -> TemplateInstallState {
+pub fn template_install_state(
+    template: &MenuTemplate,
+    report: &ScanReport,
+) -> TemplateInstallState {
     let key_name = template.registry_key_name();
     let total = template.entries.len();
     if total == 0 {
@@ -465,4 +513,93 @@ pub fn installed_template_ids(report: &ScanReport) -> Vec<String> {
         .filter(|t| template_install_state(t, report) != TemplateInstallState::NotInstalled)
         .map(|t| t.id)
         .collect()
+}
+
+#[test]
+fn explorer_paths_are_data() {
+    let templates = builtin_templates();
+    assert_eq!(
+        templates
+            .iter()
+            .filter(|t| t.helper_script.is_some())
+            .count(),
+        7
+    );
+    for t in templates {
+        if let Some(body) = t.helper_script {
+            assert!(body.contains(".EndsWith('|')"));
+            assert!(!body.contains("Invoke-Expression"));
+            assert!(!body.contains("TrimEnd"));
+            for entry in t.entries {
+                assert!(entry.command.ends_with("\"%V|\"") || entry.command.ends_with("\"%1|\""));
+            }
+            if t.id == "empty_folder_contents" {
+                assert!(body.contains("ReparsePoint") && body.contains("!$x.Parent"));
+                assert!(!body.contains("Remove-Item"));
+            }
+        }
+    }
+}
+
+#[test]
+fn terminals_launch_visible_sessions_without_interpolating_paths() {
+    for id in ["open_cmd_here", "open_terminal_here", "open_admin_terminal"] {
+        let template = find_template(id).unwrap();
+        let script = template.helper_script.unwrap();
+        // The wrapper runs hidden. Inheriting its console leaves CMD and
+        // the PowerShell fallback alive without an interactive window.
+        assert!(script.contains("$start.UseShellExecute=$true"));
+        assert!(script.contains("$start.WorkingDirectory=$dir"));
+        if id != "open_cmd_here" {
+            // Windows PowerShell 5.1 can resolve a startup directory containing
+            // brackets as a wildcard. The process directory is still literal.
+            assert!(script.contains("Set-Location -LiteralPath ([Environment]::CurrentDirectory)"));
+        }
+        for line in script
+            .lines()
+            .filter(|line| line.contains("$start.Arguments"))
+        {
+            assert!(!line.contains("$dir") && !line.contains("$TargetDir"));
+        }
+        assert!(template
+            .entries
+            .iter()
+            .all(|e| e.command.ends_with("\"%V|\"")));
+    }
+}
+
+#[test]
+fn windows_terminal_preserves_default_profile_except_for_bracket_paths() {
+    let script = find_template("open_terminal_here")
+        .unwrap()
+        .helper_script
+        .unwrap();
+    let (terminal, fallback) = script.split_once("$start.FileName=$ps").unwrap();
+    let (default, brackets) = terminal
+        .split_once("if ($dir.Contains('[') -or $dir.Contains(']')) {")
+        .unwrap();
+    assert!(default.contains("$start.Arguments='-d .'\r\n"));
+    assert!(!default.contains("$start.Arguments +="));
+    assert!(brackets.contains(r#"$start.Arguments += ' "' + $ps + '" ' + $psArgs"#));
+    assert!(fallback.contains("$start.Arguments=$psArgs"));
+    assert!(script.contains(
+        r#"$psArgs='-NoProfile -NoExit -Command "Set-Location -LiteralPath ([Environment]::CurrentDirectory)"'"#
+    ));
+}
+
+#[test]
+fn terminal_handoff_waits_only_for_the_alias_and_never_retries_an_inflight_launch() {
+    let script = find_template("open_terminal_here")
+        .unwrap()
+        .helper_script
+        .unwrap();
+    let (wt, fallback) = script.split_once("$start.FileName=$ps").unwrap();
+    assert_eq!(wt.matches("::Start($start)").count(), 1);
+    assert!(wt.contains(
+        "if (!$launcher -or !$launcher.WaitForExit(2500) -or $launcher.ExitCode -eq 0) { return }"
+    ));
+    assert!(wt.contains("$launcher.Dispose()"));
+    assert!(!fallback.contains("WaitForExit"));
+    assert_eq!(fallback.matches("::Start($start)").count(), 1);
+    assert!(!script.contains(".Kill("));
 }

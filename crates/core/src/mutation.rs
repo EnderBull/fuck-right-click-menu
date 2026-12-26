@@ -64,6 +64,9 @@ pub enum MutationError {
     #[error("当前类型不支持该操作: {reason}")]
     UnsupportedAction { reason: String },
 
+    #[error("{0}")]
+    MissingTemplateDependency(&'static str),
+
     #[error("自动备份快照失败，已中止注册表修改: {0}")]
     SnapshotFailed(String),
 
@@ -121,8 +124,8 @@ impl<'a, R: RegistryStore, S: SnapshotStore> MutationEngine<'a, R, S> {
                 let (hive, path) = resolve_backing_key(self.reg, entry)?;
                 ensure_not_protected_root(&path)?;
 
-                let key_existed = self.reg.key_exists(hive, &path);
-                let prev = self.reg.get_value(hive, &path, "LegacyDisable");
+                let key_existed = self.reg.checked_exists(hive, &path)?;
+                let prev = self.reg.checked_value(hive, &path, "LegacyDisable")?;
                 let ops = vec![RevertOp::RestoreValue {
                     hive,
                     path: path.clone(),
@@ -142,14 +145,20 @@ impl<'a, R: RegistryStore, S: SnapshotStore> MutationEngine<'a, R, S> {
                     vec![entry.id.clone()],
                     ops,
                 )?;
-                self.reg
-                    .set_value(hive, &path, "LegacyDisable", &RegistryValue::Sz(String::new()))?;
+                self.transaction(&snap_id, |engine| {
+                    engine.reg.set_value(
+                        hive,
+                        &path,
+                        "LegacyDisable",
+                        &RegistryValue::Sz(String::new()),
+                    )?;
 
-                Ok(MutationOutcome {
-                    snapshot_id: snap_id,
-                    action,
-                    affected_count: 1,
-                    requires_explorer_restart: false,
+                    engine.complete(MutationOutcome {
+                        snapshot_id: snap_id.clone(),
+                        action,
+                        affected_count: 1,
+                        requires_explorer_restart: false,
+                    })
                 })
             }
             MenuKind::ClassicCom | MenuKind::Win11ModernCom => {
@@ -162,8 +171,10 @@ impl<'a, R: RegistryStore, S: SnapshotStore> MutationEngine<'a, R, S> {
                     })?;
 
                 let hive = RegistryHive::Hkcu;
-                let key_existed = self.reg.key_exists(hive, BLOCKED_EXTENSIONS_PATH);
-                let prev = self.reg.get_value(hive, BLOCKED_EXTENSIONS_PATH, &clsid);
+                let key_existed = self.reg.checked_exists(hive, BLOCKED_EXTENSIONS_PATH)?;
+                let prev = self
+                    .reg
+                    .checked_value(hive, BLOCKED_EXTENSIONS_PATH, &clsid)?;
                 let ops = vec![RevertOp::RestoreValue {
                     hive,
                     path: BLOCKED_EXTENSIONS_PATH.to_string(),
@@ -174,7 +185,8 @@ impl<'a, R: RegistryStore, S: SnapshotStore> MutationEngine<'a, R, S> {
 
                 let action = format!("无损屏蔽扩展: {} ({clsid})", entry.display_name);
                 let before_summary = format!("已启用（CLSID {clsid} 未被屏蔽）");
-                let after_summary = format!("已无损屏蔽（已将 {clsid} 写入 Shell Extensions\\Blocked）");
+                let after_summary =
+                    format!("已无损屏蔽（已将 {clsid} 写入 Shell Extensions\\Blocked）");
                 let snap_id = self.persist_snapshot(
                     &action,
                     &entry.display_name,
@@ -183,18 +195,20 @@ impl<'a, R: RegistryStore, S: SnapshotStore> MutationEngine<'a, R, S> {
                     vec![entry.id.clone()],
                     ops,
                 )?;
-                self.reg.set_value(
-                    hive,
-                    BLOCKED_EXTENSIONS_PATH,
-                    &clsid,
-                    &RegistryValue::Sz(String::new()),
-                )?;
+                self.transaction(&snap_id, |engine| {
+                    engine.reg.set_value(
+                        hive,
+                        BLOCKED_EXTENSIONS_PATH,
+                        &clsid,
+                        &RegistryValue::Sz(String::new()),
+                    )?;
 
-                Ok(MutationOutcome {
-                    snapshot_id: snap_id,
-                    action,
-                    affected_count: 1,
-                    requires_explorer_restart: true,
+                    engine.complete(MutationOutcome {
+                        snapshot_id: snap_id.clone(),
+                        action,
+                        affected_count: 1,
+                        requires_explorer_restart: true,
+                    })
                 })
             }
             MenuKind::ShellNew => {
@@ -209,12 +223,12 @@ impl<'a, R: RegistryStore, S: SnapshotStore> MutationEngine<'a, R, S> {
                     });
                 }
                 let disabled_path = format!("{active_path}{SHELL_NEW_DISABLED_SUFFIX}");
-                let active_tree = self
-                    .reg
-                    .snapshot_key_tree(hive, &active_path)?
-                    .ok_or_else(|| {
-                        MutationError::RegistryError(format!("未找到新建菜单键: {active_path}"))
-                    })?;
+                let active_tree =
+                    self.reg
+                        .snapshot_key_tree(hive, &active_path)?
+                        .ok_or_else(|| {
+                            MutationError::RegistryError(format!("未找到新建菜单键: {active_path}"))
+                        })?;
                 let prev_disabled = self.reg.snapshot_key_tree(hive, &disabled_path)?;
 
                 let ops = vec![
@@ -241,19 +255,20 @@ impl<'a, R: RegistryStore, S: SnapshotStore> MutationEngine<'a, R, S> {
                     vec![entry.id.clone()],
                     ops,
                 )?;
+                self.transaction(&snap_id, |engine| {
+                    let relocated = rekey_tree(&active_tree, &active_path, &disabled_path);
+                    if engine.reg.checked_exists(hive, &disabled_path)? {
+                        engine.reg.delete_key_tree(hive, &disabled_path)?;
+                    }
+                    engine.reg.restore_key_tree(&relocated)?;
+                    engine.reg.delete_key_tree(hive, &active_path)?;
 
-                let relocated = rekey_tree(&active_tree, &active_path, &disabled_path);
-                if self.reg.key_exists(hive, &disabled_path) {
-                    self.reg.delete_key_tree(hive, &disabled_path)?;
-                }
-                self.reg.restore_key_tree(&relocated)?;
-                self.reg.delete_key_tree(hive, &active_path)?;
-
-                Ok(MutationOutcome {
-                    snapshot_id: snap_id,
-                    action,
-                    affected_count: 1,
-                    requires_explorer_restart: false,
+                    engine.complete(MutationOutcome {
+                        snapshot_id: snap_id.clone(),
+                        action,
+                        affected_count: 1,
+                        requires_explorer_restart: false,
+                    })
                 })
             }
             MenuKind::SendTo => {
@@ -263,16 +278,23 @@ impl<'a, R: RegistryStore, S: SnapshotStore> MutationEngine<'a, R, S> {
                     .unwrap_or(entry.registry_path.as_str());
                 let p = Path::new(file_path);
                 let was_hidden = {
-                    let store = self.sendto.as_deref().ok_or_else(|| {
-                        MutationError::UnsupportedAction {
-                            reason: "未注入 SendTo 存储后端".to_string(),
-                        }
-                    })?;
+                    let store =
+                        self.sendto
+                            .as_deref()
+                            .ok_or_else(|| MutationError::UnsupportedAction {
+                                reason: "未注入 SendTo 存储后端".to_string(),
+                            })?;
                     store.is_hidden(p)?
                 };
                 let ops = vec![RevertOp::RestoreFileHiddenAttr {
                     path: file_path.to_string(),
                     was_hidden,
+                    identity: self
+                        .sendto
+                        .as_deref()
+                        .ok_or_else(unsafe_target)?
+                        .read_file(Path::new(file_path))?
+                        .ok_or_else(unsafe_target)?,
                 }];
 
                 let action = format!("无损隐藏「发送到」项: {}", entry.display_name);
@@ -286,24 +308,27 @@ impl<'a, R: RegistryStore, S: SnapshotStore> MutationEngine<'a, R, S> {
                     vec![entry.id.clone()],
                     ops,
                 )?;
-                let store = self.sendto.as_deref_mut().ok_or_else(|| {
-                    MutationError::UnsupportedAction {
-                        reason: "未注入 SendTo 存储后端".to_string(),
-                    }
-                })?;
-                store.set_hidden(p, true)?;
+                self.transaction(&snap_id, |engine| {
+                    let store = engine.sendto.as_deref_mut().ok_or_else(|| {
+                        MutationError::UnsupportedAction {
+                            reason: "未注入 SendTo 存储后端".to_string(),
+                        }
+                    })?;
+                    store.set_hidden(p, true)?;
 
-                Ok(MutationOutcome {
-                    snapshot_id: snap_id,
-                    action,
-                    affected_count: 1,
-                    requires_explorer_restart: false,
+                    engine.complete(MutationOutcome {
+                        snapshot_id: snap_id.clone(),
+                        action,
+                        affected_count: 1,
+                        requires_explorer_restart: false,
+                    })
                 })
             }
         }
     }
 
     pub fn enable_entry(&mut self, entry: &MenuEntry) -> Result<MutationOutcome, MutationError> {
+        ensure_not_critical(entry)?;
         match entry.kind {
             MenuKind::ClassicShell => {
                 let (hive, path) = resolve_backing_key(self.reg, entry)?;
@@ -312,7 +337,7 @@ impl<'a, R: RegistryStore, S: SnapshotStore> MutationEngine<'a, R, S> {
                 let mut ops = Vec::new();
                 let mut to_remove = Vec::new();
                 for flag in ["LegacyDisable", "ProgrammaticAccessOnly"] {
-                    if let Some(prev) = self.reg.get_value(hive, &path, flag) {
+                    if let Some(prev) = self.reg.checked_value(hive, &path, flag)? {
                         ops.push(RevertOp::RestoreValue {
                             hive,
                             path: path.clone(),
@@ -325,7 +350,8 @@ impl<'a, R: RegistryStore, S: SnapshotStore> MutationEngine<'a, R, S> {
                 }
 
                 let action = format!("恢复启用经典命令: {}", entry.display_name);
-                let before_summary = "已禁用（存在 LegacyDisable / ProgrammaticAccessOnly 标记）".to_string();
+                let before_summary =
+                    "已禁用（存在 LegacyDisable / ProgrammaticAccessOnly 标记）".to_string();
                 let after_summary = "已恢复启用（移除禁用标记）".to_string();
                 let snap_id = self.persist_snapshot(
                     &action,
@@ -335,15 +361,17 @@ impl<'a, R: RegistryStore, S: SnapshotStore> MutationEngine<'a, R, S> {
                     vec![entry.id.clone()],
                     ops,
                 )?;
-                for flag in to_remove {
-                    self.reg.delete_value(hive, &path, flag)?;
-                }
+                self.transaction(&snap_id, |engine| {
+                    for flag in to_remove {
+                        engine.reg.delete_value(hive, &path, flag)?;
+                    }
 
-                Ok(MutationOutcome {
-                    snapshot_id: snap_id,
-                    action,
-                    affected_count: 1,
-                    requires_explorer_restart: false,
+                    engine.complete(MutationOutcome {
+                        snapshot_id: snap_id.clone(),
+                        action,
+                        affected_count: 1,
+                        requires_explorer_restart: false,
+                    })
                 })
             }
             MenuKind::ClassicCom | MenuKind::Win11ModernCom => {
@@ -357,8 +385,12 @@ impl<'a, R: RegistryStore, S: SnapshotStore> MutationEngine<'a, R, S> {
 
                 let mut ops = Vec::new();
                 let mut targets = Vec::new();
-                for hive in [RegistryHive::Hkcu, RegistryHive::Hklm] {
-                    if let Some(prev) = self.reg.get_value(hive, BLOCKED_EXTENSIONS_PATH, &clsid) {
+                {
+                    let hive = RegistryHive::Hkcu;
+                    if let Some(prev) =
+                        self.reg
+                            .checked_value(hive, BLOCKED_EXTENSIONS_PATH, &clsid)?
+                    {
                         ops.push(RevertOp::RestoreValue {
                             hive,
                             path: BLOCKED_EXTENSIONS_PATH.to_string(),
@@ -370,6 +402,9 @@ impl<'a, R: RegistryStore, S: SnapshotStore> MutationEngine<'a, R, S> {
                     }
                 }
 
+                if targets.is_empty() {
+                    return Err(unsafe_target());
+                }
                 let action = format!("恢复启用扩展: {} ({clsid})", entry.display_name);
                 let before_summary = format!("已无损屏蔽（CLSID {clsid} 位于 Blocked 列表）");
                 let after_summary = format!("已恢复启用（已将 {clsid} 移出 Blocked 列表）");
@@ -381,25 +416,27 @@ impl<'a, R: RegistryStore, S: SnapshotStore> MutationEngine<'a, R, S> {
                     vec![entry.id.clone()],
                     ops,
                 )?;
-                for hive in targets {
-                    self.reg
-                        .delete_value(hive, BLOCKED_EXTENSIONS_PATH, &clsid)?;
-                }
+                self.transaction(&snap_id, |engine| {
+                    for hive in targets {
+                        engine
+                            .reg
+                            .delete_value(hive, BLOCKED_EXTENSIONS_PATH, &clsid)?;
+                    }
 
-                Ok(MutationOutcome {
-                    snapshot_id: snap_id,
-                    action,
-                    affected_count: 1,
-                    requires_explorer_restart: true,
+                    engine.complete(MutationOutcome {
+                        snapshot_id: snap_id.clone(),
+                        action,
+                        affected_count: 1,
+                        requires_explorer_restart: true,
+                    })
                 })
             }
             MenuKind::ShellNew => {
                 let (hive, disabled_path) = resolve_backing_key(self.reg, entry)?;
                 ensure_not_protected_root(&disabled_path)?;
                 let lower = disabled_path.to_ascii_lowercase();
-                let Some(stripped_len) = lower
-                    .strip_suffix(SHELL_NEW_DISABLED_SUFFIX)
-                    .map(str::len)
+                let Some(stripped_len) =
+                    lower.strip_suffix(SHELL_NEW_DISABLED_SUFFIX).map(str::len)
                 else {
                     return Err(MutationError::UnsupportedAction {
                         reason: "该新建菜单项已处于启用状态".to_string(),
@@ -440,19 +477,20 @@ impl<'a, R: RegistryStore, S: SnapshotStore> MutationEngine<'a, R, S> {
                     vec![entry.id.clone()],
                     ops,
                 )?;
+                self.transaction(&snap_id, |engine| {
+                    let restored = rekey_tree(&disabled_tree, &disabled_path, &active_path);
+                    if engine.reg.checked_exists(hive, &active_path)? {
+                        engine.reg.delete_key_tree(hive, &active_path)?;
+                    }
+                    engine.reg.restore_key_tree(&restored)?;
+                    engine.reg.delete_key_tree(hive, &disabled_path)?;
 
-                let restored = rekey_tree(&disabled_tree, &disabled_path, &active_path);
-                if self.reg.key_exists(hive, &active_path) {
-                    self.reg.delete_key_tree(hive, &active_path)?;
-                }
-                self.reg.restore_key_tree(&restored)?;
-                self.reg.delete_key_tree(hive, &disabled_path)?;
-
-                Ok(MutationOutcome {
-                    snapshot_id: snap_id,
-                    action,
-                    affected_count: 1,
-                    requires_explorer_restart: false,
+                    engine.complete(MutationOutcome {
+                        snapshot_id: snap_id.clone(),
+                        action,
+                        affected_count: 1,
+                        requires_explorer_restart: false,
+                    })
                 })
             }
             MenuKind::SendTo => {
@@ -462,16 +500,23 @@ impl<'a, R: RegistryStore, S: SnapshotStore> MutationEngine<'a, R, S> {
                     .unwrap_or(entry.registry_path.as_str());
                 let p = Path::new(file_path);
                 let was_hidden = {
-                    let store = self.sendto.as_deref().ok_or_else(|| {
-                        MutationError::UnsupportedAction {
-                            reason: "未注入 SendTo 存储后端".to_string(),
-                        }
-                    })?;
+                    let store =
+                        self.sendto
+                            .as_deref()
+                            .ok_or_else(|| MutationError::UnsupportedAction {
+                                reason: "未注入 SendTo 存储后端".to_string(),
+                            })?;
                     store.is_hidden(p)?
                 };
                 let ops = vec![RevertOp::RestoreFileHiddenAttr {
                     path: file_path.to_string(),
                     was_hidden,
+                    identity: self
+                        .sendto
+                        .as_deref()
+                        .ok_or_else(unsafe_target)?
+                        .read_file(Path::new(file_path))?
+                        .ok_or_else(unsafe_target)?,
                 }];
 
                 let action = format!("恢复显示「发送到」项: {}", entry.display_name);
@@ -485,18 +530,20 @@ impl<'a, R: RegistryStore, S: SnapshotStore> MutationEngine<'a, R, S> {
                     vec![entry.id.clone()],
                     ops,
                 )?;
-                let store = self.sendto.as_deref_mut().ok_or_else(|| {
-                    MutationError::UnsupportedAction {
-                        reason: "未注入 SendTo 存储后端".to_string(),
-                    }
-                })?;
-                store.set_hidden(p, false)?;
+                self.transaction(&snap_id, |engine| {
+                    let store = engine.sendto.as_deref_mut().ok_or_else(|| {
+                        MutationError::UnsupportedAction {
+                            reason: "未注入 SendTo 存储后端".to_string(),
+                        }
+                    })?;
+                    store.set_hidden(p, false)?;
 
-                Ok(MutationOutcome {
-                    snapshot_id: snap_id,
-                    action,
-                    affected_count: 1,
-                    requires_explorer_restart: false,
+                    engine.complete(MutationOutcome {
+                        snapshot_id: snap_id.clone(),
+                        action,
+                        affected_count: 1,
+                        requires_explorer_restart: false,
+                    })
                 })
             }
         }
@@ -515,19 +562,25 @@ impl<'a, R: RegistryStore, S: SnapshotStore> MutationEngine<'a, R, S> {
                 reason: "菜单显示名称不能为空".to_string(),
             });
         }
-        if command.is_empty() {
+        if command.is_empty()
+            || command.contains('\0')
+            || display_name.contains('\0')
+            || spec
+                .icon_location
+                .as_ref()
+                .is_some_and(|s| s.contains('\0'))
+        {
             return Err(MutationError::UnsupportedAction {
                 reason: "执行命令不能为空".to_string(),
             });
         }
-        let scope_base = custom_scope_reg_base(spec.scope).ok_or_else(|| {
-            MutationError::UnsupportedAction {
+        let scope_base =
+            custom_scope_reg_base(spec.scope).ok_or_else(|| MutationError::UnsupportedAction {
                 reason: "仅支持在文件、文件夹、目录空白或桌面空白位置新建自定义菜单".to_string(),
-            }
-        })?;
+            })?;
 
         let hive = RegistryHive::Hkcu;
-        let key_name = generate_unique_custom_key(self.reg, scope_base, display_name);
+        let key_name = generate_unique_custom_key(self.reg, scope_base, display_name)?;
         let item_path = format!(r"Software\Classes\{scope_base}\shell\{key_name}");
         let cmd_path = format!(r"{item_path}\command");
         ensure_not_protected_root(&item_path)?;
@@ -535,7 +588,7 @@ impl<'a, R: RegistryStore, S: SnapshotStore> MutationEngine<'a, R, S> {
         let ops = vec![RevertOp::RestoreKeyTree {
             hive,
             path: item_path.clone(),
-            previous: None,
+            previous: self.reg.snapshot_key_tree(hive, &item_path)?,
         }];
         let action = format!("新增自定义右键项: {display_name}");
         let before_summary = format!("未存在（生效位置：{}）", spec.scope.label_zh());
@@ -554,42 +607,63 @@ impl<'a, R: RegistryStore, S: SnapshotStore> MutationEngine<'a, R, S> {
             vec![entry_id],
             ops,
         )?;
-
-        self.reg.create_key(hive, &cmd_path)?;
-        self.reg
-            .set_value(hive, &item_path, "", &RegistryValue::Sz(display_name.to_string()))?;
-        self.reg.set_value(
-            hive,
-            &item_path,
-            "MUIVerb",
-            &RegistryValue::Sz(display_name.to_string()),
-        )?;
-        self.reg
-            .set_value(hive, &cmd_path, "", &RegistryValue::Sz(command.to_string()))?;
-
-        if let Some(icon) = spec.icon_location.as_deref().map(str::trim).filter(|s| !s.is_empty())
-        {
-            self.reg
-                .set_value(hive, &item_path, "Icon", &RegistryValue::Sz(icon.to_string()))?;
-        }
-        if spec.extended_shift_only {
-            self.reg.set_value(
+        self.transaction(&snap_id, |engine| {
+            engine.reg.create_key(hive, &cmd_path)?;
+            engine.reg.set_value(
                 hive,
                 &item_path,
-                "Extended",
-                &RegistryValue::Sz(String::new()),
+                "",
+                &RegistryValue::Sz(display_name.to_string()),
             )?;
-        }
-        if let Some(pos) = spec.position.to_reg_value() {
-            self.reg
-                .set_value(hive, &item_path, "Position", &RegistryValue::Sz(pos.to_string()))?;
-        }
+            engine.reg.set_value(
+                hive,
+                &item_path,
+                "MUIVerb",
+                &RegistryValue::Sz(display_name.to_string()),
+            )?;
+            engine.reg.set_value(
+                hive,
+                &cmd_path,
+                "",
+                &string_value_preserving_expand(None, command),
+            )?;
 
-        Ok(MutationOutcome {
-            snapshot_id: snap_id,
-            action,
-            affected_count: 1,
-            requires_explorer_restart: false,
+            if let Some(icon) = spec
+                .icon_location
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                engine.reg.set_value(
+                    hive,
+                    &item_path,
+                    "Icon",
+                    &string_value_preserving_expand(None, icon),
+                )?;
+            }
+            if spec.extended_shift_only {
+                engine.reg.set_value(
+                    hive,
+                    &item_path,
+                    "Extended",
+                    &RegistryValue::Sz(String::new()),
+                )?;
+            }
+            if let Some(pos) = spec.position.to_reg_value() {
+                engine.reg.set_value(
+                    hive,
+                    &item_path,
+                    "Position",
+                    &RegistryValue::Sz(pos.to_string()),
+                )?;
+            }
+
+            engine.complete(MutationOutcome {
+                snapshot_id: snap_id.clone(),
+                action,
+                affected_count: 1,
+                requires_explorer_restart: false,
+            })
         })
     }
 
@@ -613,7 +687,14 @@ impl<'a, R: RegistryStore, S: SnapshotStore> MutationEngine<'a, R, S> {
                 reason: "菜单显示名称不能为空".to_string(),
             });
         }
-        if command.is_empty() {
+        if command.is_empty()
+            || command.contains('\0')
+            || display_name.contains('\0')
+            || spec
+                .icon_location
+                .as_ref()
+                .is_some_and(|s| s.contains('\0'))
+        {
             return Err(MutationError::UnsupportedAction {
                 reason: "执行命令不能为空".to_string(),
             });
@@ -643,25 +724,26 @@ impl<'a, R: RegistryStore, S: SnapshotStore> MutationEngine<'a, R, S> {
             vec![entry.id.clone()],
             ops,
         )?;
+        self.transaction(&snap_id, |engine| {
+            write_shell_item_values(
+                engine.reg,
+                hive,
+                &item_path,
+                &ShellItemFields {
+                    display_name,
+                    command,
+                    icon_location: spec.icon_location.as_deref(),
+                    extended_shift_only: spec.extended_shift_only,
+                    position: spec.position,
+                },
+            )?;
 
-        write_shell_item_values(
-            self.reg,
-            hive,
-            &item_path,
-            &ShellItemFields {
-                display_name,
-                command,
-                icon_location: spec.icon_location.as_deref(),
-                extended_shift_only: spec.extended_shift_only,
-                position: spec.position,
-            },
-        )?;
-
-        Ok(MutationOutcome {
-            snapshot_id: snap_id,
-            action,
-            affected_count: 1,
-            requires_explorer_restart: false,
+            engine.complete(MutationOutcome {
+                snapshot_id: snap_id.clone(),
+                action,
+                affected_count: 1,
+                requires_explorer_restart: false,
+            })
         })
     }
 
@@ -674,7 +756,11 @@ impl<'a, R: RegistryStore, S: SnapshotStore> MutationEngine<'a, R, S> {
     ) -> Result<MutationOutcome, MutationError> {
         let name = sanitize_windows_filename(display_name);
         let target = target_path.trim();
-        if name.is_empty() {
+        if name.is_empty()
+            || name.chars().any(char::is_control)
+            || target.contains('\0')
+            || arguments.contains('\0')
+        {
             return Err(MutationError::UnsupportedAction {
                 reason: "「发送到」显示名称不能为空".to_string(),
             });
@@ -686,11 +772,12 @@ impl<'a, R: RegistryStore, S: SnapshotStore> MutationEngine<'a, R, S> {
         }
 
         let (lnk_path, prev_bytes) = {
-            let store = self.sendto.as_deref().ok_or_else(|| {
-                MutationError::UnsupportedAction {
+            let store = self
+                .sendto
+                .as_deref()
+                .ok_or_else(|| MutationError::UnsupportedAction {
                     reason: "未注入 SendTo 存储后端".to_string(),
-                }
-            })?;
+                })?;
             let dir = store.sendto_dir()?;
             let file_name = if name.to_ascii_lowercase().ends_with(".lnk") {
                 name.clone()
@@ -699,6 +786,11 @@ impl<'a, R: RegistryStore, S: SnapshotStore> MutationEngine<'a, R, S> {
             };
             let full = dir.join(file_name);
             let prev = store.read_file(&full)?;
+            if prev.is_some() {
+                return Err(MutationError::UnsupportedAction {
+                    reason: "同名快捷方式已存在 / Shortcut already exists".into(),
+                });
+            }
             (full, prev)
         };
 
@@ -707,6 +799,11 @@ impl<'a, R: RegistryStore, S: SnapshotStore> MutationEngine<'a, R, S> {
         let ops = vec![RevertOp::RestoreSendToFile {
             path: path_str.clone(),
             existed_before: existed,
+            hidden: if existed {
+                self.sendto.as_deref().unwrap().is_hidden(&lnk_path)?
+            } else {
+                false
+            },
             bytes: prev_bytes,
         }];
 
@@ -725,19 +822,22 @@ impl<'a, R: RegistryStore, S: SnapshotStore> MutationEngine<'a, R, S> {
             vec![format!("send_to:{}.lnk", name.to_ascii_lowercase())],
             ops,
         )?;
+        self.transaction(&snap_id, |engine| {
+            let store =
+                engine
+                    .sendto
+                    .as_deref_mut()
+                    .ok_or_else(|| MutationError::UnsupportedAction {
+                        reason: "未注入 SendTo 存储后端".to_string(),
+                    })?;
+            store.create_shortcut(&lnk_path, target, arguments.trim())?;
 
-        let store = self.sendto.as_deref_mut().ok_or_else(|| {
-            MutationError::UnsupportedAction {
-                reason: "未注入 SendTo 存储后端".to_string(),
-            }
-        })?;
-        store.create_shortcut(&lnk_path, target, arguments.trim())?;
-
-        Ok(MutationOutcome {
-            snapshot_id: snap_id,
-            action,
-            affected_count: 1,
-            requires_explorer_restart: false,
+            engine.complete(MutationOutcome {
+                snapshot_id: snap_id.clone(),
+                action,
+                affected_count: 1,
+                requires_explorer_restart: false,
+            })
         })
     }
 
@@ -752,16 +852,18 @@ impl<'a, R: RegistryStore, S: SnapshotStore> MutationEngine<'a, R, S> {
                 .unwrap_or(entry.registry_path.as_str());
             let p = Path::new(file_path);
             let prev_bytes = {
-                let store = self.sendto.as_deref().ok_or_else(|| {
-                    MutationError::UnsupportedAction {
-                        reason: "未注入 SendTo 存储后端".to_string(),
-                    }
-                })?;
+                let store =
+                    self.sendto
+                        .as_deref()
+                        .ok_or_else(|| MutationError::UnsupportedAction {
+                            reason: "未注入 SendTo 存储后端".to_string(),
+                        })?;
                 store.read_file(p)?
             };
             let ops = vec![RevertOp::RestoreSendToFile {
                 path: file_path.to_string(),
                 existed_before: prev_bytes.is_some(),
+                hidden: prev_bytes.is_some() && self.sendto.as_deref().unwrap().is_hidden(p)?,
                 bytes: prev_bytes,
             }];
             let action = format!("备份并删除「发送到」项: {}", entry.display_name);
@@ -775,17 +877,19 @@ impl<'a, R: RegistryStore, S: SnapshotStore> MutationEngine<'a, R, S> {
                 vec![entry.id.clone()],
                 ops,
             )?;
-            let store = self.sendto.as_deref_mut().ok_or_else(|| {
-                MutationError::UnsupportedAction {
-                    reason: "未注入 SendTo 存储后端".to_string(),
-                }
-            })?;
-            store.remove_file(p)?;
-            return Ok(MutationOutcome {
-                snapshot_id: snap_id,
-                action,
-                affected_count: 1,
-                requires_explorer_restart: false,
+            return self.transaction(&snap_id, |engine| {
+                let store = engine.sendto.as_deref_mut().ok_or_else(|| {
+                    MutationError::UnsupportedAction {
+                        reason: "未注入 SendTo 存储后端".to_string(),
+                    }
+                })?;
+                store.remove_file(p)?;
+                engine.complete(MutationOutcome {
+                    snapshot_id: snap_id.clone(),
+                    action,
+                    affected_count: 1,
+                    requires_explorer_restart: false,
+                })
             });
         }
         if !matches!(entry.kind, MenuKind::ClassicShell | MenuKind::ClassicCom) {
@@ -823,13 +927,15 @@ impl<'a, R: RegistryStore, S: SnapshotStore> MutationEngine<'a, R, S> {
             vec![entry.id.clone()],
             ops,
         )?;
-        self.reg.delete_key_tree(hive, &path)?;
+        self.transaction(&snap_id, |engine| {
+            engine.reg.delete_key_tree(hive, &path)?;
 
-        Ok(MutationOutcome {
-            snapshot_id: snap_id,
-            action,
-            affected_count: 1,
-            requires_explorer_restart: entry.kind == MenuKind::ClassicCom,
+            engine.complete(MutationOutcome {
+                snapshot_id: snap_id.clone(),
+                action,
+                affected_count: 1,
+                requires_explorer_restart: entry.kind == MenuKind::ClassicCom,
+            })
         })
     }
 
@@ -843,10 +949,16 @@ impl<'a, R: RegistryStore, S: SnapshotStore> MutationEngine<'a, R, S> {
         let mut ids = Vec::new();
 
         for entry in entries {
-            if !entry.is_dead_entry || entry.protection == ProtectionLevel::SystemCritical {
+            if !entry.is_dead_entry || entry.protection != ProtectionLevel::ThirdParty {
                 continue;
             }
-            if !matches!(entry.kind, MenuKind::ClassicShell | MenuKind::ClassicCom) {
+            if !matches!(entry.kind, MenuKind::ClassicShell | MenuKind::ClassicCom)
+                || (!self.reg.merged_fallback()
+                    && !entry
+                        .target_path
+                        .as_deref()
+                        .is_some_and(crate::scanner::confirmed_missing))
+            {
                 continue;
             }
             let (hive, path) = resolve_backing_key(self.reg, entry)?;
@@ -884,15 +996,17 @@ impl<'a, R: RegistryStore, S: SnapshotStore> MutationEngine<'a, R, S> {
             ids,
             ops,
         )?;
-        for (hive, path) in targets {
-            self.reg.delete_key_tree(hive, &path)?;
-        }
+        self.transaction(&snap_id, |engine| {
+            for (hive, path) in targets {
+                engine.reg.delete_key_tree(hive, &path)?;
+            }
 
-        Ok(MutationOutcome {
-            snapshot_id: snap_id,
-            action,
-            affected_count: count,
-            requires_explorer_restart: true,
+            engine.complete(MutationOutcome {
+                snapshot_id: snap_id.clone(),
+                action,
+                affected_count: count,
+                requires_explorer_restart: true,
+            })
         })
     }
 
@@ -940,24 +1054,25 @@ impl<'a, R: RegistryStore, S: SnapshotStore> MutationEngine<'a, R, S> {
             vec!["system:win11_menu_style".to_string()],
             ops,
         )?;
+        self.transaction(&snap_id, |engine| {
+            if enable_classic {
+                engine.reg.create_key(hive, WIN11_CLASSIC_INPROC_PATH)?;
+                engine.reg.set_value(
+                    hive,
+                    WIN11_CLASSIC_INPROC_PATH,
+                    "",
+                    &RegistryValue::Sz(String::new()),
+                )?;
+            } else if engine.reg.checked_exists(hive, WIN11_CLASSIC_CLSID_ROOT)? {
+                engine.reg.delete_key_tree(hive, WIN11_CLASSIC_CLSID_ROOT)?;
+            }
 
-        if enable_classic {
-            self.reg.create_key(hive, WIN11_CLASSIC_INPROC_PATH)?;
-            self.reg.set_value(
-                hive,
-                WIN11_CLASSIC_INPROC_PATH,
-                "",
-                &RegistryValue::Sz(String::new()),
-            )?;
-        } else if self.reg.key_exists(hive, WIN11_CLASSIC_CLSID_ROOT) {
-            self.reg.delete_key_tree(hive, WIN11_CLASSIC_CLSID_ROOT)?;
-        }
-
-        Ok(MutationOutcome {
-            snapshot_id: snap_id,
-            action,
-            affected_count: 1,
-            requires_explorer_restart: true,
+            engine.complete(MutationOutcome {
+                snapshot_id: snap_id.clone(),
+                action,
+                affected_count: 1,
+                requires_explorer_restart: true,
+            })
         })
     }
 
@@ -966,9 +1081,15 @@ impl<'a, R: RegistryStore, S: SnapshotStore> MutationEngine<'a, R, S> {
     pub fn install_template(
         &mut self,
         template: &MenuTemplate,
+        env: &dyn crate::SystemEnvView,
         zh: bool,
     ) -> Result<MutationOutcome, MutationError> {
-        if template.entries.is_empty() {
+        check_template_dependency(template, env, zh)?;
+        if template.entries.is_empty()
+            || (template.helper_script.is_some()
+                && self.scripts_dir.is_none()
+                && !self.reg.merged_fallback())
+        {
             return Err(MutationError::UnsupportedAction {
                 reason: "模板不含任何可安装的右键条目".to_string(),
             });
@@ -1009,8 +1130,12 @@ impl<'a, R: RegistryStore, S: SnapshotStore> MutationEngine<'a, R, S> {
         {
             if let Some(ref dir) = self.scripts_dir {
                 let full_path = dir.join(&script_name);
-                let prev_script = if full_path.exists() {
-                    Some(std::fs::read_to_string(&full_path).map_err(|e| {
+                if full_path.to_string_lossy().contains('%') {
+                    return Err(unsafe_target());
+                }
+                crate::snapshot::reject_links(&full_path).map_err(io_error)?;
+                let prev_script = if full_path.try_exists().map_err(io_error)? {
+                    Some(std::fs::read(&full_path).map_err(|e| {
                         MutationError::RegistryError(format!("读取已有模板脚本失败: {e}"))
                     })?)
                 } else {
@@ -1044,49 +1169,47 @@ impl<'a, R: RegistryStore, S: SnapshotStore> MutationEngine<'a, R, S> {
             entry_ids,
             ops,
         )?;
-
-        if let Some((script_path, body)) = script_to_write {
-            if let Some(parent) = script_path.parent() {
-                std::fs::create_dir_all(parent).map_err(|e| {
-                    let _ = self.rollback_snapshot(&snap_id);
-                    MutationError::RegistryError(format!("创建模板脚本目录失败: {e}"))
-                })?;
+        self.transaction(&snap_id, |engine| {
+            if let Some((script_path, body)) = script_to_write {
+                if let Some(parent) = script_path.parent() {
+                    std::fs::create_dir_all(parent).map_err(|e| {
+                        MutationError::RegistryError(format!("创建模板脚本目录失败: {e}"))
+                    })?;
+                }
+                // Write UTF-8 with BOM so Windows PowerShell 5.1 parses Chinese prompts cleanly
+                let mut bytes = Vec::with_capacity(3 + body.len());
+                bytes.extend_from_slice(&[0xEF, 0xBB, 0xBF]);
+                bytes.extend_from_slice(body.as_bytes());
+                crate::snapshot::atomic_write(&script_path, &bytes, true)
+                    .map_err(|e| MutationError::RegistryError(format!("写入模板脚本失败: {e}")))?;
             }
-            // Write UTF-8 with BOM so Windows PowerShell 5.1 parses Chinese prompts cleanly
-            let mut bytes = Vec::with_capacity(3 + body.len());
-            bytes.extend_from_slice(&[0xEF, 0xBB, 0xBF]);
-            bytes.extend_from_slice(body.as_bytes());
-            std::fs::write(&script_path, bytes).map_err(|e| {
-                let _ = self.rollback_snapshot(&snap_id);
-                MutationError::RegistryError(format!("写入模板脚本失败: {e}"))
-            })?;
-        }
 
-        let scripts_dir_opt = self.scripts_dir.as_deref();
-        for (item_path, spec) in writes {
-            let resolved_cmd = template.resolve_command(&spec.command, scripts_dir_opt);
-            if let Err(err) = write_shell_item_values(
-                self.reg,
-                hive,
-                &item_path,
-                &ShellItemFields {
-                    display_name,
-                    command: &resolved_cmd,
-                    icon_location: spec.icon_location.as_deref(),
-                    extended_shift_only: spec.extended_shift_only,
-                    position: spec.position,
-                },
-            ) {
-                let _ = self.rollback_snapshot(&snap_id);
-                return Err(err);
+            let scripts_dir_opt = engine.scripts_dir.as_deref();
+            for (item_path, spec) in writes {
+                let resolved_cmd = template.resolve_command(&spec.command, scripts_dir_opt);
+                if let Err(err) = write_shell_item_values(
+                    engine.reg,
+                    hive,
+                    &item_path,
+                    &ShellItemFields {
+                        display_name,
+                        command: &resolved_cmd,
+                        icon_location: spec.icon_location.as_deref(),
+                        extended_shift_only: spec.extended_shift_only,
+                        position: spec.position,
+                    },
+                ) {
+                    engine.restore(&snap_id, true)?;
+                    return Err(err);
+                }
             }
-        }
 
-        Ok(MutationOutcome {
-            snapshot_id: snap_id,
-            action,
-            affected_count: count,
-            requires_explorer_restart: false,
+            engine.complete(MutationOutcome {
+                snapshot_id: snap_id.clone(),
+                action,
+                affected_count: count,
+                requires_explorer_restart: false,
+            })
         })
     }
 
@@ -1130,8 +1253,12 @@ impl<'a, R: RegistryStore, S: SnapshotStore> MutationEngine<'a, R, S> {
             (template.script_file_name(), &self.scripts_dir)
         {
             let full_path = dir.join(&script_name);
-            if full_path.exists() {
-                let prev = std::fs::read_to_string(&full_path).ok();
+            if full_path.to_string_lossy().contains('%') {
+                return Err(unsafe_target());
+            }
+            crate::snapshot::reject_links(&full_path).map_err(io_error)?;
+            if full_path.try_exists().map_err(io_error)? {
+                let prev = Some(std::fs::read(&full_path).map_err(io_error)?);
                 ops.push(RevertOp::RestoreScriptFile {
                     file_name: script_name,
                     existed_before: true,
@@ -1163,19 +1290,20 @@ impl<'a, R: RegistryStore, S: SnapshotStore> MutationEngine<'a, R, S> {
             entry_ids,
             ops,
         )?;
+        self.transaction(&snap_id, |engine| {
+            for item_path in to_delete {
+                engine.reg.delete_key_tree(hive, &item_path)?;
+            }
+            if let Some(script_path) = script_to_remove {
+                std::fs::remove_file(script_path).map_err(io_error)?;
+            }
 
-        for item_path in to_delete {
-            self.reg.delete_key_tree(hive, &item_path)?;
-        }
-        if let Some(script_path) = script_to_remove {
-            let _ = std::fs::remove_file(script_path);
-        }
-
-        Ok(MutationOutcome {
-            snapshot_id: snap_id,
-            action,
-            affected_count: count,
-            requires_explorer_restart: false,
+            engine.complete(MutationOutcome {
+                snapshot_id: snap_id.clone(),
+                action,
+                affected_count: count,
+                requires_explorer_restart: false,
+            })
         })
     }
 
@@ -1185,6 +1313,7 @@ impl<'a, R: RegistryStore, S: SnapshotStore> MutationEngine<'a, R, S> {
         &mut self,
         plan: &PresetImportPlan,
         report: &ScanReport,
+        env: &dyn crate::SystemEnvView,
         zh: bool,
     ) -> Result<MutationOutcome, MutationError> {
         enum PlannedOp {
@@ -1212,6 +1341,9 @@ impl<'a, R: RegistryStore, S: SnapshotStore> MutationEngine<'a, R, S> {
             },
         }
 
+        if plan.schema_version != crate::PRESET_SCHEMA_VERSION {
+            return Err(unsafe_target());
+        }
         let mut revert_ops = Vec::new();
         let mut planned = Vec::new();
         let mut entry_ids = Vec::new();
@@ -1248,15 +1380,13 @@ impl<'a, R: RegistryStore, S: SnapshotStore> MutationEngine<'a, R, S> {
             }
             match entry.kind {
                 MenuKind::ClassicShell => {
-                    let Ok((hive, path)) = resolve_backing_key(self.reg, entry) else {
-                        continue;
-                    };
+                    let (hive, path) = resolve_backing_key(self.reg, entry)?;
                     if is_protected_root_path(&path)
                         || !seen_shell_paths.insert(format!("{}:{path}", hive.prefix()))
                     {
                         continue;
                     }
-                    let prev = self.reg.get_value(hive, &path, "LegacyDisable");
+                    let prev = self.reg.checked_value(hive, &path, "LegacyDisable")?;
                     revert_ops.push(RevertOp::RestoreValue {
                         hive,
                         path: path.clone(),
@@ -1276,8 +1406,10 @@ impl<'a, R: RegistryStore, S: SnapshotStore> MutationEngine<'a, R, S> {
                         continue;
                     }
                     let hive = RegistryHive::Hkcu;
-                    let key_existed = self.reg.key_exists(hive, BLOCKED_EXTENSIONS_PATH);
-                    let prev = self.reg.get_value(hive, BLOCKED_EXTENSIONS_PATH, &clsid);
+                    let key_existed = self.reg.checked_exists(hive, BLOCKED_EXTENSIONS_PATH)?;
+                    let prev = self
+                        .reg
+                        .checked_value(hive, BLOCKED_EXTENSIONS_PATH, &clsid)?;
                     revert_ops.push(RevertOp::RestoreValue {
                         hive,
                         path: BLOCKED_EXTENSIONS_PATH.to_string(),
@@ -1291,9 +1423,7 @@ impl<'a, R: RegistryStore, S: SnapshotStore> MutationEngine<'a, R, S> {
                     disabled_count += 1;
                 }
                 MenuKind::ShellNew => {
-                    let Ok((hive, active_path)) = resolve_backing_key(self.reg, entry) else {
-                        continue;
-                    };
+                    let (hive, active_path) = resolve_backing_key(self.reg, entry)?;
                     if is_protected_root_path(&active_path)
                         || active_path
                             .to_ascii_lowercase()
@@ -1330,15 +1460,17 @@ impl<'a, R: RegistryStore, S: SnapshotStore> MutationEngine<'a, R, S> {
                         .target_path
                         .as_deref()
                         .unwrap_or(entry.registry_path.as_str());
-                    let Some(store) = self.sendto.as_deref() else {
-                        continue;
-                    };
-                    let Ok(was_hidden) = store.is_hidden(Path::new(file_path)) else {
-                        continue;
-                    };
+                    let store = self.sendto.as_deref().ok_or_else(unsafe_target)?;
+                    let was_hidden = store.is_hidden(Path::new(file_path))?;
                     revert_ops.push(RevertOp::RestoreFileHiddenAttr {
                         path: file_path.to_string(),
                         was_hidden,
+                        identity: self
+                            .sendto
+                            .as_deref()
+                            .ok_or_else(unsafe_target)?
+                            .read_file(Path::new(file_path))?
+                            .ok_or_else(unsafe_target)?,
                     });
                     planned.push(PlannedOp::HideSendTo(file_path.to_string()));
                     entry_ids.push(entry.id.clone());
@@ -1354,16 +1486,29 @@ impl<'a, R: RegistryStore, S: SnapshotStore> MutationEngine<'a, R, S> {
             let Some(tpl) = find_template(tpl_id) else {
                 continue;
             };
+            check_template_dependency(&tpl, env, zh)?;
+            if tpl.helper_script.is_some()
+                && self.scripts_dir.is_none()
+                && !self.reg.merged_fallback()
+            {
+                return Err(unsafe_target());
+            }
             let key_name = tpl.registry_key_name();
             let display_name = tpl.display_name(zh).to_string();
             let mut added_any = false;
 
-            if let (Some(ref script_body), Some(script_name), Some(ref dir)) =
-                (&tpl.helper_script, tpl.script_file_name(), &scripts_dir_clone)
-            {
+            if let (Some(ref script_body), Some(script_name), Some(ref dir)) = (
+                &tpl.helper_script,
+                tpl.script_file_name(),
+                &scripts_dir_clone,
+            ) {
                 let full_path = dir.join(&script_name);
-                let prev = if full_path.exists() {
-                    Some(std::fs::read_to_string(&full_path).map_err(|e| {
+                if full_path.to_string_lossy().contains('%') {
+                    return Err(unsafe_target());
+                }
+                crate::snapshot::reject_links(&full_path).map_err(io_error)?;
+                let prev = if full_path.try_exists().map_err(io_error)? {
+                    Some(std::fs::read(&full_path).map_err(|e| {
                         MutationError::RegistryError(format!("读取已有模板脚本失败: {e}"))
                     })?)
                 } else {
@@ -1432,7 +1577,7 @@ impl<'a, R: RegistryStore, S: SnapshotStore> MutationEngine<'a, R, S> {
                 scope_base,
                 display_name,
                 &reserved_custom_keys,
-            );
+            )?;
             reserved_custom_keys.insert(format!("{scope_base}:{}", key_name.to_ascii_lowercase()));
             let item_path = format!(r"Software\Classes\{scope_base}\shell\{key_name}");
             if is_protected_root_path(&item_path) {
@@ -1497,30 +1642,31 @@ impl<'a, R: RegistryStore, S: SnapshotStore> MutationEngine<'a, R, S> {
             entry_ids,
             revert_ops,
         )?;
-
-        let exec_res: Result<(), MutationError> = (|| {
+        self.transaction(&snap_id, |engine| {
             for op in planned {
                 match op {
                     PlannedOp::SetWin11Style(enable_classic) => {
                         if enable_classic {
-                            self.reg
+                            engine
+                                .reg
                                 .create_key(RegistryHive::Hkcu, WIN11_CLASSIC_INPROC_PATH)?;
-                            self.reg.set_value(
+                            engine.reg.set_value(
                                 RegistryHive::Hkcu,
                                 WIN11_CLASSIC_INPROC_PATH,
                                 "",
                                 &RegistryValue::Sz(String::new()),
                             )?;
-                        } else if self
+                        } else if engine
                             .reg
-                            .key_exists(RegistryHive::Hkcu, WIN11_CLASSIC_CLSID_ROOT)
+                            .checked_exists(RegistryHive::Hkcu, WIN11_CLASSIC_CLSID_ROOT)?
                         {
-                            self.reg
+                            engine
+                                .reg
                                 .delete_key_tree(RegistryHive::Hkcu, WIN11_CLASSIC_CLSID_ROOT)?;
                         }
                     }
                     PlannedOp::DisableClassicShell(hive, path) => {
-                        self.reg.set_value(
+                        engine.reg.set_value(
                             hive,
                             &path,
                             "LegacyDisable",
@@ -1528,9 +1674,10 @@ impl<'a, R: RegistryStore, S: SnapshotStore> MutationEngine<'a, R, S> {
                         )?;
                     }
                     PlannedOp::BlockClsid(clsid) => {
-                        self.reg
+                        engine
+                            .reg
                             .create_key(RegistryHive::Hkcu, BLOCKED_EXTENSIONS_PATH)?;
-                        self.reg.set_value(
+                        engine.reg.set_value(
                             RegistryHive::Hkcu,
                             BLOCKED_EXTENSIONS_PATH,
                             &clsid,
@@ -1543,15 +1690,15 @@ impl<'a, R: RegistryStore, S: SnapshotStore> MutationEngine<'a, R, S> {
                         disabled_path,
                         tree,
                     } => {
-                        if self.reg.key_exists(hive, &disabled_path) {
-                            self.reg.delete_key_tree(hive, &disabled_path)?;
+                        if engine.reg.checked_exists(hive, &disabled_path)? {
+                            engine.reg.delete_key_tree(hive, &disabled_path)?;
                         }
                         let relocated = rekey_tree(&tree, &active_path, &disabled_path);
-                        self.reg.restore_key_tree(&relocated)?;
-                        self.reg.delete_key_tree(hive, &active_path)?;
+                        engine.reg.restore_key_tree(&relocated)?;
+                        engine.reg.delete_key_tree(hive, &active_path)?;
                     }
                     PlannedOp::HideSendTo(path) => {
-                        if let Some(store) = self.sendto.as_deref_mut() {
+                        if let Some(store) = engine.sendto.as_deref_mut() {
                             store.set_hidden(Path::new(&path), true)?;
                         }
                     }
@@ -1564,7 +1711,7 @@ impl<'a, R: RegistryStore, S: SnapshotStore> MutationEngine<'a, R, S> {
                         let mut bytes = Vec::with_capacity(3 + content.len());
                         bytes.extend_from_slice(&[0xEF, 0xBB, 0xBF]);
                         bytes.extend_from_slice(content.as_bytes());
-                        std::fs::write(&path, bytes).map_err(|e| {
+                        crate::snapshot::atomic_write(&path, &bytes, true).map_err(|e| {
                             MutationError::RegistryError(format!("写入模板脚本失败: {e}"))
                         })?;
                     }
@@ -1577,7 +1724,7 @@ impl<'a, R: RegistryStore, S: SnapshotStore> MutationEngine<'a, R, S> {
                         position,
                     } => {
                         write_shell_item_values(
-                            self.reg,
+                            engine.reg,
                             RegistryHive::Hkcu,
                             &path,
                             &ShellItemFields {
@@ -1591,21 +1738,12 @@ impl<'a, R: RegistryStore, S: SnapshotStore> MutationEngine<'a, R, S> {
                     }
                 }
             }
-            Ok(())
-        })();
-
-        if let Err(err) = exec_res {
-            let _ = self.rollback_snapshot(&snap_id);
-            return Err(MutationError::RegistryError(format!(
-                "应用方案中途失败，已自动回滚至修改前原状: {err}"
-            )));
-        }
-
-        Ok(MutationOutcome {
-            snapshot_id: snap_id,
-            action,
-            affected_count,
-            requires_explorer_restart: requires_restart,
+            engine.complete(MutationOutcome {
+                snapshot_id: snap_id.clone(),
+                action,
+                affected_count,
+                requires_explorer_restart: requires_restart,
+            })
         })
     }
 
@@ -1613,7 +1751,107 @@ impl<'a, R: RegistryStore, S: SnapshotStore> MutationEngine<'a, R, S> {
     /// Enforces:
     /// 1. Idempotency guard (already rolled-back snapshots cannot be replayed)
     /// 2. Protected root-key & SendTo directory boundary re-validation (prevents tampered snapshot abuse)
-    pub fn rollback_snapshot(&mut self, snapshot_id: &str) -> Result<SnapshotRecord, MutationError> {
+    pub fn rollback_snapshot(
+        &mut self,
+        snapshot_id: &str,
+    ) -> Result<SnapshotRecord, MutationError> {
+        self.restore(snapshot_id, false)
+    }
+    // All mutation paths enter here only after both backup files have been saved.
+    fn transaction(
+        &mut self,
+        id: &str,
+        apply: impl FnOnce(&mut Self) -> Result<MutationOutcome, MutationError>,
+    ) -> Result<MutationOutcome, MutationError> {
+        match apply(self) {
+            Ok(out) => Ok(out),
+            Err(error) => match self.restore(id, true) {
+                Ok(_) => Err(MutationError::RegistryError(format!(
+                    "操作失败，已自动回滚 / Rolled back: {error}"
+                ))),
+                Err(undo) => Err(MutationError::RegistryError(format!(
+                    "操作失败 {error}，恢复也失败 {undo}，请检查快照 / Recovery failed: {id}"
+                ))),
+            },
+        }
+    }
+
+    fn complete(&mut self, out: MutationOutcome) -> Result<MutationOutcome, MutationError> {
+        let mut r = self.snapshots.load(&out.snapshot_id)?;
+        r.expected = Some(self.capture(&r.operations)?);
+        self.snapshots.update(r)?;
+        Ok(out)
+    }
+    fn capture(&self, ops: &[RevertOp]) -> Result<Vec<RevertOp>, MutationError> {
+        let mut result = ops.to_vec();
+        for op in &mut result {
+            match op {
+                RevertOp::RestoreValue {
+                    hive,
+                    path,
+                    name,
+                    previous,
+                    key_existed_before,
+                } => {
+                    *previous = self.reg.checked_value(*hive, path, name)?;
+                    *key_existed_before = self.reg.checked_exists(*hive, path)?;
+                }
+                RevertOp::RestoreKeyTree {
+                    hive,
+                    path,
+                    previous,
+                } => *previous = self.reg.snapshot_key_tree(*hive, path)?,
+                RevertOp::RestoreFileHiddenAttr {
+                    path,
+                    was_hidden,
+                    identity,
+                } => {
+                    let store = self.sendto.as_deref().ok_or_else(unsafe_target)?;
+                    let p = Path::new(path);
+                    if let Some(bytes) = store.read_file(p)? {
+                        *identity = bytes;
+                        *was_hidden = store.is_hidden(p)?
+                    }
+                }
+                RevertOp::RestoreSendToFile {
+                    path,
+                    existed_before,
+                    bytes,
+                    hidden,
+                } => {
+                    let store = self.sendto.as_deref().ok_or_else(unsafe_target)?;
+                    let p = Path::new(path);
+                    *bytes = store.read_file(p)?;
+                    *existed_before = bytes.is_some();
+                    *hidden = *existed_before && store.is_hidden(p)?;
+                }
+                RevertOp::RestoreScriptFile {
+                    file_name,
+                    existed_before,
+                    content,
+                } => {
+                    let p = self
+                        .scripts_dir
+                        .as_ref()
+                        .ok_or_else(unsafe_target)?
+                        .join(file_name);
+                    crate::snapshot::reject_links(&p).map_err(io_error)?;
+                    *content = if p.try_exists().map_err(io_error)? {
+                        Some(std::fs::read(p).map_err(io_error)?)
+                    } else {
+                        None
+                    };
+                    *existed_before = content.is_some();
+                }
+            }
+        }
+        Ok(result)
+    }
+    fn restore(
+        &mut self,
+        snapshot_id: &str,
+        compensate: bool,
+    ) -> Result<SnapshotRecord, MutationError> {
         let record = self.snapshots.load(snapshot_id)?;
         if record.rolled_back {
             return Err(MutationError::UnsupportedAction {
@@ -1623,6 +1861,7 @@ impl<'a, R: RegistryStore, S: SnapshotStore> MutationEngine<'a, R, S> {
 
         // Pre-validate every operation in the snapshot before touching the registry or disk
         for op in &record.operations {
+            validate_registry_op(op, self.reg.merged_fallback())?;
             match op {
                 RevertOp::RestoreValue { path, .. } => {
                     if !path
@@ -1640,16 +1879,21 @@ impl<'a, R: RegistryStore, S: SnapshotStore> MutationEngine<'a, R, S> {
                 }
                 RevertOp::RestoreFileHiddenAttr { path, .. }
                 | RevertOp::RestoreSendToFile { path, .. } => {
-                    let store = self.sendto.as_deref().ok_or_else(|| {
-                        MutationError::UnsupportedAction {
-                            reason: "回滚 SendTo 快照需要注入 SendTo 存储后端".to_string(),
-                        }
-                    })?;
+                    let store =
+                        self.sendto
+                            .as_deref()
+                            .ok_or_else(|| MutationError::UnsupportedAction {
+                                reason: "回滚 SendTo 快照需要注入 SendTo 存储后端".to_string(),
+                            })?;
                     let sendto_root = store.sendto_dir()?;
                     ensure_path_within_dir(Path::new(path), &sendto_root)?;
                 }
                 RevertOp::RestoreScriptFile { file_name, .. } => {
-                    if !is_safe_template_script_name(file_name) {
+                    if !is_safe_template_script_name(file_name)
+                        || !crate::templates::builtin_templates()
+                            .iter()
+                            .any(|t| t.script_file_name().as_ref() == Some(file_name))
+                    {
                         return Err(MutationError::UnsupportedAction {
                             reason: format!("拒绝回滚非法模板脚本名: {file_name}"),
                         });
@@ -1658,6 +1902,40 @@ impl<'a, R: RegistryStore, S: SnapshotStore> MutationEngine<'a, R, S> {
             }
         }
 
+        let current = self.capture(&record.operations)?;
+        if !compensate && (current != record.operations || record.expected.is_none()) {
+            let expected = record.expected.as_ref().ok_or_else(unsafe_target)?;
+            if expected.len() != current.len() {
+                return Err(unsafe_target());
+            }
+            for (actual, expected) in current.iter().zip(expected) {
+                if actual != expected {
+                    if let RevertOp::RestoreFileHiddenAttr { path, .. } = actual {
+                        if self
+                            .sendto
+                            .as_deref()
+                            .ok_or_else(unsafe_target)?
+                            .read_file(Path::new(path))?
+                            .is_none()
+                        {
+                            continue;
+                        }
+                    }
+                    return Err(MutationError::UnsupportedAction {
+                        reason: "状态冲突，目标已改变 / Target changed since snapshot".into(),
+                    });
+                }
+            }
+        }
+        let backup = self.persist_snapshot(
+            "回滚前保护副本 / Recovery copy",
+            snapshot_id,
+            "Before undo",
+            "Recovery only",
+            vec![],
+            current,
+        )?;
+        self.snapshots.mark_rolled_back(&backup)?;
         for op in record.operations.iter().rev() {
             match op {
                 RevertOp::RestoreValue {
@@ -1680,7 +1958,7 @@ impl<'a, R: RegistryStore, S: SnapshotStore> MutationEngine<'a, R, S> {
                             && self.reg.value_names(*hive, path).is_empty()
                             && self.reg.subkeys(*hive, path).is_empty()
                         {
-                            let _ = self.reg.delete_key_tree(*hive, path);
+                            self.reg.delete_key_tree(*hive, path)?;
                         }
                     }
                 },
@@ -1689,14 +1967,16 @@ impl<'a, R: RegistryStore, S: SnapshotStore> MutationEngine<'a, R, S> {
                     path,
                     previous,
                 } => {
-                    if self.reg.key_exists(*hive, path) {
+                    if previous.is_none() && self.reg.checked_exists(*hive, path)? {
                         self.reg.delete_key_tree(*hive, path)?;
                     }
                     if let Some(tree) = previous {
-                        self.reg.restore_key_tree(tree)?;
+                        restore_exact(self.reg, tree)?;
                     }
                 }
-                RevertOp::RestoreFileHiddenAttr { path, was_hidden } => {
+                RevertOp::RestoreFileHiddenAttr {
+                    path, was_hidden, ..
+                } => {
                     let store = self.sendto.as_deref_mut().ok_or_else(|| {
                         MutationError::UnsupportedAction {
                             reason: "回滚 SendTo 快照需要注入 SendTo 存储后端".to_string(),
@@ -1712,6 +1992,7 @@ impl<'a, R: RegistryStore, S: SnapshotStore> MutationEngine<'a, R, S> {
                     path,
                     existed_before,
                     bytes,
+                    hidden,
                 } => {
                     let store = self.sendto.as_deref_mut().ok_or_else(|| {
                         MutationError::UnsupportedAction {
@@ -1722,6 +2003,7 @@ impl<'a, R: RegistryStore, S: SnapshotStore> MutationEngine<'a, R, S> {
                     if *existed_before {
                         if let Some(data) = bytes {
                             store.write_file(p, data)?;
+                            store.set_hidden(p, *hidden)?;
                         }
                     } else {
                         store.remove_file(p)?;
@@ -1736,14 +2018,22 @@ impl<'a, R: RegistryStore, S: SnapshotStore> MutationEngine<'a, R, S> {
                         let p = dir.join(file_name);
                         if *existed_before {
                             if let Some(text) = content {
-                                let _ = std::fs::create_dir_all(dir);
-                                let _ = std::fs::write(&p, text.as_bytes());
+                                std::fs::create_dir_all(dir).map_err(io_error)?;
+                                crate::snapshot::atomic_write(&p, text, true).map_err(io_error)?;
                             }
-                        } else if p.exists() {
-                            let _ = std::fs::remove_file(&p);
+                        } else if p.try_exists().map_err(io_error)? {
+                            std::fs::remove_file(&p).map_err(io_error)?;
                         }
                     }
                 }
+            }
+        }
+        let check = self.capture(&record.operations)?;
+        for (actual, original) in check.iter().zip(&record.operations) {
+            if actual != original
+                && !matches!((actual,original),(RevertOp::RestoreValue{path,previous:None,..},RevertOp::RestoreValue{previous:None,..}) if path.eq_ignore_ascii_case(BLOCKED_EXTENSIONS_PATH))
+            {
+                return Err(unsafe_target());
             }
         }
         self.snapshots.mark_rolled_back(snapshot_id)?;
@@ -1755,7 +2045,7 @@ impl<'a, R: RegistryStore, S: SnapshotStore> MutationEngine<'a, R, S> {
         let records = self.snapshots.list()?;
         let latest = records
             .into_iter()
-            .find(|r| !r.rolled_back)
+            .find(|r| !r.rolled_back && r.expected.is_some())
             .ok_or_else(|| MutationError::SnapshotNotFound("没有可回滚的历史快照".to_string()))?;
         self.rollback_snapshot(&latest.id)
     }
@@ -1780,13 +2070,175 @@ impl<'a, R: RegistryStore, S: SnapshotStore> MutationEngine<'a, R, S> {
             entry_ids,
             operations,
             reg_backup_file: None,
+            expected: None,
             rolled_back: false,
         };
+        for op in &record.operations {
+            validate_registry_op(op, self.reg.merged_fallback())?;
+        }
         self.snapshots.save(&mut record)?;
         Ok(id)
     }
 }
 
+fn unsafe_target() -> MutationError {
+    MutationError::UnsupportedAction {
+        reason: "无法验证目标或快照 / Unsafe or unverifiable target".into(),
+    }
+}
+fn io_error(e: std::io::Error) -> MutationError {
+    MutationError::RegistryError(e.to_string())
+}
+
+// Only installation needs a working executable. Removal and recovery must
+// remain available if the user later uninstalls Notepad.
+fn check_template_dependency(
+    template: &MenuTemplate,
+    env: &dyn crate::SystemEnvView,
+    zh: bool,
+) -> Result<(), MutationError> {
+    if template.id == "open_in_notepad"
+        && !env.is_file(&env.expand_env_vars(r"%SystemRoot%\System32\notepad.exe"))
+    {
+        return Err(MutationError::MissingTemplateDependency(if zh {
+            "找不到系统记事本，未安装模板。请先安装 Windows 记事本。"
+        } else {
+            "Notepad was not found. Install Windows Notepad before applying this template."
+        }));
+    }
+    Ok(())
+}
+
+fn restore_exact<R: RegistryStore>(reg: &mut R, t: &KeyTreeSnapshot) -> Result<(), MutationError> {
+    let old = reg.snapshot_key_tree(t.hive, &t.path)?;
+    reg.create_key(t.hive, &t.path)?;
+    for (n, v) in &t.values {
+        reg.set_value(t.hive, &t.path, n, v)?;
+    }
+    for child in t.subkeys.values() {
+        restore_exact(reg, child)?;
+    }
+    if let Some(old) = old {
+        for n in old.values.keys() {
+            if !t.values.keys().any(|v| v.eq_ignore_ascii_case(n)) {
+                reg.delete_value(t.hive, &t.path, n)?;
+            }
+        }
+        for (n, ch) in old.subkeys {
+            if !t.subkeys.keys().any(|v| v.eq_ignore_ascii_case(&n)) {
+                reg.delete_key_tree(t.hive, &ch.path)?;
+            }
+        }
+    }
+    Ok(())
+}
+fn validate_registry_op(op: &RevertOp, mock: bool) -> Result<(), MutationError> {
+    use crate::protection::classify_protection;
+    let critical = |kind, name: &str, id: Option<&str>| {
+        classify_protection(kind, name, id, None, None).0 == ProtectionLevel::SystemCritical
+    };
+    fn check(t: &KeyTreeSnapshot, h: RegistryHive, p: &str) -> Result<(), MutationError> {
+        if t.hive != h
+            || !t.path.eq_ignore_ascii_case(p)
+            || t.values.keys().any(|n| n.contains(['\0', '\r', '\n']))
+        {
+            return Err(unsafe_target());
+        }
+        for (n, ch) in &t.subkeys {
+            if n.is_empty() || n.contains(['\\', '\0', '\n', '\r']) {
+                return Err(unsafe_target());
+            }
+            check(ch, h, &format!(r"{p}\{n}"))?;
+        }
+        Ok(())
+    }
+    let (h, p, value) = match op {
+        RevertOp::RestoreKeyTree {
+            hive,
+            path,
+            previous,
+        } => {
+            if let Some(t) = previous {
+                check(t, *hive, path)?;
+                if path.to_ascii_lowercase().contains("contextmenuhandlers")
+                    && t.values
+                        .get("")
+                        .and_then(|v| v.as_string_lossy())
+                        .is_some_and(|id| critical(MenuKind::ClassicCom, "", Some(&id)))
+                {
+                    return Err(unsafe_target());
+                }
+            }
+            (*hive, path, None)
+        }
+        RevertOp::RestoreValue {
+            hive, path, name, ..
+        } => (*hive, path, Some(name.as_str())),
+        _ => return Ok(()),
+    };
+    if p.contains(['\0', '\r', '\n', '/'])
+        || p.split('\\').any(str::is_empty)
+        || h == RegistryHive::Hkcr && !mock
+    {
+        return Err(unsafe_target());
+    }
+    if p.eq_ignore_ascii_case(BLOCKED_EXTENSIONS_PATH) {
+        let id = value.and_then(normalize_clsid).ok_or_else(unsafe_target)?;
+        return if h == RegistryHive::Hkcu && !critical(MenuKind::ClassicCom, "", Some(&id)) {
+            Ok(())
+        } else {
+            Err(unsafe_target())
+        };
+    }
+    ensure_not_protected_root(p)?;
+    if h == RegistryHive::Hkcu
+        && p.eq_ignore_ascii_case(WIN11_CLASSIC_CLSID_ROOT)
+        && value.is_none()
+    {
+        return Ok(());
+    }
+    let lower = p.to_ascii_lowercase();
+    let path = if h == RegistryHive::Hkcr {
+        lower.as_str()
+    } else {
+        lower
+            .strip_prefix(r"software\classes\")
+            .ok_or_else(unsafe_target)?
+    };
+    let parts: Vec<_> = path.split('\\').collect();
+    let (leaf, base) = parts.split_last().ok_or_else(unsafe_target)?;
+    if path.starts_with('.')
+        && matches!(*leaf, "shellnew" | "shellnew.frcm_disabled")
+        && value.is_none()
+        && matches!(base.len(), 1 | 2)
+    {
+        return Ok(());
+    }
+    let scope = match base {
+        [scope @ .., "shell"]
+            if !critical(MenuKind::ClassicShell, leaf, None)
+                && value
+                    .is_none_or(|n| matches!(n, "LegacyDisable" | "ProgrammaticAccessOnly")) =>
+        {
+            scope
+        }
+        [scope @ .., "shellex", "contextmenuhandlers"]
+            if value.is_none() && !critical(MenuKind::ClassicCom, leaf, Some(leaf)) =>
+        {
+            scope
+        }
+        _ => return Err(unsafe_target()),
+    };
+    if matches!(
+        scope,
+        ["*" | "directory" | "folder" | "drive" | "desktopbackground"]
+            | ["directory", "background"]
+    ) {
+        Ok(())
+    } else {
+        Err(unsafe_target())
+    }
+}
 fn rekey_tree(tree: &KeyTreeSnapshot, old_prefix: &str, new_prefix: &str) -> KeyTreeSnapshot {
     let new_path = if tree.path.eq_ignore_ascii_case(old_prefix) {
         new_prefix.to_string()
@@ -1825,7 +2277,7 @@ fn generate_unique_custom_key_excluding<R: RegistryStore>(
     scope_base: &str,
     display_name: &str,
     reserved: &BTreeSet<String>,
-) -> String {
+) -> Result<String, MutationError> {
     let slug: String = display_name
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
@@ -1838,22 +2290,22 @@ fn generate_unique_custom_key_excluding<R: RegistryStore>(
     };
     let mut candidate = base.clone();
     let mut idx = 2u32;
-    while reg.key_exists(
+    while reg.checked_exists(
         RegistryHive::Hkcu,
         &format!(r"Software\Classes\{scope_base}\shell\{candidate}"),
-    ) || reserved.contains(&format!("{scope_base}:{}", candidate.to_ascii_lowercase()))
+    )? || reserved.contains(&format!("{scope_base}:{}", candidate.to_ascii_lowercase()))
     {
         candidate = format!("{base}_{idx}");
         idx += 1;
     }
-    candidate
+    Ok(candidate)
 }
 
 fn generate_unique_custom_key<R: RegistryStore>(
     reg: &R,
     scope_base: &str,
     display_name: &str,
-) -> String {
+) -> Result<String, MutationError> {
     generate_unique_custom_key_excluding(reg, scope_base, display_name, &BTreeSet::new())
 }
 
@@ -1868,6 +2320,15 @@ fn ensure_path_within_dir(target: &Path, allowed_dir: &Path) -> Result<(), Mutat
             reason: format!("拒绝回滚包含路径穿越的目标路径: {}", target.display()),
         });
     }
+    if target.parent() != Some(allowed_dir)
+        || target.file_name().and_then(|n| n.to_str()).is_none_or(|n| {
+            n.contains([':', '\0'])
+                || n.ends_with(['.', ' '])
+                || n.eq_ignore_ascii_case("desktop.ini")
+        })
+    {
+        return Err(unsafe_target());
+    }
     let norm = |p: &Path| {
         p.to_string_lossy()
             .replace('/', "\\")
@@ -1879,16 +2340,13 @@ fn ensure_path_within_dir(target: &Path, allowed_dir: &Path) -> Result<(), Mutat
     let prefix = format!("{dir_str}\\");
     if !tgt_str.starts_with(&prefix) || tgt_str.len() <= prefix.len() {
         return Err(MutationError::UnsupportedAction {
-            reason: format!(
-                "拒绝修改 SendTo 目录之外的文件路径: {}",
-                target.display()
-            ),
+            reason: format!("拒绝修改 SendTo 目录之外的文件路径: {}", target.display()),
         });
     }
     Ok(())
 }
 
-/// Detects Windows `%ENV_VAR%` references (at least 2 chars inside `%...%`, excluding
+/// Detects Windows `%ENV_VAR%` references (at least 1 char inside `%...%`, excluding
 /// shell placeholders like `%1`, `%V`, `%L`).
 fn contains_env_var_reference(s: &str) -> bool {
     let bytes = s.as_bytes();
@@ -1897,14 +2355,15 @@ fn contains_env_var_reference(s: &str) -> bool {
         if bytes[i] == b'%' {
             if let Some(rel_end) = bytes[i + 1..].iter().position(|&b| b == b'%') {
                 let inner = &bytes[i + 1..i + 1 + rel_end];
-                if inner.len() >= 2
+                if !inner.is_empty()
+                    && !matches!(inner, b"1" | b"V" | b"v" | b"L" | b"l")
                     && inner.iter().all(|b| {
                         b.is_ascii_alphanumeric() || matches!(b, b'_' | b'(' | b')' | b' ')
                     })
                 {
                     return true;
                 }
-                i = i + 2 + rel_end;
+                i += 1 + rel_end;
                 continue;
             }
         }
@@ -1965,15 +2424,21 @@ pub fn resolve_backing_key<R: RegistryStore>(
     }
 
     let hkcu_path = format!(r"Software\Classes\{stripped}");
-    if reg.key_exists(RegistryHive::Hkcu, &hkcu_path) {
+    if reg.checked_exists(RegistryHive::Hkcu, &hkcu_path)? {
+        if reg.checked_exists(RegistryHive::Hklm, &hkcu_path)? {
+            return Err(unsafe_target());
+        }
         return Ok((RegistryHive::Hkcu, hkcu_path));
     }
 
     let hklm_path = format!(r"SOFTWARE\Classes\{stripped}");
-    if reg.key_exists(RegistryHive::Hklm, &hklm_path) {
+    if reg.checked_exists(RegistryHive::Hklm, &hklm_path)? {
         return Ok((RegistryHive::Hklm, hklm_path));
     }
 
+    if !reg.merged_fallback() {
+        return Err(unsafe_target());
+    }
     Ok((RegistryHive::Hkcr, stripped.to_string()))
 }
 
@@ -2011,8 +2476,8 @@ fn write_shell_item_values<R: RegistryStore>(
     fields: &ShellItemFields<'_>,
 ) -> Result<(), MutationError> {
     let cmd_path = format!(r"{item_path}\command");
-    let prev_cmd = reg.get_value(hive, &cmd_path, "");
-    let prev_icon = reg.get_value(hive, item_path, "Icon");
+    let prev_cmd = reg.checked_value(hive, &cmd_path, "")?;
+    let prev_icon = reg.checked_value(hive, item_path, "Icon")?;
 
     reg.create_key(hive, &cmd_path)?;
     reg.set_value(
@@ -2048,7 +2513,7 @@ fn write_shell_item_values<R: RegistryStore>(
             )?;
         }
         None => {
-            let _ = reg.delete_value(hive, item_path, "Icon");
+            reg.delete_value(hive, item_path, "Icon")?;
         }
     }
     if fields.extended_shift_only {
@@ -2059,7 +2524,7 @@ fn write_shell_item_values<R: RegistryStore>(
             &RegistryValue::Sz(String::new()),
         )?;
     } else {
-        let _ = reg.delete_value(hive, item_path, "Extended");
+        reg.delete_value(hive, item_path, "Extended")?;
     }
     match fields.position.to_reg_value() {
         Some(pos) => {
@@ -2071,7 +2536,7 @@ fn write_shell_item_values<R: RegistryStore>(
             )?;
         }
         None => {
-            let _ = reg.delete_value(hive, item_path, "Position");
+            reg.delete_value(hive, item_path, "Position")?;
         }
     }
     Ok(())
@@ -2083,6 +2548,40 @@ mod tests {
     use crate::model::{ItemStatus, MenuScope};
     use crate::registry::{MemoryRegistry, RegistryView};
     use crate::snapshot::MemorySnapshotStore;
+
+    fn test_env() -> crate::MemoryEnv {
+        let mut env = crate::MemoryEnv::new();
+        env.env_vars
+            .insert("SystemRoot".into(), r"C:\Windows".into());
+        env.add_existing_path(r"C:\Windows\System32\notepad.exe");
+        env
+    }
+
+    #[test]
+    fn missing_notepad_rejects_direct_and_batch_install_before_backup() {
+        let mut reg = MemoryRegistry::new();
+        let mut snaps = MemorySnapshotStore::new();
+        let env = crate::MemoryEnv::new();
+        let template = find_template("open_in_notepad").unwrap();
+        let report = ScanReport::default();
+        let mut bundle = crate::export_preset(&report, "test");
+        bundle.installed_templates.push(template.id.clone());
+        bundle.win11_classic_menu = Some(true);
+        let plan = crate::preview_preset_import(&bundle, &report);
+        let mut engine = MutationEngine::new(&mut reg, &mut snaps);
+        assert!(engine
+            .install_template(&template, &env, true)
+            .unwrap_err()
+            .to_string()
+            .contains("记事本"));
+        assert!(engine
+            .apply_preset_plan(&plan, &report, &env, false)
+            .unwrap_err()
+            .to_string()
+            .starts_with("Notepad"));
+        assert!(snaps.records.is_empty());
+        assert!(!reg.key_exists(RegistryHive::Hkcu, WIN11_CLASSIC_CLSID_ROOT));
+    }
 
     fn sample_shell_entry(name: &str, path: &str, protection: ProtectionLevel) -> MenuEntry {
         MenuEntry {
@@ -2118,9 +2617,17 @@ mod tests {
     fn blocks_critical_items_and_root_keys() {
         let mut reg = MemoryRegistry::new();
         let mut snaps = MemorySnapshotStore::new();
-        let critical = sample_shell_entry("open", r"HKCR\*\shell\open", ProtectionLevel::SystemCritical);
+        let critical = sample_shell_entry(
+            "open",
+            r"HKCR\*\shell\open",
+            ProtectionLevel::SystemCritical,
+        );
 
         let mut engine = MutationEngine::new(&mut reg, &mut snaps);
+        assert!(matches!(
+            engine.enable_entry(&critical),
+            Err(MutationError::ProtectedSystemItem { .. })
+        ));
         assert!(matches!(
             engine.disable_entry(&critical),
             Err(MutationError::ProtectedSystemItem { .. })
@@ -2151,7 +2658,11 @@ mod tests {
             fail_on_save: true,
             ..Default::default()
         };
-        let entry = sample_shell_entry("MyTool", r"HKCR\*\shell\MyTool", ProtectionLevel::ThirdParty);
+        let entry = sample_shell_entry(
+            "MyTool",
+            r"HKCR\*\shell\MyTool",
+            ProtectionLevel::ThirdParty,
+        );
 
         let mut engine = MutationEngine::new(&mut reg, &mut snaps);
         assert!(matches!(
@@ -2175,8 +2686,11 @@ mod tests {
             r#""C:\Test\app.exe" "%1""#,
         );
         let mut snaps = MemorySnapshotStore::new();
-        let shell_entry =
-            sample_shell_entry("MyTool", r"HKCR\*\shell\MyTool", ProtectionLevel::ThirdParty);
+        let shell_entry = sample_shell_entry(
+            "MyTool",
+            r"HKCR\*\shell\MyTool",
+            ProtectionLevel::ThirdParty,
+        );
 
         let out = MutationEngine::new(&mut reg, &mut snaps)
             .disable_entry(&shell_entry)
@@ -2208,8 +2722,9 @@ mod tests {
             protection: ProtectionLevel::ThirdParty,
             protection_reason: None,
             registry_hive: Some(RegistryHive::Hkcr),
-            registry_path: r"HKCR\PackagedCom\Package\Demo\Class\{0002DEAD-9BF7-4CFA-8A5C-DE8679340001}"
-                .to_string(),
+            registry_path:
+                r"HKCR\PackagedCom\Package\Demo\Class\{0002DEAD-9BF7-4CFA-8A5C-DE8679340001}"
+                    .to_string(),
             command: None,
             icon_location: None,
             clsid: Some("{0002DEAD-9BF7-4CFA-8A5C-DE8679340001}".to_string()),
@@ -2267,8 +2782,11 @@ mod tests {
             .expect("before tree ok")
             .expect("before tree");
 
-        let mut entry =
-            sample_shell_entry("GhostApp", r"HKCR\*\shell\GhostApp", ProtectionLevel::ThirdParty);
+        let mut entry = sample_shell_entry(
+            "GhostApp",
+            r"HKCR\*\shell\GhostApp",
+            ProtectionLevel::ThirdParty,
+        );
         entry.is_dead_entry = true;
 
         let mut snaps = MemorySnapshotStore::new();
@@ -2315,7 +2833,12 @@ mod tests {
     #[test]
     fn shell_new_lossless_hide_restore_and_rollback_roundtrip() {
         let mut reg = MemoryRegistry::new();
-        reg.set_string(RegistryHive::Hklm, r"SOFTWARE\Classes\.md\ShellNew", "NullFile", "");
+        reg.set_string(
+            RegistryHive::Hklm,
+            r"SOFTWARE\Classes\.md\ShellNew",
+            "NullFile",
+            "",
+        );
         reg.set_string(
             RegistryHive::Hklm,
             r"SOFTWARE\Classes\.md\ShellNew",
@@ -2419,6 +2942,12 @@ mod tests {
             .with_sendto(&mut sendto)
             .disable_entry(&entry)
             .expect("hide sendto ok");
+        sendto.write_file(&existing_path, b"changed").unwrap();
+        assert!(MutationEngine::new(&mut reg, &mut snaps)
+            .with_sendto(&mut sendto)
+            .rollback_snapshot(&hide_out.snapshot_id)
+            .is_err());
+        sendto.write_file(&existing_path, b"ORIG_BYTES").unwrap();
         assert!(sendto.is_hidden(&existing_path).unwrap());
 
         MutationEngine::new(&mut reg, &mut snaps)
@@ -2440,6 +2969,7 @@ mod tests {
             .expect("rollback add sendto ok");
         assert!(sendto.read_file(&added_path).unwrap().is_none());
 
+        sendto.set_hidden(&existing_path, true).unwrap();
         let del_out = MutationEngine::new(&mut reg, &mut snaps)
             .with_sendto(&mut sendto)
             .delete_entry(&entry)
@@ -2450,6 +2980,7 @@ mod tests {
             .with_sendto(&mut sendto)
             .rollback_snapshot(&del_out.snapshot_id)
             .expect("rollback delete sendto ok");
+        assert!(sendto.is_hidden(&existing_path).unwrap());
         assert_eq!(
             sendto.read_file(&existing_path).unwrap().as_deref(),
             Some(b"ORIG_BYTES".as_slice())
@@ -2564,7 +3095,7 @@ mod tests {
 
         let tpl = crate::templates::find_template("copy_full_path").expect("template exists");
         let installed = MutationEngine::new(&mut reg, &mut snaps)
-            .install_template(&tpl, true)
+            .install_template(&tpl, &test_env(), true)
             .expect("install template ok");
         assert_eq!(installed.affected_count, 2);
 
@@ -2574,7 +3105,12 @@ mod tests {
         assert!(reg.key_exists(RegistryHive::Hkcu, key_dir));
 
         // Simulate HKCR mirror for scanner detection
-        reg.set_string(RegistryHive::Hkcr, r"*\shell\frcm_tpl_copy_full_path", "MUIVerb", "复制完整路径");
+        reg.set_string(
+            RegistryHive::Hkcr,
+            r"*\shell\frcm_tpl_copy_full_path",
+            "MUIVerb",
+            "复制完整路径",
+        );
         reg.set_string(
             RegistryHive::Hkcr,
             r"*\shell\frcm_tpl_copy_full_path\command",
@@ -2628,18 +3164,49 @@ mod tests {
         let mut reg = MemoryRegistry::default();
         let mut env = crate::registry::MemoryEnv::default();
         env.existing_paths.insert(r"c:\apps\demo.exe".to_string());
-        env.existing_paths.insert(r"c:\windows\notepad.exe".to_string());
+        env.existing_paths
+            .insert(r"c:\windows\notepad.exe".to_string());
         let mut snaps = MemorySnapshotStore::default();
 
         // Populate a sample machine with a third-party shell item + COM handler + system critical item
-        reg.set_string(RegistryHive::Hkcr, r"*\shell\DemoApp", "MUIVerb", "Demo Action");
-        reg.set_string(RegistryHive::Hkcr, r"*\shell\DemoApp\command", "", r#""C:\Apps\demo.exe" "%1""#);
-        reg.set_string(RegistryHive::Hkcu, r"Software\Classes\*\shell\DemoApp", "MUIVerb", "Demo Action");
-        reg.set_string(RegistryHive::Hkcu, r"Software\Classes\*\shell\DemoApp\command", "", r#""C:\Apps\demo.exe" "%1""#);
+        reg.set_string(
+            RegistryHive::Hkcr,
+            r"*\shell\DemoApp",
+            "MUIVerb",
+            "Demo Action",
+        );
+        reg.set_string(
+            RegistryHive::Hkcr,
+            r"*\shell\DemoApp\command",
+            "",
+            r#""C:\Apps\demo.exe" "%1""#,
+        );
+        reg.set_string(
+            RegistryHive::Hkcu,
+            r"Software\Classes\*\shell\DemoApp",
+            "MUIVerb",
+            "Demo Action",
+        );
+        reg.set_string(
+            RegistryHive::Hkcu,
+            r"Software\Classes\*\shell\DemoApp\command",
+            "",
+            r#""C:\Apps\demo.exe" "%1""#,
+        );
 
         let clsid = "{11112222-3333-4444-5555-666677778888}";
-        reg.set_string(RegistryHive::Hkcr, r"*\shellex\ContextMenuHandlers\DemoCom", "", clsid);
-        reg.set_string(RegistryHive::Hkcr, &format!(r"CLSID\{clsid}\InprocServer32"), "", r"C:\Apps\demo.exe");
+        reg.set_string(
+            RegistryHive::Hkcr,
+            r"*\shellex\ContextMenuHandlers\DemoCom",
+            "",
+            clsid,
+        );
+        reg.set_string(
+            RegistryHive::Hkcr,
+            &format!(r"CLSID\{clsid}\InprocServer32"),
+            "",
+            r"C:\Apps\demo.exe",
+        );
 
         // System critical Open With
         reg.set_string(
@@ -2712,15 +3279,22 @@ mod tests {
         assert_eq!(plan.to_disable.len(), 2);
         assert_eq!(plan.blocked_critical.len(), 1);
         assert_eq!(plan.skipped_missing.len(), 1);
-        assert_eq!(plan.to_install_templates, vec!["open_in_notepad".to_string()]);
+        assert_eq!(
+            plan.to_install_templates,
+            vec!["open_in_notepad".to_string()]
+        );
         assert_eq!(plan.to_create_custom.len(), 1);
 
         let applied = MutationEngine::new(&mut reg, &mut snaps)
-            .apply_preset_plan(&plan, &report_before, true)
+            .apply_preset_plan(&plan, &report_before, &test_env(), true)
             .expect("apply preset ok");
         assert_eq!(applied.affected_count, 5);
         assert!(reg.key_exists(RegistryHive::Hkcu, WIN11_CLASSIC_INPROC_PATH));
-        assert!(reg.value_exists(RegistryHive::Hkcu, r"Software\Classes\*\shell\DemoApp", "LegacyDisable"));
+        assert!(reg.value_exists(
+            RegistryHive::Hkcu,
+            r"Software\Classes\*\shell\DemoApp",
+            "LegacyDisable"
+        ));
         assert!(reg.value_exists(RegistryHive::Hkcu, BLOCKED_EXTENSIONS_PATH, clsid));
         assert!(!reg.value_exists(
             RegistryHive::Hkcu,
@@ -2737,17 +3311,29 @@ mod tests {
             .rollback_latest()
             .expect("atomic rollback ok");
         assert!(!reg.key_exists(RegistryHive::Hkcu, WIN11_CLASSIC_CLSID_ROOT));
-        assert!(!reg.value_exists(RegistryHive::Hkcu, r"Software\Classes\*\shell\DemoApp", "LegacyDisable"));
+        assert!(!reg.value_exists(
+            RegistryHive::Hkcu,
+            r"Software\Classes\*\shell\DemoApp",
+            "LegacyDisable"
+        ));
         assert!(!reg.value_exists(RegistryHive::Hkcu, BLOCKED_EXTENSIONS_PATH, clsid));
         assert!(!reg.key_exists(
             RegistryHive::Hkcu,
             r"Software\Classes\*\shell\frcm_tpl_open_in_notepad"
         ));
-        assert!(reg.subkeys(RegistryHive::Hkcu, r"Software\Classes\DesktopBackground\shell").is_empty());
+        assert!(reg
+            .subkeys(
+                RegistryHive::Hkcu,
+                r"Software\Classes\DesktopBackground\shell"
+            )
+            .is_empty());
 
         // Export preset roundtrip smoke check
         let exported = crate::preset::export_preset(&report_before, "0.1.0");
-        assert_eq!(exported.schema_version, crate::preset::PRESET_SCHEMA_VERSION);
+        assert_eq!(
+            exported.schema_version,
+            crate::preset::PRESET_SCHEMA_VERSION
+        );
         assert_eq!(exported.win11_classic_menu, Some(false));
     }
 
@@ -2778,9 +3364,11 @@ mod tests {
             operations: vec![RevertOp::RestoreSendToFile {
                 path: r"C:\Windows\System32\evil.dll".to_string(),
                 existed_before: true,
+                hidden: false,
                 bytes: Some(b"MZ".to_vec()),
             }],
             reg_backup_file: None,
+            expected: None,
             rolled_back: false,
         };
         snaps.save(&mut malicious).unwrap();
@@ -2789,9 +3377,7 @@ mod tests {
             .rollback_snapshot("snap-tampered-1")
             .unwrap_err();
         assert!(matches!(err, MutationError::UnsupportedAction { .. }));
-        assert!(!sendto
-            .files
-            .contains_key(r"c:\windows\system32\evil.dll"));
+        assert!(!sendto.files.contains_key(r"c:\windows\system32\evil.dll"));
     }
 
     #[test]
@@ -2897,7 +3483,7 @@ mod tests {
         };
 
         let out = MutationEngine::new(&mut reg, &mut snaps)
-            .apply_preset_plan(&plan, &report, true)
+            .apply_preset_plan(&plan, &report, &test_env(), true)
             .expect("apply without collision");
         // Existing `_2` key MUST remain untouched; second item takes `_3`
         assert_eq!(
@@ -2938,7 +3524,12 @@ mod tests {
         // P1 #1: simulate mid-batch failure on the second item -> first item must auto-rollback
         reg.fail_write_paths
             .insert(r"software\classes\*\shell\frcm_custom_opentool_3\command".to_string());
-        let failed = MutationEngine::new(&mut reg, &mut snaps).apply_preset_plan(&plan, &report, true);
+        let failed = MutationEngine::new(&mut reg, &mut snaps).apply_preset_plan(
+            &plan,
+            &report,
+            &test_env(),
+            true,
+        );
         assert!(failed.is_err());
         assert!(!reg.key_exists(
             RegistryHive::Hkcu,
@@ -2986,7 +3577,9 @@ mod tests {
                 hive: RegistryHive::Hkcu,
                 path: r"Software\Classes\*\shell\Demo".to_string(),
                 name: "MUIVerb".to_string(),
-                previous: Some(RegistryValue::Sz("Line1\r\n[HKEY_CURRENT_USER\\Evil]".to_string())),
+                previous: Some(RegistryValue::Sz(
+                    "Line1\r\n[HKEY_CURRENT_USER\\Evil]".to_string(),
+                )),
                 key_existed_before: true,
             },
         ];
@@ -3015,7 +3608,11 @@ mod tests {
             RegistryValue::ExpandSz(r#""%ProgramFiles%\EnvTool\app.exe" "%1""#.to_string()),
         );
 
-        let entry = sample_shell_entry("EnvTool", r"HKCR\*\shell\EnvTool", ProtectionLevel::ThirdParty);
+        let entry = sample_shell_entry(
+            "EnvTool",
+            r"HKCR\*\shell\EnvTool",
+            ProtectionLevel::ThirdParty,
+        );
         let spec = CustomMenuSpec {
             scope: MenuScope::AllFiles,
             display_name: "EnvTool Renamed".to_string(),
@@ -3061,5 +3658,142 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn ambiguous_hkcr_and_nested_hive_fail_closed() {
+        let mut r = MemoryRegistry::new();
+        let p = r"Software\Classes\*\shell\Example";
+        for h in [RegistryHive::Hkcu, RegistryHive::Hklm] {
+            r.create_key(h, p).unwrap();
+        }
+        let mut e = sample_shell_entry(
+            "Example",
+            r"HKCR\*\shell\Example",
+            ProtectionLevel::ThirdParty,
+        );
+        e.registry_hive = Some(RegistryHive::Hkcr);
+        assert!(resolve_backing_key(&r, &e).is_err());
+        r.create_key(RegistryHive::Hkcu, &format!(r"{p}\command"))
+            .unwrap();
+        let mut t = r.snapshot_key_tree(RegistryHive::Hkcu, p).unwrap().unwrap();
+        t.subkeys.values_mut().next().unwrap().hive = RegistryHive::Hklm;
+        let op = RevertOp::RestoreKeyTree {
+            hive: RegistryHive::Hkcu,
+            path: p.into(),
+            previous: Some(t),
+        };
+        assert!(validate_registry_op(&op, false).is_err());
+        for path in [
+            r"Software\Classes\*",
+            r"Software\Classes\Directory\shell\delete",
+            r"Software\Classes\Folder",
+            r"Software\Classes\DesktopBackground",
+            r"Software\Other",
+        ] {
+            assert!(validate_registry_op(
+                &RevertOp::RestoreKeyTree {
+                    hive: RegistryHive::Hkcu,
+                    path: path.into(),
+                    previous: None
+                },
+                false
+            )
+            .is_err());
+        }
+    }
+    #[test]
+    fn conflict_and_expand() {
+        let (mut reg, mut snaps) = (MemoryRegistry::new(), MemorySnapshotStore::new());
+        let spec = CustomMenuSpec {
+            scope: MenuScope::AllFiles,
+            display_name: "Demo".into(),
+            command: r#"demo.exe "%1" "%TEMP%""#.into(),
+            icon_location: Some("%SystemRoot%\\demo.ico".into()),
+            extended_shift_only: false,
+            position: CustomMenuPosition::Default,
+        };
+        let out = MutationEngine::new(&mut reg, &mut snaps)
+            .create_custom_shell_entry(&spec)
+            .unwrap();
+        let key = r"Software\Classes\*\shell\frcm_custom_Demo";
+        let h = RegistryHive::Hkcu;
+        assert!(matches!(
+            reg.get_value(h, key, "Icon"),
+            Some(RegistryValue::ExpandSz(_))
+        ));
+        assert!(matches!(
+            reg.get_value(h, &format!(r"{key}\command"), ""),
+            Some(RegistryValue::ExpandSz(_))
+        ));
+        reg.set_string(h, key, "newer", "value");
+        assert!(MutationEngine::new(&mut reg, &mut snaps)
+            .rollback_snapshot(&out.snapshot_id)
+            .is_err());
+        assert_eq!(reg.value_string(h, key, "newer").as_deref(), Some("value"));
+    }
+    #[test]
+    fn compensation_failure_is_visible() {
+        let (mut r, mut s, e) = (
+            MemoryRegistry::new(),
+            MemorySnapshotStore::new(),
+            crate::MemoryEnv::new(),
+        );
+        let key = r"Software\Classes\*\shell\frcm_tpl_open_in_notepad";
+        r.set_string(RegistryHive::Hkcu, key, "MUIVerb", "previous");
+        r.fail_write_paths.insert(key.to_ascii_lowercase());
+        let report = crate::ContextMenuScanner::new(&r, &e).scan_all();
+        let mut b = crate::export_preset(&report, "test");
+        b.installed_templates = vec!["open_in_notepad".into()];
+        let plan = crate::preview_preset_import(&b, &report);
+        let err = MutationEngine::new(&mut r, &mut s)
+            .apply_preset_plan(&plan, &report, &test_env(), true)
+            .unwrap_err();
+        assert!(err.to_string().contains("恢复也失败"));
+        assert!(!s.records[0].rolled_back);
+        assert_eq!(
+            r.value_string(RegistryHive::Hkcu, key, "MUIVerb")
+                .as_deref(),
+            Some("previous")
+        );
+    }
+    #[test]
+    fn scripts_and_file_snapshots() {
+        let dir = std::env::temp_dir().join(new_snapshot_id().0);
+        std::fs::create_dir(&dir).unwrap();
+        let (mut r, mut s) = (
+            MemoryRegistry::new(),
+            crate::FileSnapshotStore::new(dir.join("snap")),
+        );
+        for t in crate::builtin_templates() {
+            if let Some(name) = t.script_file_name() {
+                let p = dir.join(name);
+                let out = MutationEngine::new(&mut r, &mut s)
+                    .with_scripts_dir(dir.clone())
+                    .install_template(&t, &test_env(), true)
+                    .unwrap();
+                let bytes = std::fs::read(&p).unwrap();
+                assert!(bytes.starts_with(&[239, 187, 191]));
+                assert!(!t.helper_script.as_ref().unwrap().contains("EncodedCommand"));
+                assert!(MutationEngine::new(&mut r, &mut s)
+                    .rollback_snapshot(&out.snapshot_id)
+                    .is_err());
+                MutationEngine::new(&mut r, &mut s)
+                    .with_scripts_dir(dir.clone())
+                    .rollback_snapshot(&out.snapshot_id)
+                    .unwrap();
+                assert!(!p.exists());
+                #[cfg(windows)]
+                {
+                    let path = s.backups_dir().join(format!("{}.json", out.snapshot_id));
+                    let mut value: serde_json::Value =
+                        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+                    value["rolled_back"] = false.into();
+                    std::fs::write(path, serde_json::to_vec(&value).unwrap()).unwrap();
+                    assert!(s.load(&out.snapshot_id).is_err());
+                }
+            }
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

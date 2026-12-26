@@ -40,7 +40,11 @@ pub fn collect_probe_targets(entries: &[MenuEntry]) -> Vec<ComTitleProbeTarget> 
         let sample_ext = e.item_type_filter.as_deref().and_then(|f| {
             f.split(',')
                 .map(str::trim)
-                .find(|part| part.starts_with('.') && !part.contains(' '))
+                .find(|part| {
+                    part.starts_with('.')
+                        && part.len() <= 16
+                        && part[1..].bytes().all(|b| b.is_ascii_alphanumeric())
+                })
                 .map(str::to_string)
         });
         targets.push(ComTitleProbeTarget {
@@ -96,7 +100,7 @@ mod win_impl {
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         CreatePopupMenu, DestroyMenu, GetMenuItemCount, GetMenuItemInfoW, MENUITEMINFOW,
-        MIIM_FTYPE, MIIM_STRING, MFT_SEPARATOR,
+        MFT_SEPARATOR, MIIM_FTYPE, MIIM_STRING,
     };
 
     // IID_IExplorerCommand = {A08CE4D0-FA25-44AB-B57C-C7B1C323E0B9}
@@ -158,10 +162,8 @@ mod win_impl {
     #[repr(C)]
     struct IExplorerCommandVtbl {
         base: IUnknownVtbl,
-        get_title:
-            unsafe extern "system" fn(*mut c_void, *mut c_void, *mut PWSTR) -> HRESULT,
-        get_icon:
-            unsafe extern "system" fn(*mut c_void, *mut c_void, *mut PWSTR) -> HRESULT,
+        get_title: unsafe extern "system" fn(*mut c_void, *mut c_void, *mut PWSTR) -> HRESULT,
+        get_icon: unsafe extern "system" fn(*mut c_void, *mut c_void, *mut PWSTR) -> HRESULT,
     }
 
     #[repr(C)]
@@ -238,7 +240,13 @@ mod win_impl {
         let mut pidl = std::ptr::null_mut();
         // SAFETY: `wide` is a valid NUL-terminated filesystem path.
         let hr = unsafe {
-            SHParseDisplayName(wide.as_ptr(), std::ptr::null_mut(), &mut pidl, 0, std::ptr::null_mut())
+            SHParseDisplayName(
+                wide.as_ptr(),
+                std::ptr::null_mut(),
+                &mut pidl,
+                0,
+                std::ptr::null_mut(),
+            )
         };
         if hr != 0 || pidl.is_null() {
             return (std::ptr::null_mut(), std::ptr::null_mut());
@@ -275,7 +283,7 @@ mod win_impl {
 
     unsafe fn take_cotask_pwstr(ptr: PWSTR) -> String {
         let mut len = 0usize;
-        while *ptr.add(len) != 0 && len < 512 {
+        while len < 512 && *ptr.add(len) != 0 {
             len += 1;
         }
         let slice = std::slice::from_raw_parts(ptr as PCWSTR, len);
@@ -284,10 +292,7 @@ mod win_impl {
         s
     }
 
-    fn probe_explorer_command(
-        guid: &GUID,
-        item_array: *mut c_void,
-    ) -> ComProbeResult {
+    fn probe_explorer_command(guid: &GUID, item_array: *mut c_void) -> ComProbeResult {
         let mut cmd_ptr: *mut c_void = std::ptr::null_mut();
         // SAFETY: Querying IExplorerCommand via CoCreateInstance on a valid CLSID.
         let hr = unsafe {
@@ -347,7 +352,11 @@ mod win_impl {
         ComProbeResult { title, icon }
     }
 
-    fn probe_context_menu(guid: &GUID, pidl: *const c_void, data_obj: *mut c_void) -> Option<String> {
+    fn probe_context_menu(
+        guid: &GUID,
+        pidl: *const c_void,
+        data_obj: *mut c_void,
+    ) -> Option<String> {
         let mut cm_ptr: *mut c_void = std::ptr::null_mut();
         // SAFETY: Instantiating IContextMenu handler in isolated child process.
         let hr = unsafe {
@@ -400,7 +409,7 @@ mod win_impl {
                 mii.cch = (buf.len() - 1) as u32;
                 let ok = unsafe { GetMenuItemInfoW(hmenu, idx as u32, 1, &mut mii) };
                 if ok != 0 && (mii.fType & MFT_SEPARATOR) == 0 && mii.cch > 0 {
-                    let raw = String::from_utf16_lossy(&buf[..mii.cch as usize]);
+                    let raw = String::from_utf16_lossy(&buf[..(mii.cch as usize).min(buf.len())]);
                     if let Some(c) = clean_caption(&raw) {
                         if !captions.contains(&c) {
                             captions.push(c);
@@ -424,42 +433,26 @@ mod win_impl {
         }
     }
 
-    fn find_readonly_onedrive_sample() -> Option<PathBuf> {
-        for var in ["OneDrive", "OneDriveConsumer", "OneDriveCommercial"] {
-            if let Some(root) = std::env::var_os(var).map(PathBuf::from) {
-                if root.is_dir() {
-                    if let Ok(rd) = std::fs::read_dir(&root) {
-                        for entry in rd.flatten().take(20) {
-                            let p = entry.path();
-                            if p.is_file() {
-                                return Some(p);
-                            }
-                        }
-                    }
-                    return Some(root);
-                }
-            }
-        }
-        None
-    }
-
     pub fn probe_all(targets: &[ComTitleProbeTarget]) -> BTreeMap<String, ComProbeResult> {
         let mut results = BTreeMap::new();
+        if crate::is_process_elevated() {
+            return results;
+        }
         let hr_init = unsafe { CoInitializeEx(std::ptr::null(), COINIT_APARTMENTTHREADED as u32) };
         if hr_init < 0 {
             return results;
         }
 
         let temp_dir = std::env::temp_dir().join(format!("frcm_probe_{}", std::process::id()));
-        let _ = std::fs::create_dir_all(&temp_dir);
+        if std::fs::create_dir(&temp_dir).is_err() {
+            unsafe { CoUninitialize() };
+            return results;
+        }
         let sample_file = temp_dir.join("sample.txt");
         let _ = std::fs::write(&sample_file, b"probe");
 
         let file_array = create_shell_item_array_for_path(&sample_file);
         let dir_array = create_shell_item_array_for_path(&temp_dir);
-        let onedrive_array = find_readonly_onedrive_sample()
-            .map(|p| create_shell_item_array_for_path(&p))
-            .unwrap_or(std::ptr::null_mut());
         let (file_pidl, file_data) = create_data_object_for_path(&sample_file);
         let (dir_pidl, dir_data) = create_data_object_for_path(&temp_dir);
 
@@ -476,6 +469,12 @@ mod win_impl {
                         if let Some((_, cached)) = ext_cache.get(ext) {
                             *cached
                         } else {
+                            if !ext.starts_with('.')
+                                || ext.len() > 16
+                                || !ext[1..].bytes().all(|b| b.is_ascii_alphanumeric())
+                            {
+                                continue;
+                            }
                             let p = temp_dir.join(format!("sample{ext}"));
                             let _ = std::fs::write(&p, b"probe");
                             let a = create_shell_item_array_for_path(&p);
@@ -500,15 +499,7 @@ mod win_impl {
                             r.icon = r2.icon;
                         }
                     }
-                    if (r.title.is_none() || r.icon.is_none()) && !onedrive_array.is_null() {
-                        let r3 = probe_explorer_command(&guid, onedrive_array);
-                        if r.title.is_none() {
-                            r.title = r3.title;
-                        }
-                        if r.icon.is_none() {
-                            r.icon = r3.icon;
-                        }
-                    }
+
                     r
                 }
                 MenuKind::ClassicCom => {
@@ -547,7 +538,7 @@ mod win_impl {
             }
             release_com(file_array);
             release_com(dir_array);
-            release_com(onedrive_array);
+
             release_com(file_data);
             release_com(dir_data);
             if !file_pidl.is_null() {

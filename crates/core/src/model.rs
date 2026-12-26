@@ -212,7 +212,7 @@ pub struct MenuEntry {
     pub is_dead_entry: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Default, Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScanSummary {
     pub total: usize,
     pub enabled: usize,
@@ -227,7 +227,7 @@ pub struct ScanSummary {
     pub by_kind: BTreeMap<String, usize>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Default, Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScanReport {
     pub summary: ScanSummary,
     pub entries: Vec<MenuEntry>,

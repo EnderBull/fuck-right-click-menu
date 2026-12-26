@@ -282,7 +282,12 @@ mod win_impl {
 
             let mut bgra = vec![0u8; pixel_count * 4];
             if drawn != 0 {
-                std::ptr::copy_nonoverlapping(bits.cast::<u8>(), bgra.as_mut_ptr(), pixel_count * 4);
+                windows_sys::Win32::Graphics::Gdi::GdiFlush();
+                std::ptr::copy_nonoverlapping(
+                    bits.cast::<u8>(),
+                    bgra.as_mut_ptr(),
+                    pixel_count * 4,
+                );
             }
 
             SelectObject(hdc, old);
@@ -404,7 +409,11 @@ mod win_impl {
         let ok = unsafe {
             SHGetFileInfoW(
                 wide.as_ptr(),
-                if virtual_ext { FILE_ATTRIBUTE_NORMAL } else { 0 },
+                if virtual_ext {
+                    FILE_ATTRIBUTE_NORMAL
+                } else {
+                    0
+                },
                 &mut shfi,
                 std::mem::size_of::<SHFILEINFOW>() as u32,
                 flags,
@@ -511,9 +520,7 @@ mod win_impl {
                     // For third-party DLLs, prefer nearby app .exe if DLL has no icon;
                     // for system DLLs (shell32.dll etc.), only accept explicit icon specs
                     // so we don't put generic folder/blank icon on every system entry.
-                    let in_sys = target_path
-                        .parent()
-                        .is_some_and(is_system_binary_dir);
+                    let in_sys = target_path.parent().is_some_and(is_system_binary_dir);
                     if !in_sys {
                         if let Some(icon) = cached_spec(cache, target) {
                             return Some(icon);
@@ -536,6 +543,19 @@ mod win_impl {
         entries: &[MenuEntry],
         probed_icons: &BTreeMap<String, String>,
     ) -> BTreeMap<String, IconPayload> {
+        use windows_sys::Win32::System::Com::{
+            CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED,
+        };
+        if unsafe { CoInitializeEx(std::ptr::null(), COINIT_APARTMENTTHREADED as u32) } < 0 {
+            return BTreeMap::new();
+        }
+        struct Apartment;
+        impl Drop for Apartment {
+            fn drop(&mut self) {
+                unsafe { CoUninitialize() }
+            }
+        }
+        let _apartment = Apartment;
         let mut cache: HashMap<String, Option<IconPayload>> = HashMap::new();
         let mut out = BTreeMap::new();
         for entry in entries {

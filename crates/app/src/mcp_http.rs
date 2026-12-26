@@ -30,12 +30,13 @@ pub struct McpMutationNotice {
 /// - Rejects browser cross-origin requests carrying any `Origin` header (anti-CSRF)
 /// - Requires `Content-Type: application/json` on `POST`
 /// - Requires `Authorization: Bearer <token>` (constant-time comparison)
-/// - Bounded concurrent worker threads (`MAX_CONCURRENT_CONNS`) + strict 5s total deadline per connection
+/// - Bounded concurrent worker threads (`MAX_CONCURRENT_CONNS`) + 5s I/O and admission deadline. An admitted mutation runs to completion.
 /// - Non-blocking `stop()` so slow clients can never freeze the GUI thread
 /// - Serializes all registry/SendTo mutations via shared `mutation_lock`
 pub struct McpHttpServer {
+    listener_thread: Option<std::thread::JoinHandle<()>>,
     port: u16,
-    token: String,
+    token: Arc<Mutex<String>>,
     running: Arc<AtomicBool>,
 }
 
@@ -51,7 +52,10 @@ impl McpHttpServer {
     where
         F: Fn(McpMutationNotice) + Send + Sync + 'static,
     {
-        if auth_token.trim().is_empty() {
+        if port < 1024
+            || auth_token.len() != 64
+            || !auth_token.bytes().all(|b| b.is_ascii_hexdigit())
+        {
             return Err("MCP 鉴权令牌不能为空".to_string());
         }
         let addr = format!("127.0.0.1:{port}");
@@ -65,56 +69,64 @@ impl McpHttpServer {
         let running_bg = Arc::clone(&running);
         let notify_cb = Arc::new(on_mutated);
         let active_conns = Arc::new(AtomicUsize::new(0));
-        let token_arc = Arc::new(auth_token.clone());
+        let token = Arc::new(Mutex::new(auth_token));
+        let token_arc = token.clone();
 
-        std::thread::spawn(move || {
-            while running_bg.load(Ordering::Relaxed) {
-                match listener.accept() {
-                    Ok((stream, _peer)) => {
-                        let prev = active_conns.fetch_add(1, Ordering::AcqRel);
-                        if prev >= MAX_CONCURRENT_CONNS {
-                            active_conns.fetch_sub(1, Ordering::AcqRel);
-                            let mut s = stream;
-                            let _ = s.set_write_timeout(Some(Duration::from_millis(500)));
-                            write_http_response(
-                                &mut s,
-                                "503 Service Unavailable",
-                                "application/json",
-                                br#"{"error":"Too many concurrent MCP connections"}"#,
-                            );
-                            continue;
-                        }
-                        let active_ref = Arc::clone(&active_conns);
-                        let bdir = backups_dir.clone();
-                        let sdir = scripts_dir.clone();
-                        let tok = Arc::clone(&token_arc);
-                        let mlock = Arc::clone(&mutation_lock);
-                        let cb = Arc::clone(&notify_cb);
-                        std::thread::spawn(move || {
-                            struct ConnGuard(Arc<AtomicUsize>);
-                            impl Drop for ConnGuard {
-                                fn drop(&mut self) {
-                                    self.0.fetch_sub(1, Ordering::AcqRel);
-                                }
+        let listener_thread = std::thread::spawn(move || {
+            std::thread::scope(|scope| {
+                while running_bg.load(Ordering::Relaxed) {
+                    match listener.accept() {
+                        Ok((stream, _peer)) => {
+                            let prev = active_conns.fetch_add(1, Ordering::AcqRel);
+                            if prev >= MAX_CONCURRENT_CONNS {
+                                active_conns.fetch_sub(1, Ordering::AcqRel);
+                                let mut s = stream;
+                                let _ = s.set_write_timeout(Some(Duration::from_millis(500)));
+                                write_http_response(
+                                    Instant::now() + Duration::from_millis(500),
+                                    &mut s,
+                                    "503 Service Unavailable",
+                                    "application/json",
+                                    br#"{"error":"Too many concurrent MCP connections"}"#,
+                                );
+                                continue;
                             }
-                            let _guard = ConnGuard(active_ref);
-                            let _ = stream.set_nonblocking(false);
-                            handle_connection(stream, port, &tok, &bdir, &sdir, &mlock, &cb);
-                        });
-                    }
-                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                        std::thread::sleep(Duration::from_millis(50));
-                    }
-                    Err(_) => {
-                        std::thread::sleep(Duration::from_millis(120));
+                            let active_ref = Arc::clone(&active_conns);
+                            let bdir = backups_dir.clone();
+                            let sdir = scripts_dir.clone();
+                            let tok = (token_arc.clone(), running_bg.clone());
+                            let mlock = Arc::clone(&mutation_lock);
+                            let cb = Arc::clone(&notify_cb);
+                            scope.spawn(move || {
+                                struct ConnGuard(Arc<AtomicUsize>);
+                                impl Drop for ConnGuard {
+                                    fn drop(&mut self) {
+                                        self.0.fetch_sub(1, Ordering::AcqRel);
+                                    }
+                                }
+                                let _guard = ConnGuard(active_ref);
+                                if stream.set_nonblocking(false).is_err() {
+                                    return;
+                                }
+                                handle_connection(stream, port, &tok, &bdir, &sdir, &mlock, &cb);
+                            });
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(50));
+                        }
+                        Err(_) => {
+                            std::thread::sleep(Duration::from_millis(120));
+                        }
                     }
                 }
-            }
+                drop(listener);
+            });
         });
 
         Ok(Self {
+            listener_thread: Some(listener_thread),
             port,
-            token: auth_token,
+            token,
             running,
         })
     }
@@ -123,11 +135,14 @@ impl McpHttpServer {
         self.port
     }
 
-    pub fn token(&self) -> &str {
-        &self.token
+    pub fn rotate(&self, t: String) {
+        *self.token.lock().unwrap() = t;
     }
-
     /// Signals the listener loop to exit immediately without blocking the UI thread.
+    pub fn retire(&mut self) -> Option<std::thread::JoinHandle<()>> {
+        self.stop();
+        self.listener_thread.take()
+    }
     pub fn stop(&mut self) {
         self.running.store(false, Ordering::Relaxed);
     }
@@ -152,7 +167,7 @@ struct ParsedRequest {
 fn handle_connection<F>(
     mut stream: TcpStream,
     port: u16,
-    expected_token: &str,
+    auth: &(Arc<Mutex<String>>, Arc<AtomicBool>),
     backups_dir: &Path,
     scripts_dir: &Path,
     mutation_lock: &Arc<Mutex<()>>,
@@ -167,6 +182,7 @@ fn handle_connection<F>(
         Ok(r) => r,
         Err(ReadErr::TooLarge) => {
             write_http_response(
+                deadline,
                 &mut stream,
                 "413 Payload Too Large",
                 "application/json",
@@ -176,6 +192,7 @@ fn handle_connection<F>(
         }
         Err(ReadErr::Timeout) => {
             write_http_response(
+                deadline,
                 &mut stream,
                 "408 Request Timeout",
                 "application/json",
@@ -183,12 +200,22 @@ fn handle_connection<F>(
             );
             return;
         }
-        Err(ReadErr::Malformed) => return,
+        Err(ReadErr::Malformed) => {
+            write_http_response(
+                deadline,
+                &mut stream,
+                "400 Bad Request",
+                "text/plain",
+                b"Malformed request",
+            );
+            return;
+        }
     };
 
     // 1. Anti-DNS-Rebinding: strictly require loopback Host header matching bound port
     if !is_allowed_loopback_host(req.host.as_deref(), port) {
         write_http_response(
+            deadline,
             &mut stream,
             "403 Forbidden",
             "application/json",
@@ -200,6 +227,7 @@ fn handle_connection<F>(
     // 2. Anti-CSRF: reject any browser cross-origin request carrying an Origin header
     if req.origin.is_some() {
         write_http_response(
+            deadline,
             &mut stream,
             "403 Forbidden",
             "application/json",
@@ -209,8 +237,13 @@ fn handle_connection<F>(
     }
 
     // 3. Bearer token authentication (constant-time comparison)
-    if !is_valid_bearer_auth(req.authorization.as_deref(), expected_token) {
+    let authorized = || {
+        auth.1.load(Ordering::Acquire)
+            && is_valid_bearer_auth(req.authorization.as_deref(), &auth.0.lock().unwrap())
+    };
+    if !authorized() {
         write_http_response(
+            deadline,
             &mut stream,
             "401 Unauthorized",
             "application/json",
@@ -222,6 +255,7 @@ fn handle_connection<F>(
     if req.path != "/mcp" && req.path != "/" {
         let err = json!({"error": "Not found. Use POST /mcp for MCP JSON-RPC 2.0 requests."});
         write_http_response(
+            deadline,
             &mut stream,
             "404 Not Found",
             "application/json",
@@ -239,6 +273,7 @@ fn handle_connection<F>(
             "auth": "bearer"
         });
         write_http_response(
+            deadline,
             &mut stream,
             "200 OK",
             "application/json",
@@ -249,6 +284,7 @@ fn handle_connection<F>(
 
     if req.method != "POST" {
         write_http_response(
+            deadline,
             &mut stream,
             "405 Method Not Allowed",
             "application/json",
@@ -258,12 +294,10 @@ fn handle_connection<F>(
     }
 
     // 4. Require JSON Content-Type (extra defense against simple non-JSON requests)
-    let is_json = req
-        .content_type
-        .as_deref()
-        .is_some_and(|ct| ct.to_ascii_lowercase().starts_with("application/json"));
+    let is_json = req.content_type.as_deref().is_some_and(is_json_media);
     if !is_json {
         write_http_response(
+            deadline,
             &mut stream,
             "415 Unsupported Media Type",
             "application/json",
@@ -281,6 +315,7 @@ fn handle_connection<F>(
                 "error": { "code": -32700, "message": format!("Parse error: {e}") }
             });
             write_http_response(
+                deadline,
                 &mut stream,
                 "400 Bad Request",
                 "application/json",
@@ -291,7 +326,21 @@ fn handle_connection<F>(
     };
 
     let out = {
-        let _guard = mutation_lock.lock().unwrap_or_else(|p| p.into_inner());
+        let _guard = loop {
+            if Instant::now() >= deadline || !authorized() {
+                return;
+            }
+            match mutation_lock.try_lock() {
+                Ok(g) => break g,
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    std::thread::sleep(Duration::from_millis(10))
+                }
+                Err(_) => return,
+            }
+        };
+        if !authorized() || Instant::now() >= deadline {
+            return;
+        }
         let mut reg = WinRegistryStore::new();
         let env = WinSystemEnv::new();
         let mut snaps = FileSnapshotStore::new(backups_dir.to_path_buf());
@@ -314,13 +363,22 @@ fn handle_connection<F>(
         });
     }
 
+    if Instant::now() >= deadline {
+        return;
+    }
     match out.response {
         Some(resp) => {
             let bytes = serde_json::to_vec(&resp).unwrap_or_default();
-            write_http_response(&mut stream, "200 OK", "application/json", &bytes);
+            write_http_response(deadline, &mut stream, "200 OK", "application/json", &bytes);
         }
         None => {
-            write_http_response(&mut stream, "202 Accepted", "application/json", b"");
+            write_http_response(
+                deadline,
+                &mut stream,
+                "202 Accepted",
+                "application/json",
+                b"",
+            );
         }
     }
 }
@@ -343,7 +401,9 @@ fn read_http_request(stream: &mut TcpStream, deadline: Instant) -> Result<Parsed
         if rem.is_zero() {
             return Err(ReadErr::Timeout);
         }
-        let _ = stream.set_read_timeout(Some(rem));
+        stream
+            .set_read_timeout(Some(rem))
+            .map_err(|_| ReadErr::Timeout)?;
         let n = match stream.read(&mut chunk) {
             Ok(0) => return Err(ReadErr::Malformed),
             Ok(n) => n,
@@ -358,7 +418,8 @@ fn read_http_request(stream: &mut TcpStream, deadline: Instant) -> Result<Parsed
             Err(_) => return Err(ReadErr::Malformed),
         };
         buf.extend_from_slice(&chunk[..n]);
-        if let Some(pos) = find_subslice(&buf, b"\r\n\r\n") {
+        let start = buf.len().saturating_sub(n + 3);
+        if let Some(pos) = find_subslice(&buf[start..], b"\r\n\r\n").map(|i| i + start) {
             header_end = pos + 4;
             break;
         }
@@ -367,42 +428,10 @@ fn read_http_request(stream: &mut TcpStream, deadline: Instant) -> Result<Parsed
         }
     }
 
-    let header_text = String::from_utf8_lossy(&buf[..header_end]);
-    let mut lines = header_text.lines();
-    let req_line = lines.next().ok_or(ReadErr::Malformed)?;
-    let mut parts = req_line.split_whitespace();
-    let method = parts.next().ok_or(ReadErr::Malformed)?.to_string();
-    let raw_path = parts.next().ok_or(ReadErr::Malformed)?;
-    let path = raw_path.split('?').next().unwrap_or(raw_path).to_string();
-
-    let mut content_length: usize = 0;
-    let mut host = None;
-    let mut origin = None;
-    let mut content_type = None;
-    let mut authorization = None;
-
-    for line in lines {
-        if let Some((k, v)) = line.split_once(':') {
-            let key = k.trim();
-            let val = v.trim();
-            if key.eq_ignore_ascii_case("content-length") {
-                content_length = val.parse().map_err(|_| ReadErr::Malformed)?;
-            } else if key.eq_ignore_ascii_case("host") {
-                host = Some(val.to_string());
-            } else if key.eq_ignore_ascii_case("origin") {
-                origin = Some(val.to_string());
-            } else if key.eq_ignore_ascii_case("content-type") {
-                content_type = Some(val.to_string());
-            } else if key.eq_ignore_ascii_case("authorization") {
-                authorization = Some(val.to_string());
-            }
-        }
-    }
-    if content_length > MAX_BODY_BYTES {
-        return Err(ReadErr::TooLarge);
-    }
-
+    let (method, path, host, origin, content_type, authorization, content_length) =
+        parse_header(&buf[..header_end])?;
     let mut body = buf[header_end..].to_vec();
+
     while body.len() < content_length {
         let rem = deadline
             .checked_duration_since(Instant::now())
@@ -410,7 +439,9 @@ fn read_http_request(stream: &mut TcpStream, deadline: Instant) -> Result<Parsed
         if rem.is_zero() {
             return Err(ReadErr::Timeout);
         }
-        let _ = stream.set_read_timeout(Some(rem));
+        stream
+            .set_read_timeout(Some(rem))
+            .map_err(|_| ReadErr::Timeout)?;
         let n = match stream.read(&mut chunk) {
             Ok(0) => return Err(ReadErr::Malformed),
             Ok(n) => n,
@@ -453,6 +484,9 @@ fn is_allowed_loopback_host(host: Option<&str>, port: u16) -> bool {
 }
 
 fn is_valid_bearer_auth(auth_header: Option<&str>, expected_token: &str) -> bool {
+    if expected_token.is_empty() {
+        return false;
+    }
     let Some(header) = auth_header else {
         return false;
     };
@@ -480,7 +514,13 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack.windows(needle.len()).position(|w| w == needle)
 }
 
-fn write_http_response(stream: &mut TcpStream, status: &str, content_type: &str, body: &[u8]) {
+fn write_http_response(
+    deadline: Instant,
+    stream: &mut TcpStream,
+    status: &str,
+    content_type: &str,
+    body: &[u8],
+) {
     let header = format!(
         "HTTP/1.1 {status}\r\n\
          Content-Type: {content_type}; charset=utf-8\r\n\
@@ -489,7 +529,167 @@ fn write_http_response(stream: &mut TcpStream, status: &str, content_type: &str,
          Connection: close\r\n\r\n",
         body.len()
     );
-    let _ = stream.write_all(header.as_bytes());
-    let _ = stream.write_all(body);
-    let _ = stream.flush();
+    for mut data in [header.as_bytes(), body] {
+        while !data.is_empty() {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() || stream.set_write_timeout(Some(remaining)).is_err() {
+                return;
+            }
+            match stream.write(data) {
+                Ok(0) | Err(_) => return,
+                Ok(n) => data = &data[n..],
+            }
+        }
+    }
+}
+
+fn is_json_media(ct: &str) -> bool {
+    ct.split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .eq_ignore_ascii_case("application/json")
+}
+type Header = (
+    String,
+    String,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    usize,
+);
+fn parse_header(bytes: &[u8]) -> Result<Header, ReadErr> {
+    if bytes.len() > MAX_HEADER_BYTES {
+        return Err(ReadErr::TooLarge);
+    }
+    let header_text = std::str::from_utf8(bytes).map_err(|_| ReadErr::Malformed)?;
+    let mut lines = header_text.split("\r\n");
+    let req_line = lines.next().ok_or(ReadErr::Malformed)?;
+    let mut parts = req_line.split(' ');
+    let method = parts.next().ok_or(ReadErr::Malformed)?.to_string();
+    let raw_path = parts.next().ok_or(ReadErr::Malformed)?;
+    if parts.next() != Some("HTTP/1.1") || parts.next().is_some() {
+        return Err(ReadErr::Malformed);
+    }
+    let path = raw_path.split('?').next().unwrap_or(raw_path).to_string();
+
+    let mut content_length: usize = 0;
+    let mut host = None;
+    let mut origin = None;
+    let mut content_type = None;
+    let mut authorization = None;
+
+    let mut seen = std::collections::HashSet::new();
+    for line in lines {
+        if line.is_empty() {
+            continue;
+        }
+        if !line.contains(':') || line.chars().any(|c| c.is_control()) {
+            return Err(ReadErr::Malformed);
+        }
+        if let Some((k, v)) = line.split_once(':') {
+            let key = k;
+            if k.is_empty()
+                || !k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                || k.eq_ignore_ascii_case("transfer-encoding")
+                || !seen.insert(k.to_ascii_lowercase())
+            {
+                return Err(ReadErr::Malformed);
+            }
+            let val = v.trim();
+            if key.eq_ignore_ascii_case("content-length") {
+                if !val.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err(ReadErr::Malformed);
+                }
+                content_length = val.parse().map_err(|_| ReadErr::Malformed)?;
+            } else if key.eq_ignore_ascii_case("host") {
+                host = Some(val.to_string());
+            } else if key.eq_ignore_ascii_case("origin") {
+                origin = Some(val.to_string());
+            } else if key.eq_ignore_ascii_case("content-type") {
+                content_type = Some(val.to_string());
+            } else if key.eq_ignore_ascii_case("authorization") {
+                authorization = Some(val.to_string());
+            }
+        }
+    }
+    if content_length > MAX_BODY_BYTES {
+        return Err(ReadErr::TooLarge);
+    }
+
+    if host.is_none() || (method == "POST" && !seen.contains("content-length")) {
+        return Err(ReadErr::Malformed);
+    }
+    Ok((
+        method,
+        path,
+        host,
+        origin,
+        content_type,
+        authorization,
+        content_length,
+    ))
+}
+#[test]
+fn strict_headers() {
+    let parse = |h: &str| {
+        parse_header(
+            format!("POST /mcp HTTP/1.1\r\nHost: localhost:1234\r\n{h}\r\n\r\n").as_bytes(),
+        )
+    };
+    assert!(parse("cOntent-length: 2").is_ok());
+    for bad in [
+        "Content-Length: +2",
+        "Content-Length: 2097153",
+        "Transfer-Encoding: chunked",
+        "Content-Length: 2\r\nHost: localhost:1234",
+        "Content-Length: 2\r\nContent-Length: 2",
+    ] {
+        assert!(parse(bad).is_err());
+    }
+    assert!(is_json_media("application/json; charset=utf-8"));
+    assert!(!is_json_media("application/jsonx"));
+}
+
+#[test]
+fn split_request_and_stalled_peer() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let mut peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let (mut stream, _) = listener.accept().unwrap();
+    let writer = std::thread::spawn(move || {
+        for bytes in [
+            b"POST /mcp HTTP/1.1\r\nHost: localhost:1234\r\nContent-Length: 2\r\n\r".as_slice(),
+            b"\n{",
+            b"}",
+        ] {
+            peer.write_all(bytes).unwrap();
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        peer
+    });
+    let request = read_http_request(&mut stream, Instant::now() + Duration::from_secs(2))
+        .ok()
+        .unwrap();
+    assert_eq!(request.body, b"{}");
+    let _peer = writer.join().unwrap();
+    assert!(matches!(
+        read_http_request(&mut stream, Instant::now() + Duration::from_millis(100)),
+        Err(ReadErr::Timeout)
+    ));
+}
+#[test]
+fn authority_and_token_checks() {
+    assert!(is_allowed_loopback_host(Some("LOCALHOST:1234"), 1234));
+    for h in [
+        None,
+        Some("localhost"),
+        Some("localhost:3456"),
+        Some("127.0.0.1.example:1234"),
+    ] {
+        assert!(!is_allowed_loopback_host(h, 1234));
+    }
+    assert!(is_valid_bearer_auth(Some("bearer current"), "current"));
+    assert!(!is_valid_bearer_auth(Some("Bearer expired"), "current"));
+    assert!(!is_valid_bearer_auth(Some("Bearer "), ""));
 }

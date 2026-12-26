@@ -73,13 +73,18 @@ fn format_reg_value_assignment(name: &str, value: &RegistryValue) -> String {
                 format!("\"{}\"", escape_reg_string(s))
             }
         }
-        RegistryValue::ExpandSz(s) => format!("hex(2):{}", format_hex_bytes(&encode_utf16le_nul(s))),
+        RegistryValue::ExpandSz(s) => {
+            format!("hex(2):{}", format_hex_bytes(&encode_utf16le_nul(s)))
+        }
         RegistryValue::Dword(n) => format!("dword:{n:08x}"),
         RegistryValue::Qword(n) => {
             format!("hex(b):{}", format_hex_bytes(&n.to_le_bytes()))
         }
         RegistryValue::MultiSz(lines) => {
             let mut bytes = Vec::new();
+            if lines.is_empty() {
+                bytes.extend_from_slice(&[0, 0]);
+            }
             for line in lines {
                 bytes.extend_from_slice(&encode_utf16le_nul(line));
             }
@@ -114,7 +119,7 @@ fn append_key_tree(out: &mut String, tree: &KeyTreeSnapshot) {
 /// corresponding to the given `RevertOp` sequence.
 pub fn render_revert_reg_script(action_summary: &str, ops: &[RevertOp]) -> String {
     let mut out = String::new();
-    out.push_str("Windows Registry Editor Version 5.00\r\n");
+    out.push_str("Windows Registry Editor Version 5.00\r\n; Supplemental registry values only. Use verified JSON rollback for exact restoration.\r\n");
     out.push_str(&format!(
         "; Fuck Right-Click Menu automatic backup: {}\r\n\r\n",
         sanitize_reg_comment(action_summary)
@@ -131,7 +136,10 @@ pub fn render_revert_reg_script(action_summary: &str, ops: &[RevertOp]) -> Strin
             } => {
                 let safe_path = sanitize_reg_key_path(path);
                 if !key_existed_before && previous.is_none() && !is_shared_system_key(&safe_path) {
-                    out.push_str(&format!("[-{}\\{safe_path}]\r\n\r\n", full_hive_name(*hive)));
+                    out.push_str(&format!(
+                        "[-{}\\{safe_path}]\r\n\r\n",
+                        full_hive_name(*hive)
+                    ));
                 } else {
                     out.push_str(&format!("[{}\\{safe_path}]\r\n", full_hive_name(*hive)));
                     match previous {
@@ -168,7 +176,9 @@ pub fn render_revert_reg_script(action_summary: &str, ops: &[RevertOp]) -> Strin
                     }
                 }
             }
-            RevertOp::RestoreFileHiddenAttr { path, was_hidden } => {
+            RevertOp::RestoreFileHiddenAttr {
+                path, was_hidden, ..
+            } => {
                 out.push_str(&format!(
                     "; SendTo file attribute rollback (handled by app snapshot): {} -> hidden={was_hidden}\r\n\r\n",
                     sanitize_reg_comment(path)

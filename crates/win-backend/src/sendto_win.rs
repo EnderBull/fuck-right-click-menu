@@ -7,6 +7,37 @@ use std::path::{Path, PathBuf};
 pub struct WinSendToStore;
 
 impl WinSendToStore {
+    fn verify(&self, p: &Path) -> Result<(), MutationError> {
+        let dir = self.sendto_dir()?;
+        let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        let base = name
+            .split('.')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_uppercase();
+        if p.parent() != Some(dir.as_path())
+            || name.is_empty()
+            || name.contains(['\0', ':'])
+            || name.ends_with(['.', ' '])
+            || name.eq_ignore_ascii_case("desktop.ini")
+            || matches!(base.as_str(), "AUX" | "CON" | "NUL" | "PRN")
+            || ((base.starts_with("COM") || base.starts_with("LPT")) && base.len() == 4)
+        {
+            return Err(MutationError::RegistryError("Unsafe SendTo target".into()));
+        }
+        frcm_core::snapshot::reject_links(p)
+            .map_err(|e| MutationError::RegistryError(e.to_string()))?;
+        let err = |e: std::io::Error| MutationError::RegistryError(e.to_string());
+        if p.try_exists().map_err(err)?
+            && p.canonicalize().map_err(err)?.parent()
+                != Some(dir.canonicalize().map_err(err)?.as_path())
+        {
+            return Err(MutationError::RegistryError("SendTo path mismatch".into()));
+        }
+        Ok(())
+    }
+
     pub fn new() -> Self {
         Self
     }
@@ -14,19 +45,36 @@ impl WinSendToStore {
 
 impl SendToStore for WinSendToStore {
     fn sendto_dir(&self) -> Result<PathBuf, MutationError> {
-        let appdata = std::env::var_os("APPDATA").ok_or_else(|| {
-            MutationError::RegistryError("无法读取 APPDATA 环境变量".to_string())
-        })?;
-        let dir = PathBuf::from(appdata)
-            .join("Microsoft")
-            .join("Windows")
-            .join("SendTo");
-        std::fs::create_dir_all(&dir)
-            .map_err(|e| MutationError::RegistryError(format!("无法访问 SendTo 目录: {e}")))?;
+        #[link(name = "shell32")]
+        extern "system" {
+            fn SHGetFolderPathW(
+                hwnd: isize,
+                csidl: i32,
+                token: isize,
+                flags: u32,
+                path: *mut u16,
+            ) -> i32;
+        }
+        let mut buf = [0u16; 260];
+        // SAFETY: MAX_PATH output buffer, current user, CSIDL_SENDTO without CREATE.
+        if unsafe { SHGetFolderPathW(0, 9, 0, 0, buf.as_mut_ptr()) } != 0 {
+            return Err(MutationError::RegistryError("SendTo unavailable".into()));
+        }
+        let n = buf.iter().position(|&x| x == 0).unwrap_or(buf.len());
+        let dir = PathBuf::from(
+            String::from_utf16(&buf[..n])
+                .map_err(|e| MutationError::RegistryError(e.to_string()))?,
+        );
+        if !dir.is_absolute() || !dir.is_dir() {
+            return Err(MutationError::RegistryError("SendTo unavailable".into()));
+        }
+        frcm_core::snapshot::reject_links(&dir)
+            .map_err(|e| MutationError::RegistryError(e.to_string()))?;
         Ok(dir)
     }
 
     fn is_hidden(&self, path: &Path) -> Result<bool, MutationError> {
+        self.verify(path)?;
         #[cfg(windows)]
         {
             win_impl::get_file_hidden(path)
@@ -39,6 +87,7 @@ impl SendToStore for WinSendToStore {
     }
 
     fn set_hidden(&mut self, path: &Path, hidden: bool) -> Result<(), MutationError> {
+        self.verify(path)?;
         #[cfg(windows)]
         {
             win_impl::set_file_hidden(path, hidden)
@@ -51,7 +100,11 @@ impl SendToStore for WinSendToStore {
     }
 
     fn read_file(&self, path: &Path) -> Result<Option<Vec<u8>>, MutationError> {
-        if !path.exists() {
+        self.verify(path)?;
+        if !path
+            .try_exists()
+            .map_err(|e| MutationError::RegistryError(e.to_string()))?
+        {
             return Ok(None);
         }
         std::fs::read(path)
@@ -60,15 +113,20 @@ impl SendToStore for WinSendToStore {
     }
 
     fn write_file(&mut self, path: &Path, bytes: &[u8]) -> Result<(), MutationError> {
+        self.verify(path)?;
         if let Some(parent) = path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
-        std::fs::write(path, bytes)
+        frcm_core::snapshot::atomic_write(path, bytes, true)
             .map_err(|e| MutationError::RegistryError(format!("写入 SendTo 文件失败: {e}")))
     }
 
     fn remove_file(&mut self, path: &Path) -> Result<(), MutationError> {
-        if path.exists() {
+        self.verify(path)?;
+        if path
+            .try_exists()
+            .map_err(|e| MutationError::RegistryError(e.to_string()))?
+        {
             std::fs::remove_file(path)
                 .map_err(|e| MutationError::RegistryError(format!("删除 SendTo 文件失败: {e}")))?;
         }
@@ -81,6 +139,7 @@ impl SendToStore for WinSendToStore {
         target_path: &str,
         arguments: &str,
     ) -> Result<(), MutationError> {
+        self.verify(lnk_path)?;
         #[cfg(windows)]
         {
             win_impl::create_shell_link(lnk_path, target_path, arguments)
@@ -305,6 +364,11 @@ mod win_impl {
             let _ = std::fs::create_dir_all(parent);
         }
         let hr_init = unsafe { CoInitializeEx(std::ptr::null(), COINIT_APARTMENTTHREADED as u32) };
+        if hr_init < 0 {
+            return Err(MutationError::RegistryError(
+                "COM initialization failed".into(),
+            ));
+        }
         let need_uninit = hr_init >= 0;
 
         let res = (|| -> Result<(), MutationError> {
@@ -338,19 +402,31 @@ mod win_impl {
 
             if !arguments.trim().is_empty() {
                 let args_w = to_wide(arguments.trim());
-                let _ = unsafe {
+                let hr = unsafe {
                     let vtbl = *(link_ptr as *const *const IShellLinkWVtbl);
                     ((*vtbl).set_arguments)(link_ptr, args_w.as_ptr())
                 };
+                if hr < 0 {
+                    unsafe { release_com(link_ptr) };
+                    return Err(MutationError::RegistryError(format!(
+                        "ShellLink set_arguments failed (0x{hr:08X})"
+                    )));
+                }
             }
 
             if let Some(parent_dir) = Path::new(target_path.trim().trim_matches('"')).parent() {
                 if parent_dir.is_dir() {
                     let wd_w = to_wide(&parent_dir.to_string_lossy());
-                    let _ = unsafe {
+                    let hr = unsafe {
                         let vtbl = *(link_ptr as *const *const IShellLinkWVtbl);
                         ((*vtbl).set_working_directory)(link_ptr, wd_w.as_ptr())
                     };
+                    if hr < 0 {
+                        unsafe { release_com(link_ptr) };
+                        return Err(MutationError::RegistryError(format!(
+                            "ShellLink set_working_directory failed (0x{hr:08X})"
+                        )));
+                    }
                 }
             }
 
@@ -459,7 +535,11 @@ mod win_impl {
         let title_w = to_wide(title);
         let def_ext_w = to_wide(default_ext);
         let mut file_buf = vec![0u16; 1024];
-        for (i, u) in default_name.encode_utf16().take(file_buf.len() - 1).enumerate() {
+        for (i, u) in default_name
+            .encode_utf16()
+            .take(file_buf.len() - 1)
+            .enumerate()
+        {
             file_buf[i] = u;
         }
 

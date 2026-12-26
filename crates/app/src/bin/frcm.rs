@@ -16,6 +16,17 @@ fn main() {
         return;
     }
 
+    let _lease = if matches!(
+        args[0].as_str(),
+        "disable" | "enable" | "delete" | "clean-dead" | "win11-style" | "rollback" | "mcp"
+    ) {
+        Some(frcm_win_backend::writer_lease().unwrap_or_else(|_| {
+            eprintln!("Writer busy. Use GUI HTTP endpoint.");
+            std::process::exit(1)
+        }))
+    } else {
+        None
+    };
     match args[0].as_str() {
         "scan" => run_scan(&args[1..]),
         "disable" => run_toggle(&args[1..], false),
@@ -26,7 +37,27 @@ fn main() {
         "snapshots" => run_snapshots(),
         "rollback" => run_rollback(&args[1..]),
         "refresh-shell" => run_refresh_shell(&args[1..]),
-        "probe-titles" => run_probe_titles(),
+        "probe-titles" => {
+            if frcm_win_backend::is_process_elevated() {
+                eprintln!("Run this probe without elevation");
+                return;
+            }
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+                .arg("internal-probe")
+                .spawn()
+                .unwrap();
+            let start = std::time::Instant::now();
+            while matches!(child.try_wait(), Ok(None)) {
+                if start.elapsed() >= std::time::Duration::from_secs(6) {
+                    if child.kill().is_ok() {
+                        let _ = child.wait();
+                    }
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(30));
+            }
+        }
+        "internal-probe" => run_probe_titles(),
         "mcp" => run_mcp_stdio(),
         "help" | "-h" | "--help" => print_usage(),
         other => {
@@ -194,13 +225,20 @@ fn find_entry_by_id(id: &str) -> MenuEntry {
 
 fn run_toggle(args: &[String], enable: bool) {
     let Some(id) = args.first() else {
-        eprintln!("请提供条目 ID，例如: frcm {} <entry_id>", if enable { "enable" } else { "disable" });
+        eprintln!(
+            "请提供条目 ID，例如: frcm {} <entry_id>",
+            if enable { "enable" } else { "disable" }
+        );
         std::process::exit(2);
     };
     let entry = find_entry_by_id(id);
     let mut store = WinRegistryStore::new();
     let (mut snaps, backups_dir, _) = open_snapshot_store();
-    let mut engine = MutationEngine::new(&mut store, &mut snaps);
+    let mut sendto = WinSendToStore::new();
+    let scripts = snaps.backups_dir().parent().unwrap().join("scripts");
+    let mut engine = MutationEngine::new(&mut store, &mut snaps)
+        .with_sendto(&mut sendto)
+        .with_scripts_dir(scripts);
 
     let res = if enable {
         engine.enable_entry(&entry)
@@ -219,7 +257,7 @@ fn run_toggle(args: &[String], enable: bool) {
             );
             if outcome.requires_explorer_restart {
                 println!(
-                    "提示: COM/Win11 现代扩展变更可能需要重启资源管理器生效，可执行 `frcm refresh-shell --restart-explorer`。"
+                    "提示: COM/Win11 现代扩展变更可能需要重启资源管理器生效，可执行 `frcm refresh-shell --restart-explorer --yes`。"
                 );
             }
         }
@@ -236,13 +274,19 @@ fn run_delete(args: &[String]) {
         std::process::exit(2);
     };
     if !args.iter().any(|a| a == "--yes") {
-        eprintln!("物理删除需要显式二次确认：请添加 `--yes` 参数（执行前会自动保存 JSON + .reg 快照）。");
+        eprintln!(
+            "物理删除需要显式二次确认：请添加 `--yes` 参数（执行前会自动保存 JSON + .reg 快照）。"
+        );
         std::process::exit(2);
     }
     let entry = find_entry_by_id(id);
     let mut store = WinRegistryStore::new();
     let (mut snaps, backups_dir, _) = open_snapshot_store();
-    let mut engine = MutationEngine::new(&mut store, &mut snaps);
+    let mut sendto = WinSendToStore::new();
+    let scripts = snaps.backups_dir().parent().unwrap().join("scripts");
+    let mut engine = MutationEngine::new(&mut store, &mut snaps)
+        .with_sendto(&mut sendto)
+        .with_scripts_dir(scripts);
 
     match engine.delete_entry(&entry) {
         Ok(outcome) => {
@@ -264,7 +308,9 @@ fn run_delete(args: &[String]) {
 
 fn run_clean_dead(args: &[String]) {
     if !args.iter().any(|a| a == "--yes") {
-        eprintln!("批量清理失效残余需要显式确认：请添加 `--yes` 参数（清理前会自动生成可一键还原快照）。");
+        eprintln!(
+            "批量清理失效残余需要显式确认：请添加 `--yes` 参数（清理前会自动生成可一键还原快照）。"
+        );
         std::process::exit(2);
     }
     let reg = WinRegistryView::new();
@@ -273,7 +319,11 @@ fn run_clean_dead(args: &[String]) {
 
     let mut store = WinRegistryStore::new();
     let (mut snaps, backups_dir, _) = open_snapshot_store();
-    let mut engine = MutationEngine::new(&mut store, &mut snaps);
+    let mut sendto = WinSendToStore::new();
+    let scripts = snaps.backups_dir().parent().unwrap().join("scripts");
+    let mut engine = MutationEngine::new(&mut store, &mut snaps)
+        .with_sendto(&mut sendto)
+        .with_scripts_dir(scripts);
     match engine.clean_dead_entries(&report.entries) {
         Ok(outcome) => {
             notify_shell_assoc_changed();
@@ -303,7 +353,11 @@ fn run_win11_style(args: &[String]) {
 
     let mut store = WinRegistryStore::new();
     let (mut snaps, backups_dir, _) = open_snapshot_store();
-    let mut engine = MutationEngine::new(&mut store, &mut snaps);
+    let mut sendto = WinSendToStore::new();
+    let scripts = snaps.backups_dir().parent().unwrap().join("scripts");
+    let mut engine = MutationEngine::new(&mut store, &mut snaps)
+        .with_sendto(&mut sendto)
+        .with_scripts_dir(scripts);
     match engine.set_win11_classic_menu(enable_classic) {
         Ok(outcome) => {
             println!("切换成功: {}", outcome.action);
@@ -313,7 +367,7 @@ fn run_win11_style(args: &[String]) {
                 backups_dir.display()
             );
             println!(
-                "提示: 需重启资源管理器生效，可执行 `frcm refresh-shell --restart-explorer`。"
+                "提示: 需重启资源管理器生效，可执行 `frcm refresh-shell --restart-explorer --yes`。"
             );
         }
         Err(err) => {
@@ -327,14 +381,22 @@ fn run_snapshots() {
     let (snaps, backups_dir, is_portable) = open_snapshot_store();
     println!(
         "快照备份目录 ({}): {}",
-        if is_portable { "绿色便携" } else { "本地降级" },
+        if is_portable {
+            "绿色便携"
+        } else {
+            "本地降级"
+        },
         backups_dir.display()
     );
     match snaps.list() {
         Ok(list) if list.is_empty() => println!("暂无快照记录。"),
         Ok(list) => {
             for rec in list {
-                let state = if rec.rolled_back { "已回滚" } else { "可回滚" };
+                let state = if rec.rolled_back {
+                    "已回滚"
+                } else {
+                    "可回滚"
+                };
                 println!(
                     "  [{}] [{}] {} ({} 项操作, reg={})",
                     rec.id,
@@ -355,7 +417,11 @@ fn run_snapshots() {
 fn run_rollback(args: &[String]) {
     let mut store = WinRegistryStore::new();
     let (mut snaps, _, _) = open_snapshot_store();
-    let mut engine = MutationEngine::new(&mut store, &mut snaps);
+    let mut sendto = WinSendToStore::new();
+    let scripts = snaps.backups_dir().parent().unwrap().join("scripts");
+    let mut engine = MutationEngine::new(&mut store, &mut snaps)
+        .with_sendto(&mut sendto)
+        .with_scripts_dir(scripts);
 
     let res = match args.first() {
         Some(id) => engine.rollback_snapshot(id),
@@ -365,7 +431,7 @@ fn run_rollback(args: &[String]) {
         Ok(rec) => {
             notify_shell_assoc_changed();
             println!("已回滚快照 [{}]: {}", rec.id, rec.action);
-            println!("提示: 如涉及 COM/Win11 现代扩展或菜单风格切换，可执行 `frcm refresh-shell --restart-explorer` 立即生效。");
+            println!("提示: 如涉及 COM/Win11 现代扩展或菜单风格切换，可执行 `frcm refresh-shell --restart-explorer --yes` 立即生效。");
         }
         Err(err) => {
             eprintln!("回滚失败: {err}");
@@ -377,6 +443,10 @@ fn run_rollback(args: &[String]) {
 fn run_refresh_shell(args: &[String]) {
     notify_shell_assoc_changed();
     if args.iter().any(|a| a == "--restart-explorer") {
+        if !args.iter().any(|a| a == "--yes") {
+            eprintln!("将强制结束当前桌面外壳，请结束文件传输后添加 --yes 确认。");
+            std::process::exit(2);
+        }
         match restart_explorer() {
             Ok(()) => println!("已广播 Shell 刷新通知并安全重启 explorer.exe。"),
             Err(err) => {
@@ -395,7 +465,11 @@ fn run_probe_titles() {
     let report = ContextMenuScanner::new(&reg, &env).scan_all();
     let targets = collect_probe_targets(&report.entries);
     let probed = probe_com_titles_in_current_process(&targets);
-    println!("探测 {} 个 COM/Win11 CLSID，成功获取 {} 个实际菜单标题:", targets.len(), probed.len());
+    println!(
+        "探测 {} 个 COM/Win11 CLSID，成功获取 {} 个实际菜单标题:",
+        targets.len(),
+        probed.len()
+    );
     for (clsid, title) in &probed {
         let orig = report
             .entries
@@ -419,7 +493,16 @@ fn run_mcp_stdio() {
         .unwrap_or_else(|| PathBuf::from("scripts"));
     let mut sendto = WinSendToStore::new();
 
-    for line in stdin.lock().lines().map_while(Result::ok) {
+    let mut reader = stdin.lock();
+    loop {
+        use std::io::Read;
+        let mut line = String::new();
+        let Ok(n) = reader.by_ref().take(1_048_577).read_line(&mut line) else {
+            break;
+        };
+        if n == 0 || n > 1_048_576 {
+            break;
+        }
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
@@ -472,6 +555,66 @@ fn print_usage() {
     println!("  frcm win11-style <classic|modern>  切换 Win11 经典/新版菜单风格");
     println!("  frcm snapshots                     查看历史自动备份快照");
     println!("  frcm rollback [snapshot_id]        一键回滚最近一次或指定快照");
-    println!("  frcm refresh-shell [--restart-explorer]");
-    println!("  frcm mcp                           以标准 stdio MCP Server 模式运行（供 AI Agent 调用）");
+    println!("  frcm refresh-shell [--restart-explorer --yes]");
+    println!(
+        "  frcm mcp                           以标准 stdio MCP Server 模式运行（供 AI Agent 调用）"
+    );
+}
+
+#[cfg(test)]
+#[allow(dead_code)]
+#[path = "../mcp_http.rs"]
+mod http_tests;
+#[cfg(test)]
+#[allow(dead_code)]
+#[path = "../ui_state.rs"]
+mod ui_tests;
+
+#[test]
+fn loopback_status_rotation_and_shutdown() {
+    use std::{
+        io::Read,
+        net::{TcpListener, TcpStream},
+        sync::{Arc, Mutex},
+        time::Duration,
+    };
+    let port = TcpListener::bind(("127.0.0.1", 0))
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let old = "a".repeat(64);
+    let new = "b".repeat(64);
+    let mut server = http_tests::McpHttpServer::start(
+        port,
+        old.clone(),
+        PathBuf::new(),
+        PathBuf::new(),
+        Arc::new(Mutex::new(())),
+        |_| panic!("status must not mutate"),
+    )
+    .unwrap();
+    let status = |token: &str, extra: &str| {
+        let mut client = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        write!(client,"GET /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\n{extra}\r\n").unwrap();
+        let mut response = String::new();
+        client.read_to_string(&mut response).unwrap();
+        response.split_whitespace().nth(1).unwrap().to_owned()
+    };
+    assert_eq!(status(&old, ""), "200");
+    assert_eq!(status(&old, "Origin: null\r\n"), "403");
+    server.rotate(new.clone());
+    assert_eq!(status(&old, ""), "401");
+    assert_eq!(status(&new, ""), "200");
+    let mut partial = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    partial.write_all(b"GET /mcp HTTP/1.1\r\n").unwrap();
+    std::thread::sleep(Duration::from_millis(100));
+    let start = std::time::Instant::now();
+    let handle = server.retire().unwrap();
+    assert!(start.elapsed() < Duration::from_secs(1));
+    drop(partial);
+    handle.join().unwrap();
 }

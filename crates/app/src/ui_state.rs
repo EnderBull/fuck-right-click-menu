@@ -132,6 +132,19 @@ pub fn effective_display_name(
     entry.display_name.clone()
 }
 
+/// Only translate the scanner's built-in label, never a package or vendor name.
+pub fn source_label(entry: &MenuEntry, zh: bool) -> &str {
+    if !zh
+        && matches!(entry.kind, MenuKind::ClassicShell | MenuKind::ClassicCom)
+        && entry.protection != ProtectionLevel::ThirdParty
+        && entry.source_app == frcm_core::scanner::WINDOWS_SYSTEM_SOURCE
+    {
+        "Windows System"
+    } else {
+        &entry.source_app
+    }
+}
+
 pub fn filter_entries<'a>(
     entries: &'a [MenuEntry],
     probed_titles: &BTreeMap<String, String>,
@@ -151,9 +164,11 @@ pub fn filter_entries<'a>(
                 return true;
             }
             let shown = effective_display_name(e, probed_titles, zh).to_ascii_lowercase();
+            let source = source_label(e, zh);
             shown.contains(&q)
                 || e.display_name.to_ascii_lowercase().contains(&q)
                 || e.source_app.to_ascii_lowercase().contains(&q)
+                || (source != e.source_app && source.to_ascii_lowercase().contains(&q))
                 || e.registry_path.to_ascii_lowercase().contains(&q)
                 || e.raw_name.to_ascii_lowercase().contains(&q)
                 || e.clsid
@@ -407,6 +422,68 @@ mod tests {
     }
 
     #[test]
+    fn system_source_follows_language_without_changing_scan_data() {
+        let mut item = mock_entry("原始名称", MenuScope::AllFiles, false);
+        item.source_app = "Windows 系统".into();
+        for kind in [MenuKind::ClassicShell, MenuKind::ClassicCom] {
+            item.kind = kind;
+            for protection in [
+                ProtectionLevel::SystemCritical,
+                ProtectionLevel::SystemOptional,
+            ] {
+                item.protection = protection;
+                assert_eq!(source_label(&item, false), "Windows System");
+                assert_eq!(source_label(&item, true), "Windows 系统");
+            }
+        }
+        assert_eq!(item.source_app, "Windows 系统");
+        assert_eq!(item.display_name, "原始名称");
+    }
+
+    #[test]
+    fn source_label_preserves_vendor_and_package_names_even_on_collision() {
+        let mut item = mock_entry("Example", MenuScope::AllFiles, false);
+        item.source_app = "Windows 系统".into();
+        assert_eq!(source_label(&item, false), "Windows 系统");
+        item.protection = ProtectionLevel::SystemOptional;
+        item.kind = MenuKind::Win11ModernCom;
+        assert_eq!(source_label(&item, false), "Windows 系统");
+        item.kind = MenuKind::ClassicCom;
+        item.source_app = "示例软件".into();
+        assert_eq!(source_label(&item, false), "示例软件");
+    }
+
+    #[test]
+    fn source_search_matches_visible_and_raw_labels() {
+        let mut system = mock_entry("Example", MenuScope::AllFiles, false);
+        system.protection = ProtectionLevel::SystemOptional;
+        system.source_app = "Windows 系统".into();
+        let entries = [system, mock_entry("Other", MenuScope::AllFiles, false)];
+        let search = |query: &str, zh| {
+            filter_entries(
+                &entries,
+                &BTreeMap::new(),
+                NavCategory::All,
+                QuickFilter::All,
+                query,
+                SortMode::Default,
+                zh,
+            )
+        };
+        for (query, zh) in [
+            ("  wInDoWs SYSTEM ", false),
+            ("Windows 系统", true),
+            ("Windows 系统", false),
+        ] {
+            let hits = search(query, zh);
+            assert_eq!(hits.len(), 1);
+            assert_eq!(hits[0].id, entries[0].id);
+        }
+        assert!(search("Windows System", true).is_empty());
+        assert_eq!(search("demoapp", false)[0].id, entries[1].id);
+    }
+
+    #[test]
     fn filters_and_sorts_entries_with_probed_titles() {
         let items = vec![
             mock_entry("VSCode", MenuScope::DirectoryBackground, false),
@@ -416,14 +493,40 @@ mod tests {
         let probed = BTreeMap::new();
 
         assert_eq!(
-            filter_entries(&items, &probed, NavCategory::FolderAndBg, QuickFilter::All, "", SortMode::Default, true).len(),
+            filter_entries(
+                &items,
+                &probed,
+                NavCategory::FolderAndBg,
+                QuickFilter::All,
+                "",
+                SortMode::Default,
+                true
+            )
+            .len(),
             1
         );
         assert_eq!(
-            filter_entries(&items, &probed, NavCategory::All, QuickFilter::Dead, "", SortMode::Default, true).len(),
+            filter_entries(
+                &items,
+                &probed,
+                NavCategory::All,
+                QuickFilter::Dead,
+                "",
+                SortMode::Default,
+                true
+            )
+            .len(),
             1
         );
-        let by_name = filter_entries(&items, &probed, NavCategory::All, QuickFilter::All, "", SortMode::NameAsc, true);
+        let by_name = filter_entries(
+            &items,
+            &probed,
+            NavCategory::All,
+            QuickFilter::All,
+            "",
+            SortMode::NameAsc,
+            true,
+        );
         assert_eq!(by_name[0].display_name, "Ghost");
         assert_eq!(by_name[2].display_name, "VSCode");
     }

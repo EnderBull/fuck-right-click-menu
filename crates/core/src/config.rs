@@ -160,7 +160,9 @@ impl Default for AppConfig {
 impl AppConfig {
     /// Ensures `mcp_auth_token` is populated with a non-empty secret, invoking `gen` if missing.
     pub fn ensure_mcp_token<F: FnOnce() -> String>(&mut self, gen: F) -> bool {
-        if self.mcp_auth_token.trim().len() < 32 {
+        if self.mcp_auth_token.len() != 64
+            || !self.mcp_auth_token.bytes().all(|b| b.is_ascii_hexdigit())
+        {
             self.mcp_auth_token = gen();
             true
         } else {
@@ -169,6 +171,9 @@ impl AppConfig {
     }
     pub fn load_or_default(data_dir: &Path) -> Self {
         let path = data_dir.join("config.json");
+        if crate::snapshot::reject_links(&path).is_err() {
+            return Self::default();
+        }
         std::fs::read_to_string(path)
             .ok()
             .and_then(|raw| serde_json::from_str::<Self>(&raw).ok())
@@ -176,11 +181,13 @@ impl AppConfig {
     }
 
     pub fn save(&self, data_dir: &Path) -> std::io::Result<()> {
+        crate::snapshot::reject_links(data_dir)?;
         std::fs::create_dir_all(data_dir)?;
         let path = data_dir.join("config.json");
         let text = serde_json::to_string_pretty(self)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-        std::fs::write(path, text)
+        crate::snapshot::reject_links(&path)?;
+        crate::snapshot::atomic_write(&path, text.as_bytes(), true)
     }
 }
 

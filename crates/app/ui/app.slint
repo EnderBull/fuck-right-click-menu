@@ -481,15 +481,18 @@ export component AppWindow inherits Window {
     icon: @image-url("../../../assets/app.png");
     no-frame: true;
     resize-border-width: root.is-maximized ? 0px : 6px;
-    preferred-width: 1180px;
-    preferred-height: 760px;
-    min-width: 880px;
-    min-height: 560px;
+    in property <length> work-width: 1180px;
+    in property <length> work-height: 760px;
+    preferred-width: min(1180px, work-width);
+    preferred-height: min(760px, work-height);
+    min-width: min(880px, work-width);
+    min-height: min(560px, work-height);
     background: Theme.bg-window;
     default-font-family: "Microsoft YaHei UI";
 
     // Window chrome state
     in-out property <bool> is-maximized: false;
+    changed height => { root.window-size-changed(); }
     changed width => {
         root.window-size-changed();
     }
@@ -590,6 +593,13 @@ export component AppWindow inherits Window {
     callback item-selected(string);
     callback item-toggled(string);
     callback item-deleted(string);
+    in-out property <bool> cleanup-armed: false;
+changed active-nav => {if (active-nav != 0) {cleanup-armed=false;}}
+changed active-filter => {if (active-filter != 3) {cleanup-armed=false;}}
+changed search-query => {if (search-query != "") {cleanup-armed=false;}}
+changed dead-count => {cleanup-armed=false;}
+property <bool> restart-armed:false;
+changed toast-visible => {restart-armed=false;}
     callback clean-dead-clicked();
     callback toggle-win11-style();
     callback undo-latest-clicked();
@@ -673,7 +683,7 @@ export component AppWindow inherits Window {
                             image-fit: contain;
                         }
 
-                        Text {
+                        if root.work-width >= 880px : Text {
                             text: I18n.app-title;
                             color: Theme.text-primary;
                             font-size: 14px;
@@ -713,7 +723,7 @@ export component AppWindow inherits Window {
                             max-width: 340px;
 
                             Rectangle {
-                                min-width: 160px;
+                                min-width: root.work-width < 880px ? 72px : 160px;
                                 preferred-width: 280px;
                                 max-width: 340px;
                                 height: 30px;
@@ -832,119 +842,125 @@ export component AppWindow inherits Window {
                 width: 206px;
                 background: Theme.bg-sidebar;
 
-                VerticalLayout {
-                    padding: 10px;
-                    spacing: 4px;
-                    alignment: space-between;
-
-                    VerticalLayout {
-                        spacing: 3px;
-                        NavItem {
-                            label: I18n.nav-all;
-                            count: count-all;
-                            active: active-nav == 0;
-                            clicked => { active-nav = 0; root.nav-changed(0); }
-                        }
-                        NavItem {
-                            label: I18n.nav-file;
-                            count: count-file;
-                            active: active-nav == 1;
-                            clicked => { active-nav = 1; root.nav-changed(1); }
-                        }
-                        NavItem {
-                            label: I18n.nav-folder;
-                            count: count-folder;
-                            active: active-nav == 2;
-                            clicked => { active-nav = 2; root.nav-changed(2); }
-                        }
-                        NavItem {
-                            label: I18n.nav-desktop;
-                            count: count-desktop;
-                            active: active-nav == 3;
-                            clicked => { active-nav = 3; root.nav-changed(3); }
-                        }
-                        NavItem {
-                            label: I18n.nav-win11;
-                            count: count-win11;
-                            active: active-nav == 4;
-                            clicked => { active-nav = 4; root.nav-changed(4); }
-                        }
-                        NavItem {
-                            label: I18n.nav-new;
-                            count: count-new;
-                            active: active-nav == 5;
-                            clicked => { active-nav = 5; root.nav-changed(5); }
-                        }
-                        NavItem {
-                            label: I18n.nav-sendto;
-                            count: count-sendto;
-                            active: active-nav == 6;
-                            clicked => { active-nav = 6; root.nav-changed(6); }
-                        }
-
-                        Rectangle { height: 6px; }
-                        Rectangle { height: 1px; background: Theme.border-subtle; }
-                        Rectangle { height: 4px; }
-
-                        NavItem {
-                            label: I18n.nav-templates;
-                            count: count-installed-templates;
-                            show-count: count-installed-templates > 0;
-                            active: active-nav == 9;
-                            clicked => { active-nav = 9; root.nav-changed(9); }
-                        }
-                        NavItem {
-                            label: I18n.nav-history;
-                            count: snapshot-count;
-                            active: active-nav == 7;
-                            clicked => { active-nav = 7; root.nav-changed(7); }
-                        }
-                        NavItem {
-                            label: I18n.nav-settings;
-                            count: 0;
-                            show-count: false;
-                            active: active-nav == 8;
-                            clicked => { active-nav = 8; root.nav-changed(8); }
-                        }
-                    }
-
-                    // Snapshot Shield Footer
-                    Rectangle {
-                        border-radius: 9px;
-                        border-width: 1px;
-                        border-color: Theme.border;
-                        background: Theme.bg-card;
+                Flickable {
+                    content-width: self.width;
+                    content-height: max(self.height, sidebar-layout.preferred-height);
+                    sidebar-layout := VerticalLayout {
+                        width: parent.width;
+                        height: max(parent.height, self.preferred-height);
+                        padding: 10px;
+                        spacing: 4px;
+                        alignment: space-between;
 
                         VerticalLayout {
-                            padding: 10px;
-                            spacing: 7px;
-
-                            HorizontalLayout {
-                                alignment: space-between;
-                                Text {
-                                    text: I18n.snapshot-title;
-                                    font-size: 11.5px;
-                                    font-weight: 600;
-                                    color: Theme.text-primary;
-                                }
-                                Text {
-                                    text: snapshot-count + " " + I18n.snapshot-unit;
-                                    font-size: 11px;
-                                    color: Theme.accent;
-                                    font-weight: 600;
-                                }
+                            spacing: 3px;
+                            NavItem {
+                                label: I18n.nav-all;
+                                count: count-all;
+                                active: active-nav == 0;
+                                clicked => { active-nav = 0; root.nav-changed(0); }
+                            }
+                            NavItem {
+                                label: I18n.nav-file;
+                                count: count-file;
+                                active: active-nav == 1;
+                                clicked => { active-nav = 1; root.nav-changed(1); }
+                            }
+                            NavItem {
+                                label: I18n.nav-folder;
+                                count: count-folder;
+                                active: active-nav == 2;
+                                clicked => { active-nav = 2; root.nav-changed(2); }
+                            }
+                            NavItem {
+                                label: I18n.nav-desktop;
+                                count: count-desktop;
+                                active: active-nav == 3;
+                                clicked => { active-nav = 3; root.nav-changed(3); }
+                            }
+                            NavItem {
+                                label: I18n.nav-win11;
+                                count: count-win11;
+                                active: active-nav == 4;
+                                clicked => { active-nav = 4; root.nav-changed(4); }
+                            }
+                            NavItem {
+                                label: I18n.nav-new;
+                                count: count-new;
+                                active: active-nav == 5;
+                                clicked => { active-nav = 5; root.nav-changed(5); }
+                            }
+                            NavItem {
+                                label: I18n.nav-sendto;
+                                count: count-sendto;
+                                active: active-nav == 6;
+                                clicked => { active-nav = 6; root.nav-changed(6); }
                             }
 
-                            ActionButton {
-                                label: I18n.undo-latest-btn;
-                                primary: has-undoable-snapshot;
-                                disabled: !has-undoable-snapshot;
-                                clicked => { root.undo-latest-clicked(); }
-                            }
+                            Rectangle { height: 6px; }
+                            Rectangle { height: 1px; background: Theme.border-subtle; }
+                            Rectangle { height: 4px; }
 
-                            ActionButton {
-                                label: I18n.open-backups-btn;
-                                clicked => { root.open-backups-clicked(); }
+                            NavItem {
+                                label: I18n.nav-templates;
+                                count: count-installed-templates;
+                                show-count: count-installed-templates > 0;
+                                active: active-nav == 9;
+                                clicked => { active-nav = 9; root.nav-changed(9); }
+                            }
+                            NavItem {
+                                label: I18n.nav-history;
+                                count: snapshot-count;
+                                active: active-nav == 7;
+                                clicked => { active-nav = 7; root.nav-changed(7); }
+                            }
+                            NavItem {
+                                label: I18n.nav-settings;
+                                count: 0;
+                                show-count: false;
+                                active: active-nav == 8;
+                                clicked => { active-nav = 8; root.nav-changed(8); }
+                            }
+                        }
+
+                        // Snapshot Shield Footer
+                        Rectangle {
+                            border-radius: 9px;
+                            border-width: 1px;
+                            border-color: Theme.border;
+                            background: Theme.bg-card;
+
+                            VerticalLayout {
+                                padding: 10px;
+                                spacing: 7px;
+
+                                HorizontalLayout {
+                                    alignment: space-between;
+                                    Text {
+                                        text: I18n.snapshot-title;
+                                        font-size: 11.5px;
+                                        font-weight: 600;
+                                        color: Theme.text-primary;
+                                    }
+                                    Text {
+                                        text: snapshot-count + " " + I18n.snapshot-unit;
+                                        font-size: 11px;
+                                        color: Theme.accent;
+                                        font-weight: 600;
+                                    }
+                                }
+
+                                ActionButton {
+                                    label: I18n.undo-latest-btn;
+                                    primary: has-undoable-snapshot;
+                                    disabled: !has-undoable-snapshot;
+                                    clicked => { root.undo-latest-clicked(); }
+                                }
+
+                                ActionButton {
+                                    label: I18n.open-backups-btn;
+                                    clicked => { root.open-backups-clicked(); }
+                                }
                             }
                         }
                     }
@@ -1061,10 +1077,10 @@ export component AppWindow inherits Window {
                                     if dead-count > 0 : VerticalLayout {
                                         alignment: center;
                                         ActionButton {
-                                            label: I18n.clean-dead-prefix + " (" + dead-count + ")";
+                                            label: root.cleanup-armed ? (I18n.zh ? "确认清理可删除项" : "Confirm cleanup") : I18n.clean-dead-prefix + " (" + dead-count + ")";
                                             danger: true;
                                             fit-content: true;
-                                            clicked => { sort-menu-open = false; root.clean-dead-clicked(); }
+                                            clicked => { sort-menu-open = false; if (root.cleanup-armed) { root.cleanup-armed=false; root.clean-dead-clicked(); } else { root.active-nav=0; root.active-filter=3; root.search-query=""; root.search-changed(""); root.nav-changed(0); root.filter-changed(3); root.cleanup-armed=true; } }
                                         }
                                     }
                                 }
@@ -2856,12 +2872,12 @@ export component AppWindow inherits Window {
                                 alignment: center;
                                 horizontal-stretch: 0;
                                 ActionButton {
-                                    label: I18n.restart-explorer-btn;
+                                    label: root.restart-armed ? (I18n.zh ? "确认强制重启？请先结束文件传输" : "Force restart? Finish transfers first") : I18n.restart-explorer-btn;
                                     primary: true;
                                     fit-content: true;
                                     min-width: self.preferred-width;
                                     horizontal-stretch: 0;
-                                    clicked => { root.restart-explorer-clicked(); }
+                                    clicked => {if(root.restart-armed){root.restart-armed=false;root.restart-explorer-clicked();}else{root.restart-armed=true;}}
                                 }
                             }
                             VerticalLayout {
@@ -2880,11 +2896,17 @@ export component AppWindow inherits Window {
 
     // Phase 4 Custom Menu & SendTo Visual Editor Modal
     if editor-open : Rectangle {
+        y: 50px;
+        height: parent.height - 50px;
+        background: #00000055;
+    }
+    if editor-open : Flickable {
         x: 0px;
         y: 50px;
         width: parent.width;
         height: parent.height - 50px;
-        background: #00000055;
+        content-width: self.width;
+        content-height: max(self.height, editor-card-layout.preferred-height + 32px);
 
         TouchArea {
             clicked => { editor-open = false; }
