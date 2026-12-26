@@ -271,10 +271,19 @@ pub fn builtin_templates() -> Vec<MenuTemplate> {
                      if ($dir.Contains('[') -or $dir.Contains(']')) {\r\n\
                          $start.Arguments += ' \"' + $ps + '\" ' + $psArgs\r\n\
                      }\r\n\
-                 } else {\r\n\
-                     $start.FileName=$ps\r\n\
-                     $start.Arguments=$psArgs\r\n\
+                     # The wrapper may itself own the last tab. Keep it alive for the wt.exe handoff.\r\n\
+                     $launcher=$null\r\n\
+                     try {\r\n\
+                         $launcher=[Diagnostics.Process]::Start($start)\r\n\
+                         if (!$launcher -or !$launcher.WaitForExit(2500) -or $launcher.ExitCode -eq 0) { return }\r\n\
+                     } catch [System.ComponentModel.Win32Exception] {\r\n\
+                         if ($_.Exception.NativeErrorCode -notin 2,3) { throw }\r\n\
+                     } finally {\r\n\
+                         if ($launcher) { $launcher.Dispose() }\r\n\
+                     }\r\n\
                  }\r\n\
+                 $start.FileName=$ps\r\n\
+                 $start.Arguments=$psArgs\r\n\
                  [void][Diagnostics.Process]::Start($start)\r\n"
                     .to_string(),
             ),
@@ -565,7 +574,7 @@ fn windows_terminal_preserves_default_profile_except_for_bracket_paths() {
         .unwrap()
         .helper_script
         .unwrap();
-    let (terminal, fallback) = script.split_once("} else {").unwrap();
+    let (terminal, fallback) = script.split_once("$start.FileName=$ps").unwrap();
     let (default, brackets) = terminal
         .split_once("if ($dir.Contains('[') -or $dir.Contains(']')) {")
         .unwrap();
@@ -576,4 +585,21 @@ fn windows_terminal_preserves_default_profile_except_for_bracket_paths() {
     assert!(script.contains(
         r#"$psArgs='-NoProfile -NoExit -Command "Set-Location -LiteralPath ([Environment]::CurrentDirectory)"'"#
     ));
+}
+
+#[test]
+fn terminal_handoff_waits_only_for_the_alias_and_never_retries_an_inflight_launch() {
+    let script = find_template("open_terminal_here")
+        .unwrap()
+        .helper_script
+        .unwrap();
+    let (wt, fallback) = script.split_once("$start.FileName=$ps").unwrap();
+    assert_eq!(wt.matches("::Start($start)").count(), 1);
+    assert!(wt.contains(
+        "if (!$launcher -or !$launcher.WaitForExit(2500) -or $launcher.ExitCode -eq 0) { return }"
+    ));
+    assert!(wt.contains("$launcher.Dispose()"));
+    assert!(!fallback.contains("WaitForExit"));
+    assert_eq!(fallback.matches("::Start($start)").count(), 1);
+    assert!(!script.contains(".Kill("));
 }

@@ -1,6 +1,7 @@
 pub mod com_probe;
 pub mod icon_extract;
 pub mod sendto_win;
+pub mod work_area;
 
 pub use com_probe::{
     collect_probe_targets, probe_com_metadata_in_current_process,

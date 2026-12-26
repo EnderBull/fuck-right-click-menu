@@ -30,7 +30,8 @@
   - 图形化新建/编辑自定义右键命令与「发送到」快捷方式（原生文件选择器、自动拼接 `"%1"` / `"%V"`、自定义图标、置顶/置底、仅按住 `Shift` 显示）。
   - 内置 8 项零第三方依赖的 Windows 原生实用快捷模板（复制完整路径、复制文件名、用记事本打开、在此处打开终端/管理员终端/CMD、计算 SHA-256 校验值、清空文件夹内容），通过快照安装或卸载。
   - “用记事本打开”需要系统记事本。若找不到系统目录中的 notepad.exe，单独安装或包含该新增模板的整批导入都会在写入前停止。旧版已安装的终端模板需卸载后重新安装，才能更新落盘脚本。
-  - “在此处打开终端”优先使用 Windows Terminal 的默认配置。路径含左或右方括号时，模板会在 Windows Terminal 中明确启动 Windows PowerShell 并按字面路径定位。未安装 Windows Terminal 时回退到 Windows PowerShell。
+  - 窗口启动时会根据所在显示器的可用区域调整大小和位置，避开任务栏。窗口较矮时，可在左侧导航和编辑器内滚动查看底部操作。
+  - “在此处打开终端”优先使用 Windows Terminal 的默认配置。路径含左或右方括号时，模板会在 Windows Terminal 中明确启动 Windows PowerShell 并按字面路径定位。未安装 Windows Terminal 时回退到 Windows PowerShell。启动脚本最多等待 wt.exe 交接 2.5 秒。超时不会重复启动，也不会结束终端。
   - 支持将当前禁用规则、Win11 风格、已装模板与自定义项导出为轻量 JSON 方案；导入时先展示逐项**差异预览**，确认后保存一份批量快照再应用，失败会尝试恢复并报告结果。
 - **内置 MCP 协议（AI Agent 协同）**：
   - 在「设置与关于 → MCP 协议」中可一键启停仅监听本机回环（`127.0.0.1:27182/mcp`）的 **Streamable HTTP MCP Server**（默认关闭），同时配套 CLI `frcm mcp` 提供标准 `stdio` 模式。
@@ -112,7 +113,8 @@ cargo clippy --workspace --all-targets -- -D warnings
   - Create or edit custom context menus and `SendTo` shortcuts with native file dialogs, icon pickers, Top/Bottom placement, and Shift-only (`Extended`) toggles.
   - Includes 8 zero-dependency native Windows quick templates (Copy Full Path, Copy File Name, Open with Notepad, Open Terminal / Admin Terminal / CMD Here, Compute SHA-256 Hash, Empty Folder Contents).
   - Open with Notepad requires notepad.exe in the Windows system directory. If it is missing, installation and any preset that would add this template stop before making changes. To update terminal scripts installed by an earlier version, uninstall and reinstall those templates.
-  - Open Terminal Here uses your default Windows Terminal profile. Paths containing either square bracket open Windows PowerShell inside Terminal to preserve the literal directory. Without Windows Terminal, the template starts Windows PowerShell directly.
+  - The initial window fits the monitor work area above or beside the taskbar. Scroll the sidebar and editor to reach their lower actions on short displays.
+  - Open Terminal Here uses your default Windows Terminal profile. Paths containing either square bracket open Windows PowerShell inside Terminal to preserve the literal directory. Without Windows Terminal, the template starts Windows PowerShell directly. The helper waits up to 2.5 seconds for the wt.exe handoff. A timeout neither launches a second shell nor terminates the first.
   - Export your rules, templates, custom menus, and Win11 style to portable JSON; import with a side-effect-free **diff preview** and save a batch snapshot before applying changes. Failures trigger a recovery attempt.
 - **Built-in MCP Server (AI Agent Ready)**:
   - Opt-in loopback-only (`127.0.0.1:27182/mcp`) **Streamable HTTP MCP Server** inside the Settings panel (plus `frcm mcp` over `stdio`), exposing 14 guarded tools so AI Agents can inspect, create, edit, apply templates, or roll back menus safely while updating the GUI live.

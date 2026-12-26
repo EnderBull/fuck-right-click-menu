@@ -1180,6 +1180,43 @@ fn payload_to_slint_image(payload: IconPayload) -> Option<Image> {
     }
 }
 
+// Work areas and window positions are physical pixels. Slint's layout
+// constraints are logical pixels and must follow the window's scale.
+fn sync_work_area(ui: &AppWindow) -> Option<frcm_win_backend::work_area::WorkArea> {
+    let window = ui.window();
+    let pos = window.position();
+    let area = frcm_win_backend::work_area::at(pos.x, pos.y)?;
+    let scale = window.scale_factor();
+    if !scale.is_finite() || scale <= 0.0 {
+        return None;
+    }
+    ui.set_work_width(area.width as f32 / scale);
+    ui.set_work_height(area.height as f32 / scale);
+    Some(area)
+}
+
+fn fit_initial_window(ui: &AppWindow) {
+    let window = ui.window();
+    if window.is_maximized() || window.is_minimized() {
+        return;
+    }
+    let Some(area) = sync_work_area(ui) else {
+        return;
+    };
+    let pos = window.position();
+    let size = window.size();
+    if size.width == 0 || size.height == 0 {
+        return;
+    }
+    let fit = area.fit(pos.x, pos.y, size.width, size.height);
+    if (fit.width, fit.height) != (size.width, size.height) {
+        window.set_size(slint::PhysicalSize::new(fit.width, fit.height));
+    }
+    if (fit.left, fit.top) != (pos.x, pos.y) {
+        window.set_position(slint::PhysicalPosition::new(fit.left, fit.top));
+    }
+}
+
 fn main() {
     if std::env::args().any(|a| a == PROBE_ARG) {
         run_internal_title_probe_worker();
@@ -1191,6 +1228,7 @@ fn main() {
         return;
     };
     let ui = AppWindow::new().expect("Failed to initialize Slint UI window");
+    sync_work_area(&ui);
     ui.global::<Theme>()
         .set_reduced_motion(detect_windows_reduced_motion());
     ui.set_is_admin(is_process_elevated());
@@ -2164,6 +2202,7 @@ fn main() {
         ui.on_window_size_changed(move || {
             if let Some(ui) = ui_weak.upgrade() {
                 ui.set_is_maximized(ui.window().is_maximized());
+                sync_work_area(&ui);
             }
         });
     }
@@ -2672,7 +2711,8 @@ fn main() {
     {
         let ui_weak = ui.as_weak();
         slint::Timer::single_shot(std::time::Duration::from_millis(60), move || {
-            if ui_weak.upgrade().is_some() {
+            if let Some(ui) = ui_weak.upgrade() {
+                fit_initial_window(&ui);
                 apply_win11_frameless_style();
             }
         });
