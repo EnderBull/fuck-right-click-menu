@@ -890,6 +890,9 @@ impl SystemEnvView for WinSystemEnv {
         }
     }
 
+    fn is_file(&self, path: &str) -> bool {
+        Path::new(path).is_file()
+    }
     fn path_exists(&self, path: &str) -> bool {
         Path::new(path).try_exists().unwrap_or(true)
     }

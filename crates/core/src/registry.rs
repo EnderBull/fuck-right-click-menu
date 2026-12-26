@@ -91,6 +91,7 @@ pub trait SystemEnvView {
     fn resolve_indirect_string(&self, input: &str) -> Option<String>;
     fn expand_env_vars(&self, input: &str) -> String;
     fn path_exists(&self, path: &str) -> bool;
+    fn is_file(&self, path: &str) -> bool;
     fn read_text_file(&self, path: &str) -> Option<String>;
     fn list_sendto_entries(&self) -> Vec<SendToEntryInfo>;
 }
@@ -404,6 +405,9 @@ impl SystemEnvView for MemoryEnv {
         out
     }
 
+    fn is_file(&self, path: &str) -> bool {
+        self.path_exists(path)
+    }
     fn path_exists(&self, path: &str) -> bool {
         self.existing_paths.contains(&path.to_ascii_lowercase())
     }

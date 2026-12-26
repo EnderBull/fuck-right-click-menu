@@ -2453,7 +2453,7 @@ fn main() {
             let zh = c.zh;
             c.submit(&ui, ChangeKind::Other, move |engine| {
                 if install {
-                    engine.install_template(&tpl, zh)
+                    engine.install_template(&tpl, &WinSystemEnv::new(), zh)
                 } else {
                     engine.uninstall_template(&tpl, zh)
                 }
@@ -2663,7 +2663,7 @@ fn main() {
                 if report != fresh_report() {
                     return Err(stale());
                 }
-                engine.apply_preset_plan(&plan, &report, zh)
+                engine.apply_preset_plan(&plan, &report, &WinSystemEnv::new(), zh)
             });
         });
     }

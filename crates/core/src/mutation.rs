@@ -64,6 +64,9 @@ pub enum MutationError {
     #[error("当前类型不支持该操作: {reason}")]
     UnsupportedAction { reason: String },
 
+    #[error("{0}")]
+    MissingTemplateDependency(&'static str),
+
     #[error("自动备份快照失败，已中止注册表修改: {0}")]
     SnapshotFailed(String),
 
@@ -1078,8 +1081,10 @@ impl<'a, R: RegistryStore, S: SnapshotStore> MutationEngine<'a, R, S> {
     pub fn install_template(
         &mut self,
         template: &MenuTemplate,
+        env: &dyn crate::SystemEnvView,
         zh: bool,
     ) -> Result<MutationOutcome, MutationError> {
+        check_template_dependency(template, env, zh)?;
         if template.entries.is_empty()
             || (template.helper_script.is_some()
                 && self.scripts_dir.is_none()
@@ -1308,6 +1313,7 @@ impl<'a, R: RegistryStore, S: SnapshotStore> MutationEngine<'a, R, S> {
         &mut self,
         plan: &PresetImportPlan,
         report: &ScanReport,
+        env: &dyn crate::SystemEnvView,
         zh: bool,
     ) -> Result<MutationOutcome, MutationError> {
         enum PlannedOp {
@@ -1480,6 +1486,7 @@ impl<'a, R: RegistryStore, S: SnapshotStore> MutationEngine<'a, R, S> {
             let Some(tpl) = find_template(tpl_id) else {
                 continue;
             };
+            check_template_dependency(&tpl, env, zh)?;
             if tpl.helper_script.is_some()
                 && self.scripts_dir.is_none()
                 && !self.reg.merged_fallback()
@@ -2082,6 +2089,26 @@ fn unsafe_target() -> MutationError {
 fn io_error(e: std::io::Error) -> MutationError {
     MutationError::RegistryError(e.to_string())
 }
+
+// Only installation needs a working executable. Removal and recovery must
+// remain available if the user later uninstalls Notepad.
+fn check_template_dependency(
+    template: &MenuTemplate,
+    env: &dyn crate::SystemEnvView,
+    zh: bool,
+) -> Result<(), MutationError> {
+    if template.id == "open_in_notepad"
+        && !env.is_file(&env.expand_env_vars(r"%SystemRoot%\System32\notepad.exe"))
+    {
+        return Err(MutationError::MissingTemplateDependency(if zh {
+            "找不到系统记事本，未安装模板。请先安装 Windows 记事本。"
+        } else {
+            "Notepad was not found. Install Windows Notepad before applying this template."
+        }));
+    }
+    Ok(())
+}
+
 fn restore_exact<R: RegistryStore>(reg: &mut R, t: &KeyTreeSnapshot) -> Result<(), MutationError> {
     let old = reg.snapshot_key_tree(t.hive, &t.path)?;
     reg.create_key(t.hive, &t.path)?;
@@ -2521,6 +2548,40 @@ mod tests {
     use crate::model::{ItemStatus, MenuScope};
     use crate::registry::{MemoryRegistry, RegistryView};
     use crate::snapshot::MemorySnapshotStore;
+
+    fn test_env() -> crate::MemoryEnv {
+        let mut env = crate::MemoryEnv::new();
+        env.env_vars
+            .insert("SystemRoot".into(), r"C:\Windows".into());
+        env.add_existing_path(r"C:\Windows\System32\notepad.exe");
+        env
+    }
+
+    #[test]
+    fn missing_notepad_rejects_direct_and_batch_install_before_backup() {
+        let mut reg = MemoryRegistry::new();
+        let mut snaps = MemorySnapshotStore::new();
+        let env = crate::MemoryEnv::new();
+        let template = find_template("open_in_notepad").unwrap();
+        let report = ScanReport::default();
+        let mut bundle = crate::export_preset(&report, "test");
+        bundle.installed_templates.push(template.id.clone());
+        bundle.win11_classic_menu = Some(true);
+        let plan = crate::preview_preset_import(&bundle, &report);
+        let mut engine = MutationEngine::new(&mut reg, &mut snaps);
+        assert!(engine
+            .install_template(&template, &env, true)
+            .unwrap_err()
+            .to_string()
+            .contains("记事本"));
+        assert!(engine
+            .apply_preset_plan(&plan, &report, &env, false)
+            .unwrap_err()
+            .to_string()
+            .starts_with("Notepad"));
+        assert!(snaps.records.is_empty());
+        assert!(!reg.key_exists(RegistryHive::Hkcu, WIN11_CLASSIC_CLSID_ROOT));
+    }
 
     fn sample_shell_entry(name: &str, path: &str, protection: ProtectionLevel) -> MenuEntry {
         MenuEntry {
@@ -3034,7 +3095,7 @@ mod tests {
 
         let tpl = crate::templates::find_template("copy_full_path").expect("template exists");
         let installed = MutationEngine::new(&mut reg, &mut snaps)
-            .install_template(&tpl, true)
+            .install_template(&tpl, &test_env(), true)
             .expect("install template ok");
         assert_eq!(installed.affected_count, 2);
 
@@ -3225,7 +3286,7 @@ mod tests {
         assert_eq!(plan.to_create_custom.len(), 1);
 
         let applied = MutationEngine::new(&mut reg, &mut snaps)
-            .apply_preset_plan(&plan, &report_before, true)
+            .apply_preset_plan(&plan, &report_before, &test_env(), true)
             .expect("apply preset ok");
         assert_eq!(applied.affected_count, 5);
         assert!(reg.key_exists(RegistryHive::Hkcu, WIN11_CLASSIC_INPROC_PATH));
@@ -3422,7 +3483,7 @@ mod tests {
         };
 
         let out = MutationEngine::new(&mut reg, &mut snaps)
-            .apply_preset_plan(&plan, &report, true)
+            .apply_preset_plan(&plan, &report, &test_env(), true)
             .expect("apply without collision");
         // Existing `_2` key MUST remain untouched; second item takes `_3`
         assert_eq!(
@@ -3463,8 +3524,12 @@ mod tests {
         // P1 #1: simulate mid-batch failure on the second item -> first item must auto-rollback
         reg.fail_write_paths
             .insert(r"software\classes\*\shell\frcm_custom_opentool_3\command".to_string());
-        let failed =
-            MutationEngine::new(&mut reg, &mut snaps).apply_preset_plan(&plan, &report, true);
+        let failed = MutationEngine::new(&mut reg, &mut snaps).apply_preset_plan(
+            &plan,
+            &report,
+            &test_env(),
+            true,
+        );
         assert!(failed.is_err());
         assert!(!reg.key_exists(
             RegistryHive::Hkcu,
@@ -3682,7 +3747,7 @@ mod tests {
         b.installed_templates = vec!["open_in_notepad".into()];
         let plan = crate::preview_preset_import(&b, &report);
         let err = MutationEngine::new(&mut r, &mut s)
-            .apply_preset_plan(&plan, &report, true)
+            .apply_preset_plan(&plan, &report, &test_env(), true)
             .unwrap_err();
         assert!(err.to_string().contains("恢复也失败"));
         assert!(!s.records[0].rolled_back);
@@ -3705,7 +3770,7 @@ mod tests {
                 let p = dir.join(name);
                 let out = MutationEngine::new(&mut r, &mut s)
                     .with_scripts_dir(dir.clone())
-                    .install_template(&t, true)
+                    .install_template(&t, &test_env(), true)
                     .unwrap();
                 let bytes = std::fs::read(&p).unwrap();
                 assert!(bytes.starts_with(&[239, 187, 191]));

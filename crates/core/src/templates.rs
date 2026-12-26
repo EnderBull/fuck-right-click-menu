@@ -261,9 +261,9 @@ pub fn builtin_templates() -> Vec<MenuTemplate> {
                  $dir = $TargetDir.Substring(0,$TargetDir.Length-1)\r\n\
                  $start=New-Object System.Diagnostics.ProcessStartInfo\r\n\
                  $start.WorkingDirectory=$dir\r\n\
-                 $start.UseShellExecute=$false\r\n\
+                 $start.UseShellExecute=$true\r\n\
                  $wt=Join-Path $env:LOCALAPPDATA 'Microsoft\\WindowsApps\\wt.exe'\r\n\
-                 if ([IO.File]::Exists($wt)) { $start.FileName=$wt; $start.Arguments='-d .' } else { $start.FileName=(Join-Path $PSHOME 'powershell.exe') }\r\n\
+                 if ([IO.File]::Exists($wt)) { $start.FileName=$wt; $start.Arguments='-d .' } else { $start.FileName=(Join-Path $PSHOME 'powershell.exe'); $start.Arguments='-NoProfile -NoExit -Command \"Set-Location -LiteralPath ([Environment]::CurrentDirectory)\"' }\r\n\
                  [void][Diagnostics.Process]::Start($start)\r\n"
                     .to_string(),
             ),
@@ -307,7 +307,7 @@ pub fn builtin_templates() -> Vec<MenuTemplate> {
                  $start=New-Object System.Diagnostics.ProcessStartInfo\r\n\
                  $start.WorkingDirectory=$dir\r\n\
                  $start.UseShellExecute=$true\r\n\
-                 $start.FileName=$ps; $start.Verb='runas'; $start.Arguments='-NoProfile -NoExit'\r\n\
+                 $start.FileName=$ps; $start.Verb='runas'; $start.Arguments='-NoProfile -NoExit -Command \"Set-Location -LiteralPath ([Environment]::CurrentDirectory)\"'\r\n\
                  [void][Diagnostics.Process]::Start($start)\r\n"
                     .to_string(),
             ),
@@ -341,7 +341,7 @@ pub fn builtin_templates() -> Vec<MenuTemplate> {
                  $dir=$TargetDir.Substring(0,$TargetDir.Length-1)\r\n\
                  $start=New-Object System.Diagnostics.ProcessStartInfo\r\n\
                  $start.WorkingDirectory=$dir\r\n\
-                 $start.UseShellExecute=$false\r\n\
+                 $start.UseShellExecute=$true\r\n\
                  $start.FileName=Join-Path ([Environment]::SystemDirectory) 'cmd.exe'; $start.Arguments='/d /k'\r\n\
                  [void][Diagnostics.Process]::Start($start)\r\n".to_string()),
             entries: vec![
@@ -518,5 +518,32 @@ fn explorer_paths_are_data() {
                 assert!(!body.contains("Remove-Item"));
             }
         }
+    }
+}
+
+#[test]
+fn terminals_launch_visible_sessions_without_interpolating_paths() {
+    for id in ["open_cmd_here", "open_terminal_here", "open_admin_terminal"] {
+        let template = find_template(id).unwrap();
+        let script = template.helper_script.unwrap();
+        // The wrapper runs hidden. Inheriting its console leaves CMD and
+        // the PowerShell fallback alive without an interactive window.
+        assert!(script.contains("$start.UseShellExecute=$true"));
+        assert!(script.contains("$start.WorkingDirectory=$dir"));
+        if id != "open_cmd_here" {
+            // Windows PowerShell 5.1 can resolve a startup directory containing
+            // brackets as a wildcard. The process directory is still literal.
+            assert!(script.contains("Set-Location -LiteralPath ([Environment]::CurrentDirectory)"));
+        }
+        for line in script
+            .lines()
+            .filter(|line| line.contains("$start.Arguments"))
+        {
+            assert!(!line.contains("$dir") && !line.contains("$TargetDir"));
+        }
+        assert!(template
+            .entries
+            .iter()
+            .all(|e| e.command.ends_with("\"%V|\"")));
     }
 }

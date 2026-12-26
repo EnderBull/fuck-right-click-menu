@@ -810,7 +810,7 @@ where
                 engine = engine.with_scripts_dir(dir.to_path_buf());
             }
             let res = if install {
-                engine.install_template(&tpl, zh)
+                engine.install_template(&tpl, env, zh)
             } else {
                 engine.uninstall_template(&tpl, zh)
             };
@@ -987,7 +987,8 @@ mod tests {
     #[test]
     fn mcp_initialize_list_create_and_rollback_end_to_end() {
         let mut reg = MemoryRegistry::new();
-        let env = MemoryEnv::new();
+        let mut env = MemoryEnv::new();
+        env.add_existing_path(r"%SystemRoot%\System32\notepad.exe");
         let mut snaps = MemorySnapshotStore::new();
         let mut sendto = MemorySendToStore::default();
 
