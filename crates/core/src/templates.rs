@@ -263,7 +263,18 @@ pub fn builtin_templates() -> Vec<MenuTemplate> {
                  $start.WorkingDirectory=$dir\r\n\
                  $start.UseShellExecute=$true\r\n\
                  $wt=Join-Path $env:LOCALAPPDATA 'Microsoft\\WindowsApps\\wt.exe'\r\n\
-                 if ([IO.File]::Exists($wt)) { $start.FileName=$wt; $start.Arguments='-d .' } else { $start.FileName=(Join-Path $PSHOME 'powershell.exe'); $start.Arguments='-NoProfile -NoExit -Command \"Set-Location -LiteralPath ([Environment]::CurrentDirectory)\"' }\r\n\
+                 $ps=Join-Path $PSHOME 'powershell.exe'\r\n\
+                 $psArgs='-NoProfile -NoExit -Command \"Set-Location -LiteralPath ([Environment]::CurrentDirectory)\"'\r\n\
+                 if ([IO.File]::Exists($wt)) {\r\n\
+                     $start.FileName=$wt\r\n\
+                     $start.Arguments='-d .'\r\n\
+                     if ($dir.Contains('[') -or $dir.Contains(']')) {\r\n\
+                         $start.Arguments += ' \"' + $ps + '\" ' + $psArgs\r\n\
+                     }\r\n\
+                 } else {\r\n\
+                     $start.FileName=$ps\r\n\
+                     $start.Arguments=$psArgs\r\n\
+                 }\r\n\
                  [void][Diagnostics.Process]::Start($start)\r\n"
                     .to_string(),
             ),
@@ -546,4 +557,23 @@ fn terminals_launch_visible_sessions_without_interpolating_paths() {
             .iter()
             .all(|e| e.command.ends_with("\"%V|\"")));
     }
+}
+
+#[test]
+fn windows_terminal_preserves_default_profile_except_for_bracket_paths() {
+    let script = find_template("open_terminal_here")
+        .unwrap()
+        .helper_script
+        .unwrap();
+    let (terminal, fallback) = script.split_once("} else {").unwrap();
+    let (default, brackets) = terminal
+        .split_once("if ($dir.Contains('[') -or $dir.Contains(']')) {")
+        .unwrap();
+    assert!(default.contains("$start.Arguments='-d .'\r\n"));
+    assert!(!default.contains("$start.Arguments +="));
+    assert!(brackets.contains(r#"$start.Arguments += ' "' + $ps + '" ' + $psArgs"#));
+    assert!(fallback.contains("$start.Arguments=$psArgs"));
+    assert!(script.contains(
+        r#"$psArgs='-NoProfile -NoExit -Command "Set-Location -LiteralPath ([Environment]::CurrentDirectory)"'"#
+    ));
 }
