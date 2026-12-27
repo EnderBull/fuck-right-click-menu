@@ -95,6 +95,26 @@ enum RestoreOrigin {
 pub mod batch;
 pub mod journal;
 
+// Only a rule plan computed against the current scan can reach this path.
+impl<R: RegistryStore, S: SnapshotStore> MutationEngine<'_, R, S> {
+    pub(crate) fn save_transfer(
+        mut self,
+        report: &ScanReport,
+        ids: Vec<String>,
+        next: crate::guard::GuardBook,
+    ) -> Result<MutationOutcome, MutationError> {
+        self.snapshots.ensure_guard_writable()?;
+        self.origin = Some("batch_rules");
+        self.run_batch(
+            "迁移保护规则 / Transfer rules".into(),
+            report,
+            ids,
+            vec![],
+            Some(next),
+        )
+    }
+}
+
 pub(crate) fn machine_block<R: RegistryStore>(
     reg: &R,
     e: &MenuEntry,

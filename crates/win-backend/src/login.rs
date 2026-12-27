@@ -1,6 +1,7 @@
 //! User-authorized local sign-in guard. All paths and task actions are fixed by the application.
 mod scheduler;
 mod security;
+pub mod update;
 
 use frcm_core::{
     snapshot::{atomic_write, reject_links},
@@ -26,7 +27,7 @@ fn conflict() -> io::Error {
     io::Error::other("存在其他同名任务或守护目录 / Task or folder already in use")
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 struct Binding {
     #[serde(default)]

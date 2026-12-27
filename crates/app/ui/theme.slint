@@ -6,11 +6,13 @@ export global Theme {
     out property <duration> dur-normal: reduced-motion ? 0ms : 190ms;
     out property <duration> dur-drawer: reduced-motion ? 0ms : 220ms;
 
+    out property <length> title-height: 54px;
+
     // Win11 Fluent Light / Dark Surfaces
-    out property <color> bg-window: dark-mode ? #202020 : #F3F3F3;
-    out property <color> bg-sidebar: dark-mode ? #1E1E1E : #EFEFEF;
-    out property <color> bg-main: dark-mode ? #262626 : #F9F9F9;
-    out property <color> bg-card: dark-mode ? #2E2E2E : #FFFFFF;
+    out property <color> bg-window: dark-mode ? #1D1E20 : #ECEFF3;
+    out property <color> bg-sidebar: bg-window;
+    out property <color> bg-main: dark-mode ? #27282B : #F8F9FB;
+    out property <color> bg-card: dark-mode ? #303135 : #FFFFFF;
     out property <color> bg-card-hover: dark-mode ? #353535 : #F5F8FC;
     out property <color> bg-card-selected: dark-mode ? #263748 : #EEF5FD;
     out property <color> bg-input: dark-mode ? #222222 : #FFFFFF;

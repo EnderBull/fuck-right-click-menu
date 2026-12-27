@@ -1,3 +1,4 @@
+import { CommandIcon } from "command.slint";
 import { Theme } from "theme.slint";
 
 export component ToggleSwitch inherits Rectangle {
@@ -86,7 +87,7 @@ export component WindowCaptionButton inherits Rectangle {
     property <color> icon-stroke: (is-close && touch.has-hover) ? #FFFFFF : Theme.text-primary;
 
     width: is-close ? 46px : 44px;
-    height: 50px;
+    height: Theme.title-height;
     background: is-close
         ? (touch.pressed ? #B22218 : (touch.has-hover ? #C42B1C : transparent))
         : (touch.pressed ? Theme.bg-card-selected : (touch.has-hover ? Theme.bg-card-hover : transparent));
@@ -170,13 +171,14 @@ export component WindowCaptionButton inherits Rectangle {
 }
 
 export component NavItem inherits Rectangle {
+    in property <string> icon-name;
     in property <string> label;
     in property <int> count;
     in property <bool> show-count: true;
     in property <bool> active: false;
     callback clicked();
 
-    height: 36px;
+    height: 34px;
     border-radius: 7px;
     background: active ? Theme.accent-soft : (touch.has-hover ? Theme.bg-card-hover : transparent);
 
@@ -195,16 +197,27 @@ export component NavItem inherits Rectangle {
     }
 
     HorizontalLayout {
-        padding-left: 14px;
+        padding-left: 12px;
         padding-right: 10px;
-        spacing: 6px;
-        alignment: space-between;
-
+        spacing: 8px;
+        Rectangle {
+            width: 17px;
+            CommandIcon {
+                x: root.active ? 2px : 0px;
+                y: (parent.height - self.height) / 2;
+                name: root.icon-name;
+                ink: root.active ? Theme.accent : touch.has-hover ? Theme.text-primary : Theme.text-secondary;
+                animate ink { duration: Theme.dur-fast; easing: ease-out; }
+                animate x { duration: Theme.dur-fast; easing: ease-out; }
+            }
+        }
         Text {
+            horizontal-stretch: 1;
             text: label;
             font-size: 13px;
             font-weight: active ? 600 : 400;
             color: active ? Theme.text-primary : Theme.text-secondary;
+            animate color { duration: Theme.dur-fast; easing: ease-out; }
             vertical-alignment: center;
             overflow: elide;
         }

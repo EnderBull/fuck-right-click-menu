@@ -1128,6 +1128,14 @@ mod tests {
 
 /// Cross-process exclusion for the lifetime of an interactive writer.
 pub fn writer_lease() -> std::io::Result<std::fs::File> {
+    let lease = writer_lease_raw()?;
+    // Check after acquiring the lease. The updater intentionally releases it
+    // to the new process while the protected journal is still pending.
+    login::update::ensure_idle()?;
+    Ok(lease)
+}
+
+fn writer_lease_raw() -> std::io::Result<std::fs::File> {
     let path = std::env::var_os("LOCALAPPDATA")
         .map(std::path::PathBuf::from)
         .ok_or_else(|| std::io::Error::other("Missing profile"))?

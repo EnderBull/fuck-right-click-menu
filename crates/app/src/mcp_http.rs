@@ -32,6 +32,8 @@ fn raising_access_invalidates_old_credentials_or_stays_closed() {
     use frcm_core::mcp::Access::*;
     let old = "a".repeat(64);
     for (a, b) in [
+        (ReadOnly, Suggest),
+        (Suggest, Standard),
         (ReadOnly, Standard),
         (Standard, Advanced),
         (ReadOnly, Advanced),
@@ -185,6 +187,14 @@ impl McpHttpServer {
         })
     }
 
+    pub fn proposal(&self) -> Option<frcm_core::mcp::Proposal> {
+        self.token.lock().ok()?.session.proposal()
+    }
+    pub fn dismiss(&self, id: &str) {
+        if let Ok(auth) = self.token.lock() {
+            auth.session.dismiss(id)
+        }
+    }
     pub fn port(&self) -> u16 {
         self.port
     }

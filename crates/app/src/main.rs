@@ -1,8 +1,9 @@
-#![cfg_attr(windows, windows_subsystem = "windows")]
+#![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
 
 mod guard_ui;
 mod manage;
-mod mcp_http;
+pub(crate) mod mcp_http;
+mod middle_scroll;
 mod ui_state;
 
 use frcm_core::{
@@ -83,25 +84,27 @@ struct Controller {
 }
 
 impl Controller {
-    fn new(installed_profile: Option<PathBuf>) -> Self {
-        let exe_dir = std::env::current_exe()
-            .ok()
+    fn new(
+        installed_profile: Option<PathBuf>,
+        update_dir: Option<PathBuf>,
+        portable: Option<PathBuf>,
+    ) -> Self {
+        let exe_dir = portable
+            .or_else(|| std::env::current_exe().ok())
             .and_then(|p| p.parent().map(PathBuf::from))
             .unwrap_or_else(|| PathBuf::from("."));
         let local_appdata = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
         let installed = installed_profile.is_some();
-        let data_dir = installed_profile.unwrap_or_else(|| {
+        let upgrading = update_dir.is_some();
+        let data_dir = installed_profile.or(update_dir).unwrap_or_else(|| {
             resolve_portable_data_dir(&exe_dir, local_appdata.as_deref()).data_dir
         });
-        let backups_dir = data_dir.join("backups");
-        let scripts_dir = data_dir.join("scripts");
-        let mutation_lock = Arc::new(Mutex::new(()));
-
         let mut config = AppConfig::load_or_default(&data_dir);
         // Scheduled startup must not open an elevated HTTP endpoint using
         // the token or enabled flag from a portable configuration file.
         // Keep the persisted preference and token intact for manual launches.
         if !installed
+            && !upgrading
             && config.ensure_mcp_token(generate_secure_token_hex)
             && (config.mcp_auth_token.is_empty() || config.save(&data_dir).is_err())
         {
@@ -119,6 +122,19 @@ impl Controller {
             LanguagePreference::EnUs => false,
         };
 
+        Self::from_settings(data_dir, config, installed || upgrading, dark_mode, zh)
+    }
+
+    fn from_settings(
+        data_dir: PathBuf,
+        config: AppConfig,
+        installed: bool,
+        dark_mode: bool,
+        zh: bool,
+    ) -> Self {
+        let backups_dir = data_dir.join("backups");
+        let scripts_dir = data_dir.join("scripts");
+        let mutation_lock = Arc::new(Mutex::new(()));
         Self {
             data_dir,
             backups_dir,
@@ -611,9 +627,9 @@ impl Controller {
         ui.set_mcp_config_snippet(SharedString::from(snippet));
         let status = if self.mcp_paused && self.config.mcp_enabled {
             if self.zh {
-                "登录守护未自动开启 MCP。需要时请手动开启。"
+                "登录或升级后 MCP 已暂停。需要时请手动开启。"
             } else {
-                "MCP paused for sign-in. Start it manually if needed."
+                "MCP paused after sign-in or update. Start manually if needed."
             }
         } else {
             self.mcp_error.as_str()
@@ -1399,13 +1415,19 @@ fn main() {
         return;
     }
 
-    let _lease = match frcm_win_backend::writer_lease() {
-        Ok(lease) => lease,
+    use frcm_win_backend::login::update;
+    let update::Startup {
+        lease: _lease,
+        handoff,
+        portable,
+        update_dir,
+    } = match update::begin(detect_windows_prefers_chinese()) {
+        Ok(Some(start)) => start,
+        Ok(None) => return,
         Err(e) => {
-            if e.kind() == std::io::ErrorKind::WouldBlock && std::env::args_os().len() == 1 {
-                frcm_win_backend::resident::reopen_existing();
+            if update::interactive() {
+                update::report_error(&e)
             }
-            eprintln!("Another writer is active or profile unavailable: {e}");
             return;
         }
     };
@@ -1416,7 +1438,7 @@ fn main() {
             return;
         }
     };
-    let controller = Controller::new(profile);
+    let mut controller = Controller::new(profile, update_dir, portable);
     // Select before creating any Slint window. The software backend uses a
     // different anti-aliased glyph rasterizer; preserve all layout metrics.
     if std::env::var_os("SLINT_BACKEND").is_none() && !controller.config.gpu_rendering {
@@ -1430,6 +1452,7 @@ fn main() {
     }
     let ui = AppWindow::new().expect("Failed to initialize Slint UI window");
     sync_work_area(&ui);
+    middle_scroll::bind(&ui);
     ui.global::<Theme>()
         .set_reduced_motion(detect_windows_reduced_motion());
     ui.set_is_admin(is_process_elevated());
@@ -1438,6 +1461,19 @@ fn main() {
         env!("CARGO_PKG_VERSION")
     )));
     ui.set_github_repo_url(SharedString::from(GITHUB_REPO_URL));
+
+    if let Some(update) = handoff {
+        // No guard writes, worker jobs or network endpoint before the parent
+        // has accepted a working window and (when requested) tray icon.
+        if ((controller.config.guard_tray || update.has_sign_in())
+            && controller.start_tray(&ui).is_err())
+            || ui.show().is_err()
+            || update.ready().is_err()
+        {
+            return;
+        }
+        // Keep the existing preferences untouched and leave MCP paused for this session.
+    }
 
     let mcp_notices: Arc<Mutex<VecDeque<McpMutationNotice>>> =
         Arc::new(Mutex::new(VecDeque::new()));
@@ -1610,6 +1646,9 @@ fn main() {
                         }
                         ui.set_cleanup_armed(false);
                         c.desk.armed.clear();
+                        if c.report.entries != report.entries || info.rules_changed(&c.guard.book) {
+                            c.desk.unselect();
+                        }
                         c.guard_info(&ui, info);
                         c.report = report;
                         c.snapshots_cache = list;
@@ -1654,6 +1693,7 @@ fn main() {
                         Err(err) => {
                             if let Some(report) = fallback_report {
                                 ui.set_cleanup_armed(false);
+                                c.desk.unselect();
                                 c.report = report;
                             }
                             c.sync_ui(&ui);
@@ -1666,6 +1706,7 @@ fn main() {
                         report,
                     } => {
                         ui.set_cleanup_armed(false);
+                        c.desk.unselect();
                         c.report = report;
                         c.snapshots_cache = snapshots;
                         match result {
@@ -1697,7 +1738,7 @@ fn main() {
     }
 
     ctrl.borrow_mut().refresh_tx = Some(worker_tx.clone());
-    manage::bind(&ctrl, &ui);
+    let _inbox_timer = manage::bind(&ctrl, &ui);
     let start_hidden = guard_ui::bind(&ctrl, &ui);
     ctrl.borrow_mut().rescan();
 
@@ -1738,8 +1779,7 @@ fn main() {
         ui.on_search_changed(move |text| {
             let mut c = ctrl.borrow_mut();
             c.query = text.to_string();
-            c.desk.selected.clear();
-            c.desk.armed.clear();
+            c.desk.unselect();
             if let Some(ui) = ui_weak.upgrade() {
                 c.sync_ui(&ui);
             }
@@ -1777,7 +1817,7 @@ fn main() {
         let ui_weak = ui.as_weak();
         ui.on_grid_columns_changed(move |cols| {
             let mut c = ctrl.borrow_mut();
-            c.grid_cols = cols.clamp(2, 3) as usize;
+            c.grid_cols = cols.clamp(1, 3) as usize;
             if let Some(ui) = ui_weak.upgrade() {
                 c.sync_ui(&ui);
             }
@@ -2218,6 +2258,7 @@ fn main() {
         ui.on_lang_pref_changed(move |idx| {
             let mut c = ctrl.borrow_mut();
             c.config.language = LanguagePreference::from_index(idx);
+            c.desk.unselect();
             c.zh = match c.config.language {
                 LanguagePreference::Auto => detect_windows_prefers_chinese(),
                 LanguagePreference::ZhCn => true,
@@ -2468,6 +2509,7 @@ fn main() {
         let ui_weak = ui.as_weak();
         ui.on_toggle_language_clicked(move || {
             let mut c = ctrl.borrow_mut();
+            c.desk.unselect();
             c.zh = !c.zh;
             c.config.language = if c.zh {
                 LanguagePreference::ZhCn

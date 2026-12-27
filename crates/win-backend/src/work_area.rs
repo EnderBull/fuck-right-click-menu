@@ -58,6 +58,39 @@ pub fn at(_: i32, _: i32) -> Option<WorkArea> {
     None
 }
 
+/// Sample only during an existing middle-scroll gesture outside the client area.
+/// Return the unclamped physical Y relative to this UI thread's foreground window.
+#[cfg(windows)]
+pub fn middle_scroll_pointer() -> Option<(i32, bool)> {
+    use windows_sys::Win32::{
+        Foundation::POINT,
+        Graphics::Gdi::ScreenToClient,
+        UI::{
+            Input::KeyboardAndMouse::{GetActiveWindow, GetAsyncKeyState, VK_MBUTTON},
+            WindowsAndMessaging::{GetCursorPos, GetForegroundWindow},
+        },
+    };
+    let mut pt = POINT { x: 0, y: 0 };
+    // SAFETY: HWNDs are borrowed, the POINT is live throughout both synchronous
+    // calls. Inspect only the current middle button state, never past input.
+    unsafe {
+        let window = GetActiveWindow();
+        if window.is_null()
+            || window != GetForegroundWindow()
+            || GetCursorPos(&mut pt) == 0
+            || ScreenToClient(window, &mut pt) == 0
+        {
+            return None;
+        }
+        Some((pt.y, GetAsyncKeyState(i32::from(VK_MBUTTON)) < 0))
+    }
+}
+
+#[cfg(not(windows))]
+pub fn middle_scroll_pointer() -> Option<(i32, bool)> {
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

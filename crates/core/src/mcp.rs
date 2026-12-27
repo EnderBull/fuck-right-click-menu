@@ -72,7 +72,7 @@ mod manage;
 mod session;
 use crate::mutation::batch::Tickets;
 pub use manage::Access;
-pub use session::HttpSession;
+pub use session::{HttpSession, Proposal};
 pub fn dispatch<R: RegistryStore, E: SystemEnvView, S: SnapshotStore, T: SendToStore>(
     raw: &Value,
     reg: &mut R,
@@ -82,7 +82,7 @@ pub fn dispatch<R: RegistryStore, E: SystemEnvView, S: SnapshotStore, T: SendToS
     scripts_dir: Option<&Path>,
     access: Access,
 ) -> McpDispatchOutput {
-    static TICKETS: std::sync::LazyLock<[Tickets; 3]> = std::sync::LazyLock::new(Default::default);
+    static TICKETS: std::sync::LazyLock<[Tickets; 4]> = std::sync::LazyLock::new(Default::default);
     dispatch_in(
         raw,
         reg,
@@ -456,10 +456,19 @@ where
         | "diagnose_menu"
         | "get_guard_health"
         | "get_guard_events"
+        | "resolve_menu_labels"
+        | "explain_menu_visibility"
+        | "get_cleanup_suggestions"
+        | "get_app_guard_stats"
+        | "find_guard_replacements"
+        | "preview_guard_migration"
+        | "get_upgrade_readiness"
+        | "apply_guard_migration"
         | "get_menu_dependencies" => match manage::run(name, args, reg, env, snapshots, tickets) {
             Ok((p, restart)) => (
                 tool_ok_json(&p),
-                (name == "apply_batch_operation").then(|| name.into()),
+                matches!(name, "apply_batch_operation" | "apply_guard_migration")
+                    .then(|| name.into()),
                 restart,
             ),
             Err(e) => (tool_err(&e), None, false),
@@ -1249,7 +1258,7 @@ mod tests {
             .as_array()
             .cloned()
             .unwrap();
-        assert_eq!(list.len(), 30);
+        assert_eq!(list.len(), 38);
 
         // 3. Create custom menu via MCP
         let create = dispatch(

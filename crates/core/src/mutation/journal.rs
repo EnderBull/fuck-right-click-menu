@@ -297,6 +297,24 @@ impl<R: RegistryStore, S: SnapshotStore> MutationEngine<'_, R, S> {
                 return Err(conflict());
             }
             if let Some(mut b) = book {
+                // A rule-only transfer has no registry operations to compare above.
+                // Recheck actual reversible flags before granting the new binding.
+                if r.operations.is_empty() {
+                    for rule in b
+                        .rules
+                        .iter()
+                        .filter(|x| r.entry_ids.contains(&x.id) && !old.rules.contains(x))
+                    {
+                        let e = report
+                            .entries
+                            .iter()
+                            .find(|e| e.id == rule.id)
+                            .ok_or_else(conflict)?;
+                        if rule.marks.is_none() || batch::Marks::read(self.reg, e)? != rule.marks {
+                            return Err(conflict());
+                        }
+                    }
+                }
                 b.record_undo(id.clone(), &old);
                 self.snapshots.save_guards(&b)?;
             }

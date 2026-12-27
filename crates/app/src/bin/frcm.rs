@@ -10,6 +10,42 @@ use frcm_win_backend::{
 use std::io::{BufRead, Write};
 use std::path::PathBuf;
 
+fn stdio_access(flag: Option<&str>) -> Access {
+    match flag {
+        Some("--standard") => Access::Standard,
+        Some("--advanced") => Access::Advanced,
+        _ => Access::ReadOnly,
+    }
+}
+
+fn cli_writes(command: &str, access: Access) -> bool {
+    matches!(
+        command,
+        "disable" | "enable" | "delete" | "clean-dead" | "win11-style" | "rollback"
+    ) || (command == "mcp" && access != Access::ReadOnly)
+}
+
+#[test]
+fn only_read_only_stdio_may_skip_the_protected_update_check() {
+    for flag in [None, Some("--readonly"), Some("--unknown")] {
+        assert_eq!(stdio_access(flag), Access::ReadOnly);
+        assert!(!cli_writes("mcp", stdio_access(flag)));
+    }
+    for flag in ["--standard", "--advanced"] {
+        assert!(cli_writes("mcp", stdio_access(Some(flag))));
+    }
+    for cmd in [
+        "disable",
+        "enable",
+        "delete",
+        "clean-dead",
+        "win11-style",
+        "rollback",
+    ] {
+        assert!(cli_writes(cmd, Access::ReadOnly));
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.first().map(String::as_str) == Some("--internal-menu-sample") {
@@ -25,12 +61,12 @@ fn main() {
         return;
     }
 
-    let _lease = if matches!(
-        args[0].as_str(),
-        "disable" | "enable" | "delete" | "clean-dead" | "win11-style" | "rollback" | "mcp"
-    ) {
+    // The recovery vault intentionally denies ordinary users. Read-only
+    // stdio must be able to query menus without opening that directory.
+    let access = stdio_access(args.get(1).map(String::as_str));
+    let _lease = if cli_writes(&args[0], access) {
         Some(frcm_win_backend::writer_lease().unwrap_or_else(|_| {
-            eprintln!("Writer busy. Use GUI HTTP endpoint.");
+            eprintln!("Writer unavailable. Check the active app and any pending update.");
             std::process::exit(1)
         }))
     } else {
@@ -67,11 +103,7 @@ fn main() {
             }
         }
         "internal-probe" => run_probe_titles(),
-        "mcp" => run_mcp_stdio(match args.get(1).map(String::as_str) {
-            Some("--standard") => Access::Standard,
-            Some("--advanced") => Access::Advanced,
-            _ => Access::ReadOnly,
-        }),
+        "mcp" => run_mcp_stdio(access),
         "help" | "-h" | "--help" => print_usage(),
         other => {
             eprintln!("未知子命令: {other}");
@@ -606,14 +638,12 @@ fn print_usage() {
     );
 }
 
+// Exercise the actual GUI models and handlers from the non-elevated CLI test binary.
+// The desktop entry point, registry worker and sign-in hooks are never started.
 #[cfg(test)]
 #[allow(dead_code)]
-#[path = "../mcp_http.rs"]
-mod http_tests;
-#[cfg(test)]
-#[allow(dead_code)]
-#[path = "../ui_state.rs"]
-mod ui_tests;
+#[path = "../main.rs"]
+mod desktop;
 
 #[test]
 fn loopback_status_rotation_and_shutdown() {
@@ -630,7 +660,7 @@ fn loopback_status_rotation_and_shutdown() {
         .port();
     let old = "a".repeat(64);
     let new = "b".repeat(64);
-    let mut server = http_tests::McpHttpServer::start(
+    let mut server = desktop::mcp_http::McpHttpServer::start(
         port,
         old.clone(),
         Access::ReadOnly,

@@ -34,6 +34,10 @@ const ALERT: u32 = WM_APP + 53;
 const OPEN: u32 = WM_APP + 54;
 const POPUP: u32 = WM_APP + 55;
 const RECREATE: u32 = WM_APP + 56;
+// Never whitelist these via ChangeWindowMessageFilterEx. They can only
+// request a normal UI shutdown, not launch code or select an update.
+const UPDATE_REQUEST: u32 = WM_APP + 57;
+const UPDATE_EXIT: u32 = WM_APP + 58;
 const ICON_ID: u32 = 1;
 const NIN_KEYSELECT: u32 = NIN_SELECT | 1;
 
@@ -65,6 +69,9 @@ unsafe extern "system" fn tray_proc(
     let action = match msg {
         ICON => tray_action(wp, lp),
         WM_CLOSE => Some(OPEN),
+        UPDATE_REQUEST if wp == 0 && lp == 0 => {
+            return PostMessageW(hwnd, UPDATE_EXIT, 0, 0) as LRESULT
+        }
         m if m == created as u32 => Some(RECREATE),
         _ => return DefSubclassProc(hwnd, msg, wp, lp),
     };
@@ -153,31 +160,60 @@ unsafe fn register_icon(data: &mut NOTIFYICONDATAW, recreate: bool) -> io::Resul
 /// Reuse the old, pointer-free "open" message, only for our own image or the
 /// current account's installed guard. No profile, task or preference changes.
 pub fn reopen_existing() {
+    let _ = signal_existing(None);
+}
+
+pub(crate) fn request_update_exit(main: &std::path::Path) -> Option<bool> {
+    signal_existing(Some(main))
+}
+fn signal_existing(update: Option<&std::path::Path>) -> Option<bool> {
     use std::{ffi::OsString, os::windows::ffi::OsStringExt, path::PathBuf};
     // SAFETY: fixed identifiers, bounded UTF-16 output and no foreign pointers.
     unsafe {
         let tray = FindWindowW(w!("STATIC"), w!("FRCM.MenuGuard"));
         let mut pid = 0;
         if tray.is_null() || GetWindowThreadProcessId(tray, &mut pid) == 0 {
-            return;
+            return None;
         }
         let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
         if process.is_null() {
-            return;
+            return None;
         }
         let mut buffer = vec![0u16; 32768];
         let mut len = buffer.len() as u32;
         let ok = QueryFullProcessImageNameW(process, 0, buffer.as_mut_ptr(), &mut len);
         CloseHandle(process);
         if ok == 0 {
-            return;
+            return None;
         }
         let path = PathBuf::from(OsString::from_wide(&buffer[..len as usize]));
+        if let Some(main) = update {
+            if path != main
+                && !crate::login::is_guard_image(&path)
+                && !crate::login::update::is_runtime(main, &path)
+            {
+                return None;
+            }
+            let mut reply = 0;
+            return Some(
+                SendMessageTimeoutW(
+                    tray,
+                    UPDATE_REQUEST,
+                    0,
+                    0,
+                    SMTO_ABORTIFHUNG | SMTO_BLOCK,
+                    1500,
+                    &mut reply,
+                ) != 0
+                    && reply == 1,
+            );
+        }
         if std::env::current_exe().is_ok_and(|exe| exe == path)
             || crate::login::is_guard_image(&path)
         {
             PostMessageW(tray, ICON, ICON_ID as usize, WM_LBUTTONUP as isize);
         }
+        None
     }
 }
 
@@ -428,6 +464,7 @@ fn run(
                 }
                 match msg.message {
                     STOP | WM_QUIT => return Ok(()),
+                    UPDATE_EXIT => send(Signal::Exit),
                     OPEN => {
                         SetForegroundWindow(hwnd);
                         send(Signal::Open);

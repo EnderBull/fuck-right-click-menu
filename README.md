@@ -18,7 +18,19 @@
 
 **[下载 v0.3.0 Windows x64 绿色版](https://github.com/EnderBull/fuck-right-click-menu/releases/download/v0.3.0/FuckRightClickMenu-v0.3.0-win64-portable.zip)** · [更新说明](https://github.com/EnderBull/fuck-right-click-menu/releases/tag/v0.3.0)
 
-**从旧版升级**　如果已开启「登录后启动」，请先在旧版关闭它，等规则写回原目录，再退出托盘。完整备份 `data` 目录，保留原数据并在原位置替换程序，打开新版核对规则后按需重新启用托盘和登录启动。
+**升级到已发布的 v0.3.0**　如果已开启「登录后启动」，请先在旧版关闭它，等规则写回原目录，再退出托盘。完整备份 `data` 目录，保留原数据并在原位置替换程序，打开新版核对规则后按需重新启用托盘和登录启动。
+
+### v0.4.0 开发版 · 智能整理
+
+上方链接仍为已发布的 v0.3.0。以下功能在开发分支提供。
+
+- **从右键菜单反查**。在「菜单诊断」点击「粘贴菜单文字」，或在「智能整理 → 更多工具」中匹配多行名称，核对同名入口、共用开关和只读项。分别保留经典菜单、Arke 文件夹、Arke 全部的前后两次采样。经典菜单没出现只说明本次未见，缓存记录也无法证明仍可点击。Win11 现代菜单显示状态保持未知。
+- **按使用习惯整理**。轻度、日常、开发者、极简四种方案均默认不选。同名建议折叠为一组并汇总适用范围，展开可见具体入口及共用关系。独立开关按可选目标去重，预览仍核对完整影响范围。
+- **浏览长列表**。侧栏带图标，顶栏与主面板用底色区分。按住或轻点鼠标中键，把指针移到起点上方或下方即可持续滚动，偏移越远加速越明显，回到起点暂停。移出窗口后仍会滚动原列表。按住移动后松开即停，轻点模式再点一次或按 Esc 退出。切换到其他应用会停止。
+- **原地展开软件**。多个软件可同时展开，常规窗口每行三张卡片。Shift 连选与反选只作用于已展开的可选入口。收起保留勾选，可用「展开已选」检查。搜索支持 `网盘 -同步`，更换关键词会清空选择。紧凑工具栏提供图标和悬停说明。数据管理支持快照置顶和只读归档预览。
+- **规则维护**。按软件查看 7 天或 30 天守护事件。失配后先核对旧、新命令和影响范围，必要时单独禁用新入口，再逐条预览迁移。按单项、软件或全部导出规则。将待导入文件复制至备份目录并命名为 `guard-import.frcm`，点击「预览导入」。仅对符合条件的已禁用项生效，保留现有规则。规则文件含名称和标识，请按隐私数据保管。
+- **原目录覆盖升级**。已使用独立运行副本时，保持托盘和守护开启，保留 `data`，将可信绿色包解压覆盖原目录，再双击 `FuckRightClickMenu.exe` 确认。仅解压不会切换版本。程序自动交接托盘、同步已注册的登录守护，失败时按备份回退。首次从 v0.2.0、v0.3.0 或早期体验版过渡，请先按[升级步骤与中断恢复](docs/阶段9-使用说明.md#安全升级)单独解压。
+- **MCP 仅建议权限**。开启本机 HTTP 服务前选择「仅建议」。客户端可调用 `submit_cleanup_proposal` 递交一份 1–64 项的清单，在「智能整理 → AI 建议」由用户逐项选择、预览并确认禁用。5 分钟过期，停服或更换令牌后失效。HTTP 只读、仅建议、标准、高级各有 22、23、30、40 个工具。stdio 只读、标准、高级各有 22、28、38 个工具。默认只读，提权时轮换令牌。详见[操作说明和权限边界](docs/阶段9-使用说明.md)。
 
 ### v0.3.0 更新亮点
 
@@ -28,7 +40,7 @@
 - **守护**。关注软件只提醒新入口。点击自动规则可临时放行 5、30、60 分钟或本次会话。程序运行时到期复查，退出期间到期则下次启动补查。会话放行在正常退出或异常退出后的下一次启动收回。身份发生变化仅提醒。最近 1,000 条事件可按 7 天或 30 天统计。
 - **恢复与诊断**。快捷撤销跳过守护关联记录。手动回滚可能改变保护规则，请仔细确认。含规则的批处理可在最近 12 个规则批次内连同规则撤销，原规则已变时拒绝覆盖。系统配置、这次经典菜单实测和 Arke 旧记录分开查看，现代菜单可见性仍标为未知。
 
-**升级前先备份整个数据目录**。启用登录守护的用户先按上方升级步骤将规则写回原目录，再备份。新版检测到旧登录副本会保护规则文件，需手动关闭并重新开启登录启动。新版数据含额外字段，降级请使用升级前的数据副本。
+**使用 v0.3.0 旧流程时请先备份整个数据目录**。启用登录守护的用户先按上方升级步骤将规则写回原目录，再备份。新版检测到旧登录副本会保护规则文件，需手动关闭并重新开启登录启动。新版数据含额外字段，降级请使用升级前的数据副本。
 
 **MCP 权限变化**。每次启动默认只读。停止服务后可选择本次运行的权限。标准允许开关、规则和批量应用，高级还允许自定义命令、删除、模板、回滚和其他高影响操作，后者要求 `confirm=true`。命令行使用 `frcm mcp`、`frcm mcp --standard` 或 `frcm mcp --advanced`。请仅向可信客户端授权。单项开关影响多个入口或启用时会解除守护，也需显式确认。使用 `get_guard_health` 只读检查，`check_guard_rules` 会执行现有自动规则。分页需回传上一页的 `revision` 和 `next_offset`（作为 `offset`）。批量应用需回传原动作、ID 集合、预览令牌和确认值。
 
@@ -53,7 +65,7 @@
 **登录启动与授权**。手动打开便携版仍需确认 Windows 管理员授权（UAC）。在该管理员窗口内开启托盘和登录启动，程序会注册当前账户的可见计划任务，并将守护副本与规则写入 `Program Files` 下的受保护目录。正常登录后由 Windows 任务计划程序启动到托盘，无需再次确认。只支持当前登录的管理员账户，不保存密码，不更改系统 UAC 设置。组织策略可能限制任务注册或运行。
 
 - 仅在可信的本地固定磁盘目录开启。任务与专用目录使用 `FuckRightClickMenu.Guard-<账户 SID>`，SID 是 Windows 账户的唯一标识。程序仍使用原数据目录保存配置和菜单快照。登录启动的会话会暂停 MCP 自动监听，需使用时从界面手动开启。
-- **更新、移动或删除便携版前**，先关闭登录启动，等当前实例完全退出。任务立即移除，规则写回原数据目录的 `backups/guard-v1.dat`。运行中的守护副本由一次性 PowerShell 清理进程在退出后移除。重新打开便携版可以再次开启。旧开发版用户若看到旧登录项提示，先关闭再开启以完成迁移。
+- **移动或删除便携版前**，先关闭登录启动，等当前实例完全退出。任务立即移除，规则写回原数据目录的 `backups/guard-v1.dat`。运行中的守护副本由一次性 PowerShell 清理进程在退出后移除。重新打开便携版可以再次开启。旧开发版用户若看到旧登录项提示，先关闭再开启以完成迁移。
 - 若 v0.2.0-dev.2 登录守护的托盘没有响应，先将新版解压到单独目录，双击新版唤起旧窗口。必要时从任务栏切回旧窗口。在旧窗口关闭「登录后启动」，再关闭「托盘守护」并退出。保留原便携目录的 `data`，用新版替换原 EXE 后再打开并重新开启这两个选项。
 - 守护记录由 Windows 当前账户保护，可能包含本机路径，不随预设导出。开启期间以专用目录中的规则为准。不要把配置或快照放在不可信的共享目录。
 
@@ -80,9 +92,9 @@
   - 可将禁用项、Win11 风格、已装模板与自定义项导出为 JSON 方案，防复活规则单独保存在本机。导入时先展示逐项**差异预览**，确认后保存批量快照再应用，失败会尝试恢复并报告结果。
 - **内置 MCP 协议（AI Agent 协同）**：
   - 在「设置与关于 → MCP 协议」中可一键启停仅监听本机回环（`127.0.0.1:27182/mcp`）的 **Streamable HTTP MCP Server**（默认关闭），同时配套 CLI `frcm mcp` 提供标准 `stdio` 模式。
-  - 默认只读。按授权级别，HTTP 最多提供 31 项工具，stdio 最多提供 30 项工具。注册表和发送到修改仍走快照。只有图形界面可以设置登录启动。
+  - 默认只读。开发版 HTTP 最多提供 40 项工具，stdio 最多提供 38 项工具。注册表和发送到修改仍走快照。只有图形界面可以设置登录启动。
 - **纯净绿色便携 & 无边框 Fluent 美学**：
-  - 纯原生单文件 `.exe`，不依赖 WebView2，默认不驻留、不自启。运行数据默认保存在同目录 `data/` 下，不可写时使用本地应用数据目录。
+  - 纯原生单文件 `.exe`，不依赖 WebView2，默认不驻留、不自启。运行数据默认保存在同目录 `data/` 下，不可写时使用本地应用数据目录。v0.4.0 开发版在本地固定盘启动标准绿色版时，会在 Program Files 下当前账户的受保护更新目录留存运行副本。每个原目录最多轮换两份，升级备份另计。
   - Windows 11 无边框原生圆角窗口、深浅色自动跟随系统、顶部居中全局搜索、单行筛选与 4 档排序下拉菜单、三档显示密度一键切换（**2–3 列角落开关小卡片 / 舒展单列卡片 / 高密度紧凑列表**）、后台扫描与过渡动画（尊重系统「减弱动态效果」），内置简体中文 / English 双语即时切换。
   - 系统来源标签和详情中的内置保护说明随界面语言切换。英文界面可搜索 `Windows System` 或原始标签 `Windows 系统`。软件名称和自定义菜单名保留原文。
 
@@ -90,7 +102,7 @@
 
 1. 下载 [FuckRightClickMenu-v0.3.0-win64-portable.zip](https://github.com/EnderBull/fuck-right-click-menu/releases/download/v0.3.0/FuckRightClickMenu-v0.3.0-win64-portable.zip)。绿色版无需安装，包内提供图形界面程序，不含独立命令行工具。
 2. 完整解压到仅可信用户可写的文件夹，双击 `FuckRightClickMenu.exe`，按 Windows 提示确认管理员权限。
-3. 配置、快照和模板脚本优先放在程序旁的 data 目录，不可写时回退到 %LOCALAPPDATA%\FuckRightClickMenu。程序通过 %LOCALAPPDATA% 下的写锁文件避免多个实例同时写入。GUI 运行时请通过 HTTP 使用 MCP，独立 stdio 服务和 CLI 写命令需先关闭 GUI。
+3. 配置、快照和模板脚本优先放在程序旁的 data 目录，不可写时回退到 %LOCALAPPDATA%\FuckRightClickMenu。程序通过 %LOCALAPPDATA% 下的写锁文件避免多个实例同时写入。GUI 运行时建议通过 HTTP 使用 MCP。开发版允许只读 stdio 查询，标准或高级 stdio 和 CLI 写命令需先退出 GUI。
 
 ### 安全与恢复
 
@@ -147,7 +159,17 @@ cargo clippy --workspace --all-targets -- -D warnings
 
 **[Download v0.3.0 for Windows x64](https://github.com/EnderBull/fuck-right-click-menu/releases/download/v0.3.0/FuckRightClickMenu-v0.3.0-win64-portable.zip)** · [Release notes](https://github.com/EnderBull/fuck-right-click-menu/releases/tag/v0.3.0)
 
-**Upgrading an existing installation**  If sign-in startup is on, turn it off in the old version and wait for rules to be copied back. Exit the tray app. Back up the entire `data` folder, keep it in place and replace the executable. Check your rules before re-enabling the tray and sign-in options.
+**Upgrading to the published v0.3.0 release**  If sign-in startup is on, turn it off in the old version and wait for rules to be copied back. Exit the tray app. Back up the entire `data` folder, keep it in place and replace the executable. Check your rules before re-enabling the tray and sign-in options.
+
+### v0.4.0 development branch
+
+The download above still points to v0.3.0.
+
+- **Clean up** offers Light, Daily, Developer and Minimal profiles with no preselection. Paste up to 64 captions to locate ambiguous or shared actions. Compare two samples from the same source. Cached Arke captions and a single classic sample cannot establish modern menu visibility.
+- **Guard maintenance** includes 7/30-day event counts, manual review of replacement registrations, and export by rule, app or all. Place a rule archive at `backups/guard-import.frcm`, then preview. Only matching, already disabled entries qualify. Keep exported IDs and names private.
+- **In-place updates** with the independent runtime. Keep the tray and sign-in settings enabled. Preserve `data`, extract the trusted ZIP over the original folder, open `FuckRightClickMenu.exe` and confirm. Extraction alone never runs an update. The app hands over the tray, updates the protected sign-in copy if present, and rolls back on failure. MCP stays paused during the new session. Two protected runtime slots per original folder are kept under Program Files, separate from rollback backups.
+- **First transition** from v0.2.0, v0.3.0 or an earlier build without the independent runtime. With sign-in enabled, run the new build from another folder. Otherwise place the new executable next to the old one as `FuckRightClickMenu-update.exe` and run it. Only older trays without handoff support need **Exit** followed by **Retry**. Keep all guard preferences enabled.
+- **HTTP Suggest** adds `submit_cleanup_proposal` to read-only tools. One list of 1–64 IDs expires after five minutes or a session change. Local review, individual selection, preview and confirmation are required. HTTP exposes 22/23/30/40 tools in Read only/Suggest/Standard/Advanced. Stdio exposes 22/28/38 in Read only/Standard/Advanced.
 
 ### What's new in v0.3.0
 
@@ -177,7 +199,7 @@ Automatic attempts require a matching identity, a fresh backup and a five-minute
 
 **Sign-in startup** is optional. Approve the normal UAC prompt when opening the portable GUI as the signed-in administrator. Enabling startup registers a visible, account-specific scheduled task. Windows normally launches the elevated tray copy without a new prompt at sign-in. No passwords are stored. System policy can prevent this. The task and its protected folder under Program Files use the name `FuckRightClickMenu.Guard-<account SID>`. Active rules live in this folder. Use a trusted fixed drive. Settings and snapshots stay in the original data directory. The scheduled session pauses automatic MCP listening. Enable it manually when needed.
 
-**Before updating, moving or removing the app**, turn off sign-in startup and exit completely. This removes the task and copies rules back. When the installed copy is in use, a one-time PowerShell cleanup process removes it after exit. To migrate a previous development build's login entry, switch it off first, then re-enable it from the portable app.
+**Before moving or removing the app**, turn off sign-in startup and exit completely. This removes the task and copies rules back. When the installed copy is in use, a one-time PowerShell cleanup process removes it after exit. To migrate a previous development build's login entry, switch it off first, then re-enable it from the portable app.
 
 If the v0.2.0-dev.2 sign-in guard's tray icon is unresponsive, extract the new build separately and run it to reopen the existing window. Select it on the taskbar if necessary. Turn off sign-in startup, then turn off the tray and close the window. Keep the original portable `data` folder. Replace the old portable EXE, launch the updated app there and re-enable both options.
 
@@ -205,7 +227,7 @@ The account-protected `backups/guard-v1.dat` may include local paths. Keep it pr
   - Open Terminal Here uses your default Windows Terminal profile. Paths containing either square bracket open Windows PowerShell inside Terminal to preserve the literal directory. Without Windows Terminal, the template starts Windows PowerShell directly. The helper waits up to 2.5 seconds for the wt.exe handoff. A timeout neither launches a second shell nor terminates the first.
   - Export disabled items, templates, custom menus and the Windows 11 menu style to JSON. Guard rules stay local. Preview changes before importing. The app saves a batch snapshot and attempts recovery on failure.
 - **Built-in MCP Server (AI Agent Ready)**:
-  - Opt-in loopback-only (`127.0.0.1:27182/mcp`) **Streamable HTTP MCP Server** inside Settings, plus `frcm mcp` over `stdio`. Both transports default to read-only. Advanced access exposes 31 HTTP tools or 30 stdio tools. Sign-in startup is controlled in the GUI.
+  - Opt-in loopback-only (`127.0.0.1:27182/mcp`) **Streamable HTTP MCP Server** inside Settings, plus `frcm mcp` over `stdio`. Both transports default to read-only. The development build exposes 40 HTTP tools or 38 stdio tools at Advanced access. Sign-in startup is controlled in the GUI.
 - **Single-File Portable & Frameless Fluent UI**:
   - Pure native Rust + Slint executable with zero WebView2 runtime or background service; portable data defaults to `./data/`.
   - Frameless Win11 rounded window, automatic light/dark sync, centered search, single-row filter + sort dropdown, three density views (**2–3 col Grid Cards / Spacious Cards / Compact Table**), smooth animations (respecting Windows reduced-motion), and instant Simplified Chinese / English switching.
@@ -217,7 +239,7 @@ Download [FuckRightClickMenu-v0.3.0-win64-portable.zip](https://github.com/Ender
 
 ### Safety and recovery
 
-Keep the executable and data in a trusted folder. If it is unwritable, data falls back to %LOCALAPPDATA%\FuckRightClickMenu. A local profile lock serializes writers. Use HTTP while the GUI is running and close it before using stdio or CLI write commands. Protect the plaintext token, backups and scripts. Review preset commands before applying them.
+Keep the executable and data in a trusted folder. If it is unwritable, data falls back to %LOCALAPPDATA%\FuckRightClickMenu. A local profile lock serializes writers. Use HTTP while the GUI is running. The development build also allows read-only stdio queries. Exit the GUI before using writable stdio sessions or CLI write commands. Protect the plaintext token, backups and scripts. Review preset commands before applying them.
 
 Windows checks JSON snapshot integrity with the current account's DPAPI. Legacy or unverifiable backups remain on disk for manual review. Automatic undo checks target state first. A .reg file covers registry data only and cannot check conflicts. Empty Folder permanently removes files outside the scope of menu backups. Finish transfers before restarting Explorer. Elevated mode uses static COM metadata only. Distribute the license, notices and matching complete source with builds.
 

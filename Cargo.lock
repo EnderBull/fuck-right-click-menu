@@ -1133,7 +1133,7 @@ dependencies = [
 
 [[package]]
 name = "frcm-app"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "frcm-core",
  "frcm-win-backend",
@@ -1145,7 +1145,7 @@ dependencies = [
 
 [[package]]
 name = "frcm-core"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -1155,7 +1155,7 @@ dependencies = [
 
 [[package]]
 name = "frcm-win-backend"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "frcm-core",
  "serde",
@@ -3740,6 +3740,7 @@ dependencies = [
  "const-field-offset",
  "i-slint-backend-linuxkms",
  "i-slint-backend-selector",
+ "i-slint-backend-winit",
  "i-slint-common",
  "i-slint-core",
  "i-slint-core-macros",

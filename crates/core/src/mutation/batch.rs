@@ -529,7 +529,7 @@ static LOCAL: LazyLock<Tickets> = LazyLock::new(Tickets::default);
 #[derive(Default)]
 pub(crate) struct Tickets(Mutex<Map<String, (Instant, String)>>);
 impl Tickets {
-    fn issue(&self, digest: String) -> Result<String> {
+    pub(crate) fn issue(&self, digest: String) -> Result<String> {
         let mut bytes = [0u8; 32];
         #[cfg(windows)]
         {
@@ -571,7 +571,7 @@ impl Tickets {
         tokens.insert(token.clone(), (Instant::now(), digest));
         Ok(token)
     }
-    fn consume(&self, token: &str, digest: &str) -> Result<bool> {
+    pub(crate) fn consume(&self, token: &str, digest: &str) -> Result<bool> {
         let mut tokens = self.0.lock().map_err(|_| unsafe_target())?;
         if tokens
             .get(token)

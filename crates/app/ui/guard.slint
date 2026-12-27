@@ -58,7 +58,7 @@ export component GuardPanel inherits VerticalLayout {
             VerticalLayout {
                 horizontal-stretch: 1; spacing: 3px;
                 Heading { text: I18n.zh ? "登录后启动" : "Start at sign-in"; font-size: 13px; }
-                Note { text: I18n.zh ? "通过当前账户的计划任务启动管理员守护，登录时无需再次确认 UAC。开启后会在 Program Files 保存受保护副本。移动或升级前请先关闭。" : "A scheduled task starts an administrator copy from Program Files at sign-in without another UAC prompt. Turn it off before moving or updating."; }
+                Note { text: I18n.zh ? "通过当前账户的计划任务启动管理员守护，登录时无需再次确认 UAC。开启后会在 Program Files 保存受保护副本。兼容升级可保留开关，移动前请关闭。" : "A scheduled task starts an administrator copy from Program Files at sign-in without another UAC prompt. Keep it on for compatible updates. Turn it off before moving."; }
             }
             ToggleSwitch { checked: root.login; disabled: root.busy || (!root.tray && !root.login); toggled => { root.request("login",""); } }
         }

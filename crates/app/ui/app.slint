@@ -1,10 +1,11 @@
+import { CommandButton, CommandIcon } from "command.slint";
 import { ListView } from "std-widgets.slint";
 import { Theme } from "theme.slint";
 import { I18n } from "i18n.slint";
 import { ToggleSwitch, CloseIconButton, WindowCaptionButton, NavItem, FilterPill, ActionButton, DensitySwitcher, SortDropdownButton, SortDropdownMenu } from "components.slint";
 
 import { GuardPanel, GuardRow } from "guard.slint";
-import { ManagePanel, DeskRow, DeskButton } from "manage.slint";
+import { ManagePanel, DeskRow, DeskButton, DeskMeta } from "manage.slint";
 export { Theme, I18n, GuardRow, DeskRow, DeskButton }
 
 export struct MenuItemData {
@@ -505,11 +506,16 @@ export component AppWindow inherits Window {
     in-out property <bool> cache-view;
     callback guard-action(string,string);
     callback desk-action(string,string);
+    in property <DeskMeta> desk-meta;
     in property <[DeskRow]> desk-rows;
     in property <[DeskButton]> desk-actions;
     in property <[DeskButton]> desk-more;
     in property <string> desk-heading;
     in property <string> desk-summary;
+    in property <string> desk-compare;
+    in property <bool> desk-labels;
+    in property <bool> ai-pending;
+    in-out property <string> desk-paste;
     in property <bool> desk-editing;
     in-out property <string> desk-note;
     in-out property <int> mcp-access;
@@ -599,11 +605,11 @@ export component AppWindow inherits Window {
     in-out property <string> mcp-endpoint-url: "http://127.0.0.1:27182/mcp";
     in-out property <string> mcp-config-snippet: "";
     in-out property <string> mcp-status-error: "";
-    in-out property <string> app-version: "v0.3.0";
+    in-out property <string> app-version: "v0.4.0";
     in-out property <string> github-repo-url: "https://github.com/EnderBull/fuck-right-click-menu";
 
     // Responsive grid columns tracker
-    property <int> computed-grid-cols: root.width >= 1080px ? 3 : 2;
+    property <int> computed-grid-cols: root.width >= 1080px ? 3 : root.width >= 800px ? 2 : 1;
     changed computed-grid-cols => {
         root.grid-columns-changed(root.computed-grid-cols);
     }
@@ -619,7 +625,22 @@ export component AppWindow inherits Window {
     callback item-toggled(string);
     callback item-deleted(string);
     in-out property <bool> cleanup-armed: false;
-changed active-nav => {if (active-nav != 0) {cleanup-armed=false;}}
+    // A short fade overlays only the content, keeping hit targets still.
+    private property <bool> entering;
+    private property <float> veil: entering && !Theme.reduced-motion ? 0.32 : 0;
+    animate veil { duration: root.entering ? 0ms : Theme.dur-fast; easing: ease-out; }
+    Timer {
+        running: root.entering;
+        interval: 12ms;
+        triggered => { root.entering = false; }
+    }
+    changed active-nav => {
+        if (active-nav != 0) {cleanup-armed=false;}
+        root.entering = !Theme.reduced-motion;
+    }
+    in property <bool> middle-active;
+    in property <float> middle-x;
+    in property <float> middle-y;
 changed active-filter => {if (active-filter != 3) {cleanup-armed=false;}}
 changed search-query => {if (search-query != "") {cleanup-armed=false;}}
 changed dead-count => {cleanup-armed=false;}
@@ -673,7 +694,8 @@ changed toast-visible => {restart-armed=false;}
     VerticalLayout {
         // Integrated Frameless Title & Header Bar (Native WindowMoveArea drag + double-click maximize)
         Rectangle {
-            height: 50px;
+            height: Theme.title-height;
+            z: 2;
             background: Theme.bg-sidebar;
 
             WindowMoveArea {
@@ -691,6 +713,7 @@ changed toast-visible => {restart-armed=false;}
                 }
 
                 HorizontalLayout {
+                    x: 0px; width: parent.width;
                     padding-left: 14px;
                     padding-right: 0px;
                     spacing: 10px;
@@ -709,7 +732,7 @@ changed toast-visible => {restart-armed=false;}
                             image-fit: contain;
                         }
 
-                        if root.work-width >= 880px : Text {
+                        if root.width >= 930px : Text {
                             text: I18n.app-title;
                             color: Theme.text-primary;
                             font-size: 14px;
@@ -760,9 +783,10 @@ changed toast-visible => {restart-armed=false;}
 
                                 animate border-color { duration: Theme.dur-fast; easing: ease-out; }
 
+                                CommandIcon { name: "search"; ink: Theme.text-muted; x: 8px; y: 8px; }
                                 HorizontalLayout {
-                                    padding-left: 10px;
-                                    padding-right: 10px;
+                                    padding-left: 29px;
+                                    padding-right: root.search-query == "" ? 10px : 30px;
                                     search-field := TextInput {
                                         text <=> root.search-query;
                                         font-size: 12px;
@@ -773,13 +797,22 @@ changed toast-visible => {restart-armed=false;}
                                     }
                                 }
 
+                                if root.search-query != "": Rectangle {
+                                    x: parent.width - 27px; y: 3px; width: 24px; height: 24px;
+                                    border-radius: 5px; background: clear-search.has-hover ? Theme.bg-card-hover : transparent;
+                                    CommandIcon { x: 5px; y: 5px; name: "clear"; ink: Theme.text-secondary; }
+                                    clear-search := TouchArea {
+                                        mouse-cursor: pointer;
+                                        clicked => { root.search-query = ""; root.search-changed(""); }
+                                    }
+                                }
                                 if root.search-query == "" : Text {
-                                    x: 10px;
+                                    x: 29px;
                                     text: I18n.search-placeholder;
                                     color: Theme.text-muted;
                                     font-size: 11.5px;
                                     vertical-alignment: center;
-                                    width: parent.width - 20px;
+                                    width: parent.width - 39px;
                                     height: parent.height;
                                     overflow: elide;
                                 }
@@ -795,44 +828,36 @@ changed toast-visible => {restart-armed=false;}
 
                         VerticalLayout {
                             alignment: center;
-                            ActionButton {
+                            CommandButton {
+                                name: "add";
                                 label: I18n.add-btn;
                                 primary: true;
-                                fit-content: true;
+                                icon-only: root.width < 750px;
                                 clicked => { root.open-create-editor-clicked(); }
                             }
                         }
 
                         VerticalLayout {
                             alignment: center;
-                            ActionButton {
+                            CommandButton {
+                                name: "menu";
                                 label: win11-classic-enabled ? I18n.win11-classic-label : I18n.win11-modern-label;
-                                fit-content: true;
+                                icon-only: root.width < 750px;
                                 clicked => { root.toggle-win11-style(); }
                             }
                         }
 
                         VerticalLayout {
                             alignment: center;
-                            ActionButton {
+                            CommandButton {
+                                name: "reload";
                                 label: I18n.refresh-btn;
-                                fit-content: true;
+                                icon-only: root.width < 750px;
                                 clicked => { root.rescan-clicked(); }
                             }
                         }
 
-                        // Subtle vertical divider separating app actions and window controls
-                        VerticalLayout {
-                            alignment: center;
-                            padding-left: 4px;
-                            padding-right: 2px;
-                            Rectangle {
-                                width: 1px;
-                                height: 18px;
-                                background: Theme.border;
-                            }
-                        }
-
+                        Rectangle { width: 5px; }
                         HorizontalLayout {
                             spacing: 0px;
                             WindowCaptionButton {
@@ -852,11 +877,6 @@ changed toast-visible => {restart-armed=false;}
                 }
             }
 
-            Rectangle {
-                y: parent.height - 1px;
-                height: 1px;
-                background: Theme.border;
-            }
         }
 
         // Body: Left Sidebar + Center Main Content
@@ -881,42 +901,49 @@ changed toast-visible => {restart-armed=false;}
                         VerticalLayout {
                             spacing: 1px;
                             NavItem {
+                                icon-name: "all";
                                 label: I18n.nav-all;
                                 count: count-all;
                                 active: active-nav == 0;
                                 clicked => { active-nav = 0; root.nav-changed(0); }
                             }
                             NavItem {
+                                icon-name: "file";
                                 label: I18n.nav-file;
                                 count: count-file;
                                 active: active-nav == 1;
                                 clicked => { active-nav = 1; root.nav-changed(1); }
                             }
                             NavItem {
+                                icon-name: "folder";
                                 label: I18n.nav-folder;
                                 count: count-folder;
                                 active: active-nav == 2;
                                 clicked => { active-nav = 2; root.nav-changed(2); }
                             }
                             NavItem {
+                                icon-name: "desktop";
                                 label: I18n.nav-desktop;
                                 count: count-desktop;
                                 active: active-nav == 3;
                                 clicked => { active-nav = 3; root.nav-changed(3); }
                             }
                             NavItem {
+                                icon-name: "windows";
                                 label: I18n.nav-win11;
                                 count: count-win11;
                                 active: active-nav == 4;
                                 clicked => { active-nav = 4; root.nav-changed(4); }
                             }
                             NavItem {
+                                icon-name: "add";
                                 label: I18n.nav-new;
                                 count: count-new;
                                 active: active-nav == 5;
                                 clicked => { active-nav = 5; root.nav-changed(5); }
                             }
                             NavItem {
+                                icon-name: "send";
                                 label: I18n.nav-sendto;
                                 count: count-sendto;
                                 active: active-nav == 6;
@@ -924,16 +951,18 @@ changed toast-visible => {restart-armed=false;}
                             }
 
                             Rectangle { height: 6px; }
-                            Rectangle { height: 1px; background: Theme.border-subtle; }
                             Rectangle { height: 4px; }
 
-                            for name[n] in [I18n.zh ? "按软件管理" : "By software", I18n.zh ? "最近变更" : "Recent changes", I18n.zh ? "防复活守护" : "Menu guard", I18n.zh ? "菜单诊断" : "Diagnostics", I18n.zh ? "数据管理" : "Local data"]: NavItem {
+                            for name[n] in [I18n.zh ? "按软件管理" : "By software", I18n.zh ? "最近变更" : "Recent changes", I18n.zh ? "防复活守护" : "Menu guard", I18n.zh ? "菜单诊断" : "Diagnostics", I18n.zh ? "数据管理" : "Local data", I18n.zh ? "智能整理" : "Clean up"]: NavItem {
+                                icon-name: ["apps", "diff", "guard", "search", "database", "clean"][n];
                                 label: name;
-                                show-count: false;
+                                count: 1;
+                                show-count: n == 5 && root.ai-pending;
                                 active: root.active-nav == 10 + n;
                                 clicked => { root.active-nav = 10 + n; root.nav-changed(10 + n); }
                             }
                             NavItem {
+                                icon-name: "templates";
                                 label: I18n.nav-templates;
                                 count: count-installed-templates;
                                 show-count: count-installed-templates > 0;
@@ -941,12 +970,14 @@ changed toast-visible => {restart-armed=false;}
                                 clicked => { active-nav = 9; root.nav-changed(9); }
                             }
                             NavItem {
+                                icon-name: "events";
                                 label: I18n.nav-history;
                                 count: snapshot-count;
                                 active: active-nav == 7;
                                 clicked => { active-nav = 7; root.nav-changed(7); }
                             }
                             NavItem {
+                                icon-name: "settings";
                                 label: I18n.nav-settings;
                                 count: 0;
                                 show-count: false;
@@ -998,23 +1029,21 @@ changed toast-visible => {restart-armed=false;}
                     }
                 }
 
-                Rectangle {
-                    x: parent.width - 1px;
-                    width: 1px;
-                    background: Theme.border;
-                }
             }
 
             // Center Main Area + Overlay Slide Drawer
             Rectangle {
                 horizontal-stretch: 1;
                 background: Theme.bg-main;
+                // Only the inside corner is rounded. The window manager clips outer corners.
+                border-top-left-radius: 12px;
                 clip: true;
 
                 // Standard Menu List / Operation History View
                 if active-nav >= 10 : ManagePanel {
-                    rows: root.desk-rows; actions: root.desk-actions; more: root.desk-more;
+                    meta: root.desk-meta; rows: root.desk-rows; actions: root.desk-actions; more: root.desk-more;
                     heading: root.desk-heading; summary: root.desk-summary; busy: root.guard-busy;
+                    compare: root.desk-compare; labels: root.desk-labels; paste <=> root.desk-paste;
                     editing: root.desk-editing; note <=> root.desk-note;
                     action(k,v)=>{root.desk-action(k,v);}
                 }
@@ -1154,11 +1183,6 @@ changed toast-visible => {restart-armed=false;}
                             }
                         }
 
-                        Rectangle {
-                            y: parent.height - 1px;
-                            height: 1px;
-                            background: Theme.border;
-                        }
                     }
 
                     // Empty State
@@ -1429,11 +1453,6 @@ changed toast-visible => {restart-armed=false;}
                             }
                         }
 
-                        Rectangle {
-                            y: parent.height - 1px;
-                            height: 1px;
-                            background: Theme.border;
-                        }
                     }
 
                     // Scrollable Settings Content Body
@@ -1450,7 +1469,7 @@ changed toast-visible => {restart-armed=false;}
 
                             if settings-tab == 3 && guard-outdated : Text {
                                 color: Theme.danger; font-size: 13px; wrap: word-wrap;
-                                text: I18n.zh ? "登录守护版本不同，规则只读。请先关闭登录启动，再从新版便携程序开启。不会自动替换。" : "Sign-in version differs. Rules are read-only. Switch startup off and on from the new portable app.";
+                                text: I18n.zh ? "登录守护版本不同，规则只读。请从解压目录运行新版绿色版完成同步更新。" : "Sign-in version differs. Rules are read-only. Run the new portable app to update both copies.";
                             }
                             if settings-tab == 3 : GuardPanel {
                                 tray: root.guard-tray;
@@ -1779,11 +1798,11 @@ changed toast-visible => {restart-armed=false;}
                                         Rectangle { height: 1px; background: Theme.border-subtle; }
 
                                         Text { font-size: 12px; color: Theme.text-secondary; wrap: word-wrap;
-                                            text: I18n.zh ? "关闭服务后调整。提升权限会更换令牌。标准可开关菜单和管理规则，高级还可删除、写命令与回滚。" : "Stop MCP to change access. Raising access replaces the token. Standard edits switches and rules. Advanced adds delete, commands and undo.";
+                                            text: I18n.zh ? "停用后调整，提权更换令牌。仅建议只提交清单。标准可开关及管理规则，高级可删除、写命令与回滚。" : "Stop to change. Raising access rotates the token. Suggest queues a list. Standard edits switches and rules. Advanced adds delete, commands and undo.";
                                         }
                                         HorizontalLayout {
                                             spacing: 8px;
-                                            for a[i] in [I18n.zh ? "只读" : "Read only",I18n.zh ? "标准" : "Standard",I18n.zh ? "高级" : "Advanced"]: ActionButton {
+                                            for a[i] in [I18n.zh ? "只读" : "Read only",I18n.zh ? "仅建议" : "Suggest",I18n.zh ? "标准" : "Standard",I18n.zh ? "高级" : "Advanced"]: ActionButton {
                                                 label:a; primary:root.mcp-access == i; disabled:root.mcp-running;
                                                 clicked=>{root.desk-action("access",i + "");}
                                             }
@@ -2164,11 +2183,6 @@ changed toast-visible => {restart-armed=false;}
                             }
                         }
 
-                        Rectangle {
-                            y: parent.height - 1px;
-                            height: 1px;
-                            background: Theme.border;
-                        }
                     }
 
                     // Scrollable Full-Width Adaptive Content Body
@@ -2560,6 +2574,11 @@ changed toast-visible => {restart-armed=false;}
                             }
                         }
                     }
+                }
+
+                if root.veil > 0: Rectangle {
+                    background: Theme.bg-main;
+                    opacity: root.veil;
                 }
 
                 // Subtle clickable backdrop when drawer is open
@@ -3019,15 +3038,15 @@ changed toast-visible => {restart-armed=false;}
 
     // Phase 4 Custom Menu & SendTo Visual Editor Modal
     if editor-open : Rectangle {
-        y: 50px;
-        height: parent.height - 50px;
+        y: Theme.title-height;
+        height: parent.height - Theme.title-height;
         background: #00000055;
     }
     if editor-open : Flickable {
         x: 0px;
-        y: 50px;
+        y: Theme.title-height;
         width: parent.width;
-        height: parent.height - 50px;
+        height: parent.height - Theme.title-height;
         content-width: self.width;
         content-height: max(self.height, editor-card-layout.preferred-height + 32px);
 
@@ -3477,33 +3496,13 @@ changed toast-visible => {restart-armed=false;}
         }
     }
 
-    // Crisp 1px outer frame border for frameless mode so dark windows stay well-defined
-    if !root.is-maximized : Rectangle {
-        x: 0px;
-        y: 0px;
-        width: parent.width;
-        height: 1px;
-        background: Theme.border;
+    // A passive marker. Wheel events stay anchored to the list under the initial press.
+    if root.middle-active: Rectangle {
+        x: min(parent.width - self.width, max(0px, root.middle-x * 1px - 13px));
+        y: min(parent.height - self.height, max(0px, root.middle-y * 1px - 13px));
+        z: 20; width: 26px; height: 26px; border-radius: 13px;
+        background: Theme.bg-drawer; border-width: 1px; border-color: Theme.accent;
+        CommandIcon { name: "expand"; ink: Theme.accent; x: 5.5px; y: 5.5px; }
     }
-    if !root.is-maximized : Rectangle {
-        x: 0px;
-        y: parent.height - 1px;
-        width: parent.width;
-        height: 1px;
-        background: Theme.border;
-    }
-    if !root.is-maximized : Rectangle {
-        x: 0px;
-        y: 0px;
-        width: 1px;
-        height: parent.height;
-        background: Theme.border;
-    }
-    if !root.is-maximized : Rectangle {
-        x: parent.width - 1px;
-        y: 0px;
-        width: 1px;
-        height: parent.height;
-        background: Theme.border;
-    }
+
 }

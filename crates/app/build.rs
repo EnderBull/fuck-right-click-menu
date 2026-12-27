@@ -14,7 +14,7 @@ fn main() {
             r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
   <assemblyIdentity
-    version="0.3.0.0"
+    version="0.4.0.0"
     processorArchitecture="amd64"
     name="EnderBull.FuckRightClickMenu"
     type="win32"

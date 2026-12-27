@@ -20,6 +20,14 @@ pub(super) struct Info {
     book: Result<GuardBook, String>,
     login: Result<frcm_win_backend::login::LoginState, String>,
 }
+impl Info {
+    pub(super) fn rules_changed(&self, book: &GuardBook) -> bool {
+        !self
+            .book
+            .as_ref()
+            .is_ok_and(|current| current.rules == book.rules)
+    }
+}
 pub(super) fn info(dir: &std::path::Path, report: &ScanReport) -> Info {
     let mut store = frcm_win_backend::login::store(dir.to_owned());
     Info {
@@ -32,6 +40,7 @@ pub(super) fn info(dir: &std::path::Path, report: &ScanReport) -> Info {
     }
 }
 pub(super) struct Notice {
+    reply: Option<Box<manage::govern::Reply>>,
     preview: Option<Box<frcm_core::mutation::batch::Preview>>,
     text: String,
     alert: bool,
@@ -87,6 +96,7 @@ pub(super) fn execute(
         alert: false,
         refresh: false,
         sample: None,
+        reply: None,
         preview: None,
     };
     let mut changed = false;
@@ -116,6 +126,16 @@ pub(super) fn execute(
                     path
                 );
             }
+        }
+        "govern" => {
+            let result = manage::govern::work(&mut snaps, &mut reg, arg)?;
+            note.refresh = result.refresh();
+            note.text = if note.refresh {
+                tr(zh, "规则已保存", "Rules saved")
+            } else {
+                tr(zh, "已完成，请核对结果", "Done. Review results.")
+            };
+            note.reply = Some(Box::new(result));
         }
         "manage" => {
             note.preview = manage::work(&mut snaps, &mut reg, arg)?;
@@ -391,11 +411,25 @@ impl Controller {
                 if cmd == "source" && ui.get_active_nav() == 10 {
                     ui.set_desk_summary(note.text.clone().into())
                 }
-                if note.preview.is_some() && ui.get_active_nav() == 10 {
+                if let Some(reply) = note.reply {
+                    if ui.get_active_nav() == 15 {
+                        self.desk.tools.receive(reply);
+                        self.sync_desk(ui);
+                    }
+                }
+                if note.preview.is_some()
+                    && matches!(ui.get_active_nav(), 10 | 15)
+                    && self
+                        .desk
+                        .selected
+                        .iter()
+                        .eq(note.preview.as_ref().unwrap().selected.iter())
+                {
                     self.desk.preview = note.preview;
                     self.sync_desk(ui)
                 }
                 if let Some((cache, labels)) = note.sample {
+                    self.desk.tools.observe(&cmd, cache, &labels);
                     self.desk.observations = Some((cache, labels.clone()));
                     self.sync_desk(ui);
                     ui.set_cache_view(cache);
@@ -469,7 +503,7 @@ impl Controller {
         }
     }
 
-    fn start_tray(&mut self, ui: &AppWindow) -> Result<(), String> {
+    pub(super) fn start_tray(&mut self, ui: &AppWindow) -> Result<(), String> {
         let weak = ui.as_weak();
         let tray = Resident::start(self.zh, move |signal| {
             let _ = weak.upgrade_in_event_loop(move |ui| {
@@ -587,7 +621,7 @@ pub(super) fn bind(ctrl: &Rc<RefCell<Controller>>, ui: &AppWindow) -> bool {
     let login = std::env::args_os()
         .nth(1)
         .is_some_and(|s| s == "--guard-login");
-    if c.config.guard_tray || login {
+    if (c.config.guard_tray || login) && c.guard.tray.is_none() {
         if let Err(e) = c.start_tray(ui) {
             ui.set_guard_status(e.into());
         }

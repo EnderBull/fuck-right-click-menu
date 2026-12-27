@@ -1,83 +1,271 @@
-import { ListView, LineEdit } from "std-widgets.slint";
+import { ListView, TextEdit } from "std-widgets.slint";
 import { Theme } from "theme.slint";
 import { I18n } from "i18n.slint";
-import { ActionButton } from "components.slint";
+import { CommandButton } from "command.slint";
 
+export struct DeskMeta {
+    count:string, empty:string, help:string, cta:string, command:string, optional:bool,
+}
+export struct DeskCard {
+    id:string, title:string, scope:string, note:string, tag:string,
+    active:bool, selectable:bool, alert:bool, tool:bool,
+    badge:string, tint:color, icon:image, has-icon:bool,
+}
 export struct DeskRow {
     id:string, title:string, detail:string, tag:string, active:bool, alert:bool, extra:string,
+    extra-icon:string, group:bool, expanded:bool, picked:int, cards:[DeskCard], columns:int,
 }
-export struct DeskButton { key:string, label:string, primary:bool }
-component Toolbar inherits HorizontalLayout {
-    in property <[DeskButton]> buttons;
+export struct DeskButton { key:string, label:string, primary:bool, tab:bool }
+
+component EntryCard inherits Rectangle {
+    in property <DeskCard> cell;
     in property <bool> busy;
-    callback action(string);
-    spacing: 6px;
-    for btn in buttons: ActionButton {
-        label: btn.label;
-        primary: btn.primary;
-        disabled: root.busy;
-        clicked => { root.action(btn.key); }
+    callback action(string,string);
+    clip: true;
+    border-radius: 9px; border-width: 1px;
+    background: cell.active ? Theme.bg-card-selected : pick.has-hover ? Theme.bg-card-hover : Theme.bg-card;
+    border-color: cell.active || pick.has-hover ? Theme.accent : Theme.border;
+    animate background { duration: Theme.dur-fast; easing: ease-out; }
+    animate border-color { duration: Theme.dur-fast; easing: ease-out; }
+    pick := TouchArea {
+        enabled: !root.busy; mouse-cursor: pointer;
+        private property <bool> range;
+        pointer-event(ev) => { if ev.kind == PointerEventKind.down { self.range = ev.modifiers.shift; } }
+        clicked => {
+            root.action(root.cell.tool ? "tool" : !root.cell.selectable ? "extra" : self.range ? "range" : "row", root.cell.id);
+        }
+    }
+    if !cell.tool: Rectangle {
+        x: 11px; y: 12px; width: 28px; height: 28px; border-radius: 7px;
+        background: root.cell.has-icon ? Theme.bg-subtle : root.cell.tint;
+        if root.cell.has-icon: Image {
+            x: 3px; y: 3px; width: 22px; height: 22px;
+            source: root.cell.icon; image-fit: contain;
+        }
+        if !root.cell.has-icon: Text {
+            text: root.cell.badge; color: white; font-size: 11px; font-weight: 650;
+            horizontal-alignment: center; vertical-alignment: center;
+        }
+    }
+    Text {
+        x: root.cell.tool ? 14px : 48px; y: 9px; width: max(0px, parent.width - self.x - 39px);
+        text: root.cell.title; font-size: 13px; font-weight: 600; color: Theme.text-primary; overflow: elide;
+    }
+    if root.cell.tool: Text {
+        x: parent.width - 26px; y: 6px; text: "›"; color: Theme.accent; font-size: 19px;
+    }
+    if !root.cell.tool && root.cell.selectable: Rectangle {
+        x: parent.width - 28px; y: 11px; width: 16px; height: 16px; border-radius: 4px;
+        border-width: 1px; border-color: root.cell.active ? Theme.accent : Theme.text-muted;
+        background: root.cell.active ? Theme.accent : Theme.bg-input;
+        animate background { duration: Theme.dur-fast; easing: ease-out; }
+        Path {
+            opacity: root.cell.active ? 1 : 0;
+            animate opacity { duration: Theme.dur-fast; easing: ease-out; }
+            x: 2px; y: 2px; width: 12px; height: 12px;
+            viewbox-width: 12; viewbox-height: 12;
+            stroke: Theme.accent-fg; stroke-width: 1.8px; stroke-line-cap: round;
+            MoveTo { x: 1.5; y: 6; }
+            LineTo { x: 4.6; y: 9; }
+            LineTo { x: 10.5; y: 2.8; }
+        }
+    }
+    Text {
+        x: root.cell.tool ? 14px : 48px; y: root.cell.tool ? 34px : 29px;
+        width: max(0px, parent.width - self.x - 10px); height: root.cell.tool ? 44px : 18px;
+        text: root.cell.scope; color: Theme.text-secondary; font-size: 12px;
+        wrap: root.cell.tool ? char-wrap : no-wrap; overflow: elide; vertical-alignment: top;
+    }
+    if !root.cell.tool: Text {
+        x: 11px; y: 51px; width: max(0px,parent.width - 22px); text: root.cell.note;
+        font-size: 11.5px; color: root.cell.alert ? Theme.warning-fg : Theme.text-secondary; overflow: elide;
+    }
+    if !root.cell.tool: Rectangle {
+        x: 11px; y: parent.height - 28px; height: 22px;
+        width: max(0px,parent.width - 20px);
+        Text {
+            width: max(0px,parent.width - 57px); text: root.cell.tag; horizontal-alignment: left;
+            font-size: 11.5px; color: root.cell.selectable ? Theme.accent : Theme.text-muted;
+            vertical-alignment: center; overflow: elide;
+        }
+        Rectangle {
+            width: 54px; x: parent.width - self.width; border-radius: 5px;
+            background: more.has-hover ? Theme.accent-soft : Theme.bg-subtle;
+            Text {
+                text: I18n.zh ? "详情 ›" : "Info ›"; font-size: 11.5px; color: Theme.text-primary;
+                vertical-alignment: center; horizontal-alignment: center;
+            }
+            more := TouchArea {
+                enabled: !root.busy; mouse-cursor: pointer;
+                clicked => { root.action("extra",root.cell.id); }
+            }
+        }
     }
 }
+
 export component ManagePanel inherits VerticalLayout {
+    in property <DeskMeta> meta;
     in property <[DeskRow]> rows;
     in property <[DeskButton]> actions;
     in property <[DeskButton]> more;
     in property <string> heading;
     in property <string> summary;
     in property <bool> busy;
+    in property <string> compare;
+    in property <bool> labels;
+    in-out property <string> paste;
     in property <bool> editing;
     in-out property <string> note;
     callback action(string,string);
     padding-left: 18px;
     padding-right: 18px;
-    padding-top: 14px;
-    padding-bottom: 10px;
-    spacing: 9px;
-    HorizontalLayout {
-        spacing: 8px;
-        Text { font-size: 17px; font-weight: 650; color: Theme.text-primary; text: root.heading; overflow: elide; horizontal-stretch: 1; }
-        Text { color: Theme.accent; font-size: 12px; vertical-alignment: center; text: root.busy ? (I18n.zh ? "处理中…" : "Working…") : root.rows.length + (I18n.zh ? " 项" : " items"); }
+    padding-top: 8px;
+    padding-bottom: 8px;
+    spacing: 6px;
+    private property <string> unfolding;
+    Timer {
+        interval: 12ms; running: root.unfolding != "";
+        triggered => { root.unfolding = ""; }
     }
+    private property <bool> explain;
+    changed heading => { root.explain = false; }
+    private property <bool> narrow: self.width < 820px;
+    private property <int> n: root.actions.length + root.more.length;
     Rectangle {
-        background: Theme.bg-sidebar; border-radius: 8px; border-width: 1px; border-color: Theme.border;
-        VerticalLayout {
-            padding: 10px; spacing: 9px;
-            Text { text: root.summary; font-size: 13px; color: Theme.text-secondary; wrap: char-wrap; overflow: elide; max-height: 68px; }
-            if root.actions.length > 0: Toolbar { buttons: root.actions; busy: root.busy; action(k)=>{root.action(k,"");} }
-            if root.more.length > 0: Toolbar { buttons: root.more; busy: root.busy; action(k)=>{root.action(k,"");} }
-            if root.editing: HorizontalLayout {
-                spacing: 8px;
-                LineEdit { text <=> root.note; placeholder-text: I18n.zh ? "快照备注（最多 120 字）" : "Snapshot note (120 characters)"; horizontal-stretch: 1; }
-                ActionButton { label: I18n.zh ? "保存备注" : "Save note"; disabled: root.busy; clicked=>{root.action("save_note",root.note);} }
+        height: 32px; z: 5;
+        HorizontalLayout {
+            x: 0px; width: parent.width;
+            spacing: 5px;
+            Text {
+                text: root.heading; color: Theme.text-primary; font-weight: 650;
+                font-size: root.narrow ? 15px : 16px; vertical-alignment: center; overflow: elide;
+                min-width: min(self.preferred-width, 82px); max-width: min(self.preferred-width, 225px);
+            }
+            if root.meta.optional: CommandButton {
+                name: "info"; label: I18n.zh ? "使用说明" : "Help"; tab: true;
+                icon-only: true; primary: root.explain; clicked => { root.explain = !root.explain; }
+            }
+            if root.busy || (root.n <= 8 && (!root.narrow || root.n < 5)): Text {
+                text: root.busy ? (I18n.zh ? "处理中…" : "Working…") : root.meta.count != "" ? root.meta.count : root.rows.length + (I18n.zh ? " 项" : " items");
+                color: Theme.accent; font-size: 11.5px; vertical-alignment: center;
+                max-width: self.preferred-width; min-width: 0px; overflow: elide;
+            }
+            Rectangle { horizontal-stretch: 1; }
+            for btn in root.actions: CommandButton {
+                name: btn.key; label: btn.label; primary: btn.primary; tab: btn.tab;
+                icon-only: !btn.primary && (root.n > 9 || (root.narrow && root.n > 6) || (root.width < 935px && root.n > 8));
+                busy: root.busy; clicked => { root.action(btn.key,""); }
+            }
+            if root.actions.length > 0 && root.more.length > 0: Rectangle {
+                width: 1px; height: 18px; y: 7px; background: Theme.border;
+            }
+            for btn in root.more: CommandButton {
+                name: btn.key; label: btn.label; primary: btn.primary; tab: btn.tab;
+                busy: root.busy; clicked => { root.action(btn.key,""); }
             }
         }
     }
-    if root.rows.length == 0: Text {
-        vertical-stretch: 1; text: I18n.zh ? "当前没有匹配记录" : "No matching records";
-        horizontal-alignment: center; vertical-alignment: center; font-size: 14px; color: Theme.text-muted;
+    if root.summary != "" && (!root.meta.optional || root.explain): Text {
+        text: root.summary; vertical-stretch: 0; font-size: 12.5px; color: Theme.text-secondary;
+        wrap: char-wrap; overflow: elide; max-height: 68px;
+    }
+    if root.compare != "": TextEdit { height: 124px; text: root.compare; read-only: true; }
+    if root.labels: TextEdit { height: 80px; text <=> root.paste; }
+    if root.editing: HorizontalLayout {
+        spacing: 8px;
+        Rectangle {
+            height: 30px; horizontal-stretch: 1; border-radius: 6px;
+            background: Theme.bg-input; border-width: 1px;
+            border-color: edit-note.has-focus ? Theme.accent : Theme.border;
+            if root.note == "": Text {
+                x: 9px; width: parent.width - 18px; font-size: 12px; color: Theme.text-muted;
+                vertical-alignment: center; text: I18n.zh ? "快照备注（最多 120 字）" : "Snapshot note (120 characters)";
+            }
+            edit-note := TextInput {
+                x: 9px; width: parent.width - 18px; height: parent.height;
+                font-size: 12px; vertical-alignment: center; single-line: true;
+                color: Theme.text-primary; text <=> root.note; enabled: !root.busy;
+                accepted => { root.action("save_note", root.note); }
+            }
+        }
+        CommandButton { name:"save_note"; label: I18n.zh ? "保存备注" : "Save note"; busy: root.busy; clicked=>{root.action("save_note",root.note);} }
+    }
+    if root.rows.length == 0: VerticalLayout {
+        vertical-stretch: 1; alignment: center; spacing: 9px;
+        Text {
+            text: root.busy ? (I18n.zh ? "处理中…" : "Working…") : root.meta.empty != "" ? root.meta.empty : (I18n.zh ? "没有匹配的记录" : "No matching records");
+            horizontal-alignment: center; font-size: 16px; font-weight: 600; color: Theme.text-primary; overflow: elide;
+        }
+        if !root.busy && root.meta.help != "": Text {
+            text: root.meta.help; color: Theme.text-secondary; font-size: 13px;
+            horizontal-alignment: center; wrap: word-wrap; overflow: elide;
+        }
+        if !root.busy && root.meta.command != "": HorizontalLayout {
+            alignment: center; padding-top: 4px;
+            CommandButton { name:root.meta.command; primary: true; label: root.meta.cta; clicked=>{root.action(root.meta.command,"");} }
+        }
     }
     if root.rows.length > 0: ListView {
         vertical-stretch: 1;
+        private property <string> view-title: root.heading;
+        changed view-title => { self.content-y = 0px; }
         for row in root.rows : Rectangle {
-            height: 76px;
-            Rectangle {
-                width: max(240px,parent.width - 8px); height: parent.height - 6px;
-                background: row.active ? Theme.accent-soft : hit.has-hover ? Theme.bg-card-hover : Theme.bg-card;
+            height: row.columns > 0 ? (row.cards[0].tool ? 94px : 106px) : row.group ? 61px : 70px;
+            if row.columns > 0: Rectangle {
+                private property <bool> appearing: root.unfolding != "" && root.unfolding == row.id;
+                y: appearing ? -4px : 0px;
+                opacity: appearing ? 0.45 : 1;
+                animate y, opacity { duration: self.appearing ? 0ms : Theme.dur-fast; easing: ease-out; }
+                width: max(0px,parent.width - 8px); height: parent.height - 7px;
+                for cell[i] in row.cards: EntryCard {
+                    cell: cell; busy: root.busy;
+                    width: floor((parent.width + 8px) / 1px / max(1,row.columns)) * 1px - 8px;
+                    x: i * (self.width + 8px); height: parent.height;
+                    action(k,v)=>{root.action(k,v);}
+                }
+            }
+            if row.columns == 0: Rectangle {
+                width: max(0px,parent.width - 8px); height: parent.height - 6px;
+                background: row.active ? Theme.accent-soft : hit.has-hover ? Theme.bg-card-hover : row.expanded ? Theme.bg-card-selected : Theme.bg-card;
                 border-radius: 8px; border-width: 1px; border-color: row.active ? Theme.accent : Theme.border;
                 animate background { duration: Theme.dur-fast; easing: ease-out; }
-                hit := TouchArea { enabled: !root.busy; mouse-cursor: pointer; clicked=>{root.action("row",row.id);} }
-                HorizontalLayout {
-                    padding-left: 14px; padding-right: 10px; spacing: 10px;
-                    VerticalLayout {
-                        horizontal-stretch: 1; padding-top: 8px; padding-bottom: 7px; spacing: 3px;
-                        Text { text: row.title; font-size: 14px; font-weight: 600; color: Theme.text-primary; overflow: elide; }
-                        Text { text: row.detail; font-size: 12px; color: Theme.text-secondary; overflow: elide; wrap: char-wrap; }
+                hit := TouchArea {
+                    enabled: !root.busy && row.id != "";
+                    mouse-cursor: self.enabled ? pointer : default;
+                    clicked => {
+                        if (row.group && !row.expanded && !Theme.reduced-motion) { root.unfolding = row.id; }
+                        root.action(row.group ? "fold" : "row",row.id);
                     }
-                    Text { text: row.tag; font-size: 12px; color: row.alert ? Theme.danger : Theme.accent; vertical-alignment: center; overflow: elide; max-width: 160px; }
+                }
+                HorizontalLayout {
+                    padding-left: 12px; padding-right: 10px; spacing: 10px;
+                    if row.group: chevron := Rectangle {
+                        width: 16px;
+                        private property <float> progress: row.expanded ? 1 : 0;
+                        animate progress { duration: Theme.dur-fast; easing: ease-out; }
+                        Path {
+                            x: 2px; y: (parent.height - self.height) / 2;
+                            width: 12px; height: 12px; viewbox-width: 12; viewbox-height: 12;
+                            stroke: row.expanded ? Theme.accent : Theme.text-secondary;
+                            stroke-width: 1.6px; stroke-line-cap: round;
+                            MoveTo { x: 4 - 2 * chevron.progress; y: 2 + 2 * chevron.progress; }
+                            LineTo { x: 8 - 2 * chevron.progress; y: 6 + 2 * chevron.progress; }
+                            LineTo { x: 4 + 6 * chevron.progress; y: 10 - 6 * chevron.progress; }
+                        }
+                    }
+                    VerticalLayout {
+                        horizontal-stretch: 1; padding-top: 5px; padding-bottom: 5px; spacing: 2px;
+                        Text { text: row.title; font-size: 14px; font-weight: 600; color: Theme.text-primary; overflow: elide; vertical-alignment: center; }
+                        if row.detail != "": Text { text: row.detail; font-size: 12px; color: Theme.text-secondary; overflow: elide; wrap: row.group ? no-wrap : char-wrap; vertical-alignment: center; }
+                    }
+                    if row.picked > 0: Text {
+                        text: (I18n.zh ? "已选 " : "Selected ") + row.picked; color: Theme.accent;
+                        font-weight: 600; font-size: 12px; vertical-alignment: center;
+                    }
+                    if row.tag != "": Text { text: row.tag; font-size: 12px; color: row.alert ? Theme.warning-fg : Theme.accent; vertical-alignment: center; overflow: elide; max-width: 170px; }
                     if row.extra != "": VerticalLayout {
                         alignment: center;
-                        ActionButton { fit-content: true; label: row.extra; disabled: root.busy; clicked=>{root.action("extra",row.id);} }
+                        CommandButton { name: row.group ? "watch" : row.extra-icon; label: row.extra; busy: root.busy; clicked=>{root.action(row.group ? "watch" : "extra",row.id);} }
                     }
                 }
             }

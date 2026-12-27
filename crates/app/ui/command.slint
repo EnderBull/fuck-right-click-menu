@@ -1,0 +1,113 @@
+import { Theme } from "theme.slint";
+
+// Original monochrome strokes, 16 × 16. Only action names from the UI select a path.
+export component CommandIcon inherits Path {
+    in property <string> name;
+    in property <color> ink: Theme.text-primary;
+    width: 15px; height: 15px;
+    viewbox-width: 16; viewbox-height: 16;
+    stroke-width: 1.4px; stroke: ink; stroke-line-cap: round;
+    commands: shape(name);
+    pure function shape(k:string) -> string {
+        if k == "file" {return "M3 1.5H9L13 5.5V14.5H3Z M9 2V6H13 M6 9H10M6 11.5H9";}
+        if k == "desktop" {return "M1.5 2.5H14.5V11H1.5Z M8 11V14 M4.5 14H11.5";}
+        if k == "windows" {return "M1.5 3L14.5 1.5V14.5L1.5 13Z M7 2.5V13.5M2 8H14";}
+        if k == "send" {return "M1.5 6.5L14.5 1.5L10 14.5L7 9L1.5 6.5Z M7 9L14 2";}
+        if k == "apps" {return "M1.5 2.5H14.5V13.5H1.5Z M2 6H14 M6 6V13 M4 4.2H4.4";}
+        if k == "database" {return "M2 4C2 .8 14 .8 14 4V12C14 15.2 2 15.2 2 12Z M2 4C2 7.2 14 7.2 14 4M2 8C2 11.2 14 11.2 14 8";}
+        if k == "templates" {return "M2 2H14V14H2Z M2 6H14 M6 6V14 M8 9H12 M8 11.5H11";}
+        if k == "clean" {return "M8 7L13.5 1.5M6 5L11 10L8 14H2V8Z M4 14L5.4 11M2 10L4 9";}
+        if k == "add" { return "M8 2V14 M2 8H14"; }
+        if k == "copy" {return "M2 2H10V5H5V11H2Z M5 5H14V14H5Z";}
+        if k == "search" || k == "find" || k == "match" { return "M11 6.5a4.5 4.5 0 1 1-9 0a4.5 4.5 0 1 1 9 0 M10 10L14 14"; }
+        if k == "menu" || k == "rules" { return "M2 3H4M7 3H14M2 8H4M7 8H14M2 13H4M7 13H14"; }
+        if k == "reload" || k == "check_data" { return "M13 6A5.5 5.5 0 1 0 13.4 10 M13 2V6H9"; }
+        if k == "info" || k == "source" { return "M14 8a6 6 0 1 1-12 0a6 6 0 1 1 12 0 M8 7V11 M8 4.8V5"; }
+        if k == "expand" || k == "reveal" { return "M4 5L8 1.5L12 5 M4 11L8 14.5L12 11"; }
+        if k == "collapse" { return "M4 2L8 5.5L12 2 M4 14L8 10.5L12 14"; }
+        if k == "select" || k == "apply" || k == "confirm_rules" || k == "enable" { return "M2 2H14V14H2Z M5 8L7 10L11 6"; }
+        if k == "invert" { return "M1.5 1.5H10V10H1.5Z M6 6H14.5V14.5H6Z"; }
+        if k == "disable" { return "M14 8a6 6 0 1 1-12 0a6 6 0 1 1 12 0 M4 4L12 12"; }
+        if k == "guard" || k == "auto" || k == "disable_auto" || k == "check" {
+            return "M8 1.5L14 4V7C14 11 10 14 8 14.5C6 14 2 11 2 7V4Z M5.5 7.5L7.5 9.5L11 6";
+        }
+        if k == "clear" || k == "close_pass" || k == "close_note" || k == "dismiss" || k == "remove" || k == "clear_query" { return "M3 3L13 13M13 3L3 13"; }
+        if k == "clear_search" || k == "erase" || k == "reset" || k == "reset_samples" { return "M1.5 4H14.5M5 4V2H11V4M3 4L4 14H12L13 4M6.5 7V11M9.5 7V11"; }
+        if k == "searches" || k == "watch" { return "M8 1.5L10 5.6L14.5 6.2L11.2 9.4L12 14L8 11.8L4 14L4.8 9.4L1.5 6.2L6 5.6Z"; }
+        if k == "base" || k == "remember" || k == "accept" || k == "save_note" { return "M2 2H11L14 5V14H2Z M5 2V6H10V2 M5 14V9H11V14"; }
+        if k == "events" || k == "last" || k == "5" || k == "30" || k == "60" || k == "0" { return "M14 8a6 6 0 1 1-12 0a6 6 0 1 1 12 0 M8 4V8L11 10"; }
+        if k == "stats" {return "M2 2V14H14 M5 10V8 M9 10V4 M13 10V6";}
+        if k == "settings" || k == "advanced" {return "M2 5H5M8 5H14M2 11H9M12 11H14 M5 3H8V7H5Z M9 9H12V13H9Z";}
+        if k == "back" || k == "return_page" {return "M7 3L2 8L7 13 M2 8H14";}
+        if k == "labels" {return "M5 3H2V14H14V3H11M5 2H11V5H5Z M5 8H11M5 11H9";}
+        if k == "explorer" {return "M1.5 2.5H14.5V11.5H1.5Z M8 12V14M5 14H11 M6 7L8 9L11 5";}
+        if k == "explain" {return "M1 8Q8 -2 15 8Q8 18 1 8Z M10 8a2 2 0 1 1-4 0a2 2 0 1 1 4 0";}
+        if k == "folder" || k == "location" || k == "arke_folder" {return "M1.5 3H6L8 5H14.5V13H1.5Z M2 7H14";}
+        if k == "manual" {return "M2 14L3 10L11 2L14 5L6 13Z M9 4L12 7";}
+        if k == "pinned" || k == "pin" {return "M8 2L14 8M9 3L4 7H2L9 14V12L13 7M5 11L2 14";}
+        if k == "archive" || k == "backup" {return "M1.5 2H14.5V5H1.5Z M3 5V14H13V5 M6 8H10";}
+        if k == "light" {return "M3 12C-1 3 10 5 14 1C14 10 11 15 3 12Z M2 14L10 7";}
+        if k == "period" {return "M2 4H14V14H2Z M2 7H14 M5 2V5M11 2V5 M5 10H6M9 10H10";}
+        if k == "daily" {return "M2 4H14V14H2Z M2 7H14 M5 2V5M11 2V5 M5 10L7 12L11 9";}
+        if k == "developer" {return "M5 4L1.5 8L5 12M11 4L14.5 8L11 12 M9 2L7 14";}
+        if k == "minimal" {return "M2 4H14M4 8H12M6 12H10";}
+        if k == "ai" {return "M6 3Q6.8 8.2 11.5 9Q6.8 9.8 6 15Q5.2 9.8 1 9Q5.2 8.2 6 3Z M12 1V6 M9.5 3.5H14.5";}
+        if k == "notify" {return "M3 11L4 9V6A4 4 0 0 1 12 6V9L13 11Z M7 14H9";}
+        if k == "export" {return "M8 11V2 M4 6L8 2L12 6 M2 10V14H14V10";}
+        if k == "import" {return "M8 2V10 M4 6L8 10L12 6 M2 10V14H14V10";}
+        if k == "diff" {return "M2 5H14L11 2M14 11H2L5 14";}
+        return "M2 2H6V6H2Z M10 2H14V6H10Z M2 10H6V14H2Z M10 10H14V14H10Z";
+    }
+}
+
+export component CommandButton inherits Rectangle {
+    in property <string> name;
+    in property <string> label;
+    in property <bool> primary;
+    in property <bool> tab;
+    in property <bool> busy;
+    in property <bool> icon-only;
+    callback clicked();
+    private property <bool> show-label: !icon-only && root.width >= caption.preferred-width + 30px;
+    private property <color> ink: primary ? (tab ? Theme.accent : Theme.accent-fg) : Theme.text-primary;
+    height: 30px;
+    min-width: 29px;
+    preferred-width: icon-only ? 30px : caption.preferred-width + 36px;
+    max-width: self.preferred-width;
+    border-radius: 6px;
+    background: primary ? (tab ? Theme.accent-soft : touch.has-hover ? Theme.accent-hover : Theme.accent)
+                        : touch.has-hover ? Theme.bg-card-hover : tab ? transparent : Theme.bg-card;
+    border-width: tab || primary ? 0px : 1px; border-color: Theme.border;
+    opacity: busy ? 0.55 : 1;
+    animate background { duration: Theme.dur-fast; easing: ease-out; }
+    animate ink { duration: Theme.dur-fast; easing: ease-out; }
+    accessible-role: button; accessible-label: label;
+    accessible-action-default => { if !root.busy { root.clicked(); } }
+    CommandIcon {
+        x: root.show-label ? (parent.width - caption.preferred-width - 20px) / 2 : (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        name: root.name; ink: root.primary ? root.ink : Theme.text-secondary;
+    }
+    caption := Text {
+        x: (parent.width - self.preferred-width + 20px) / 2;
+        width: self.preferred-width; visible: root.show-label; text: root.label;
+        vertical-alignment: center; color: root.ink; font-size: 12px; font-weight: root.primary && root.tab ? 600 : 500;
+    }
+    if root.primary && root.tab: Rectangle {
+        x: (parent.width - self.width) / 2; y: parent.height - 2px;
+        width: 18px; height: 2px; background: Theme.accent; border-radius: 1px;
+    }
+    touch := TouchArea {
+        enabled: !root.busy; mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+    if touch.has-hover && !root.show-label: Rectangle {
+        y: parent.height + 4px; x: min(0px,parent.width - self.width);
+        height: 26px; background: Theme.bg-drawer; border-radius: 5px;
+        border-width: 1px; border-color: Theme.border;
+        HorizontalLayout {
+            padding-left: 8px; padding-right: 8px;
+            Text { text: root.label; color: Theme.text-primary; vertical-alignment: center; font-size: 12px; }
+        }
+    }
+}

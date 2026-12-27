@@ -376,6 +376,16 @@ pub fn new_snapshot_id() -> (String, u64) {
 
 use crate::guard::GuardBook;
 pub trait SnapshotStore {
+    fn upgrade_status(&self) -> Result<crate::upgrade::Readiness, MutationError> {
+        self.check_pending(None)?;
+        self.ensure_guard_writable()?;
+        let b = self.guard_book()?;
+        Ok(crate::upgrade::Readiness::new(
+            &b,
+            self.list()?.len(),
+            false,
+        ))
+    }
     fn track_pending(&mut self, _id: &str) -> Result<(), MutationError> {
         Ok(())
     }
@@ -521,10 +531,16 @@ fn record_digest(rec: &SnapshotRecord) -> Result<[u8; 32], MutationError> {
 
 #[cfg(windows)]
 pub(crate) fn digest<T: Serialize>(rec: &T) -> Result<[u8; 32], MutationError> {
+    let raw = serde_json::to_vec(rec).map_err(|e| MutationError::SnapshotFailed(e.to_string()))?;
+    digest_bytes(&raw)
+}
+
+/// SHA-256 of exact file bytes for the local updater.
+#[cfg(windows)]
+pub fn digest_bytes(raw: &[u8]) -> Result<[u8; 32], MutationError> {
     use windows_sys::Win32::Security::Cryptography::{
         CryptHashCertificate2, BCRYPT_SHA256_ALGORITHM,
     };
-    let raw = serde_json::to_vec(rec).map_err(|e| MutationError::SnapshotFailed(e.to_string()))?;
     let mut digest = [0u8; 32];
     let mut len = 32;
     let count = raw
@@ -604,7 +620,7 @@ fn encode_record(record: &SnapshotRecord) -> Result<Vec<u8>, MutationError> {
     serde_json::to_vec_pretty(&record).map_err(|e| MutationError::SnapshotFailed(e.to_string()))
 }
 
-fn decode_record(content: &str) -> Result<SnapshotRecord, MutationError> {
+pub(crate) fn decode_record(content: &str) -> Result<SnapshotRecord, MutationError> {
     #[cfg(windows)]
     {
         let mut signed: SignedRecord = serde_json::from_str(content)
@@ -621,6 +637,24 @@ fn decode_record(content: &str) -> Result<SnapshotRecord, MutationError> {
 }
 
 impl SnapshotStore for FileSnapshotStore {
+    fn upgrade_status(&self) -> Result<crate::upgrade::Readiness, MutationError> {
+        let n = crate::upgrade::verify_pairs(self)?;
+        // The bounded pass has already checked every journal, including those without a pointer.
+        if self
+            .safe_snapshot_path("pending-batch", "dat")?
+            .try_exists()
+            .map_err(|e| MutationError::SnapshotFailed(e.to_string()))?
+        {
+            self.check_pending(None)?;
+        }
+        let b = self.guard_book()?;
+        let _ = self.history()?;
+        Ok(crate::upgrade::Readiness::new(
+            &b,
+            n,
+            self.guard_dir.as_ref().is_ok_and(|x| x.is_some()) || self.outdated,
+        ))
+    }
     // Every transaction registers the ID before the signed snapshot enters an
     // in-progress stage. A stale pointer to a completed record is harmless.
     fn track_pending(&mut self, id: &str) -> Result<(), MutationError> {
@@ -718,7 +752,7 @@ impl SnapshotStore for FileSnapshotStore {
 
     fn save_guards(&mut self, book: &GuardBook) -> Result<(), MutationError> {
         if self.outdated {
-            return Err(MutationError::SnapshotFailed("请先关闭旧登录守护并从新版便携程序重新开启 / Re-enable sign-in from the new portable app".into()));
+            return Err(MutationError::SnapshotFailed("请运行新版绿色版同步登录守护 / Run the new portable app to update the sign-in guard".into()));
         }
         let path = self.book_path()?;
         let fail = |e: std::io::Error| MutationError::SnapshotFailed(e.to_string());

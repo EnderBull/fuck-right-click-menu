@@ -1,4 +1,5 @@
 pub mod config;
+pub mod governance;
 pub mod guard;
 pub mod localized_names;
 pub mod management;
@@ -14,6 +15,7 @@ pub mod scanner;
 pub mod sendto;
 pub mod snapshot;
 pub mod templates;
+pub mod upgrade;
 
 pub use config::{
     AppConfig, DensityMode, LanguagePreference, SortMode, ThemePreference, DEFAULT_MCP_PORT,

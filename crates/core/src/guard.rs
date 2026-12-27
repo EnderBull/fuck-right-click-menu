@@ -6,6 +6,7 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
+pub mod transfer;
 type Result<T> = std::result::Result<T, MutationError>;
 fn invalid(reason: &str) -> MutationError {
     MutationError::UnsupportedAction {
@@ -313,9 +314,10 @@ pub fn remove_pass<R: RegistryStore, S: SnapshotStore>(
         .find(|e| e.id == id)
         .ok_or_else(|| invalid("Menu missing"))?;
     if !rule.verified(reg, entry)?
-        || crate::management::peers(report, entry)
-            .iter()
-            .any(|p| !p.can_toggle() && p.reference_class.is_none())
+        || crate::management::peers(report, entry).iter().any(|p| {
+            p.protection == ProtectionLevel::SystemCritical
+                || (!p.can_toggle() && p.reference_class.is_none())
+        })
     {
         return Err(invalid("请核对共享菜单 / Check shared menu"));
     }
@@ -522,7 +524,12 @@ pub fn run<R: RegistryStore, S: SnapshotStore>(
         let mut snapshot = None;
         let state = match report.entries.iter().find(|e| e.id == rule.id) {
             None => "missing",
-            Some(e) if !rule.matches(e) => "review",
+            Some(e)
+                if !rule.matches(e)
+                    || report.entries.iter().filter(|x| x.id == e.id).count() != 1 =>
+            {
+                "review"
+            }
             Some(e)
                 if match backing(reg, e) {
                     Ok(current) => current != rule.backing,

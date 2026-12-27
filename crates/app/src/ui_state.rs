@@ -165,24 +165,17 @@ pub fn filter_entries<'a>(
             }
             let shown = effective_display_name(e, probed_titles, zh).to_ascii_lowercase();
             let source = source_label(e, zh);
-            shown.contains(&q)
-                || e.display_name.to_ascii_lowercase().contains(&q)
-                || e.source_app.to_ascii_lowercase().contains(&q)
-                || {
-                    let a = frcm_core::management::identify(e);
-                    a.name.to_lowercase().contains(&q)
-                        || a.aliases.contains(&q)
-                        || a.id.contains(&q)
-                }
-                || (source != e.source_app && source.to_ascii_lowercase().contains(&q))
-                || e.registry_path.to_ascii_lowercase().contains(&q)
-                || e.item_type_filter
-                    .as_deref()
-                    .is_some_and(|f| f.to_ascii_lowercase().contains(&q))
-                || e.raw_name.to_ascii_lowercase().contains(&q)
-                || e.clsid
-                    .as_deref()
-                    .is_some_and(|c| c.to_ascii_lowercase().contains(&q))
+            frcm_core::governance::matches_query(
+                &format!(
+                    "{} {} {} {} {}",
+                    shown,
+                    source,
+                    frcm_core::governance::searchable(e),
+                    e.item_type_filter.as_deref().unwrap_or(""),
+                    e.clsid.as_deref().unwrap_or("")
+                ),
+                &q,
+            )
         })
         .collect();
 
@@ -425,11 +418,11 @@ fn guard_event_opens_the_exact_snapshot() {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use frcm_core::RegistryHive;
 
-    fn mock_entry(name: &str, scope: MenuScope, dead: bool) -> MenuEntry {
+    pub(in super::super) fn mock_entry(name: &str, scope: MenuScope, dead: bool) -> MenuEntry {
         MenuEntry {
             id: format!("id:{name}"),
             display_name: name.to_string(),
