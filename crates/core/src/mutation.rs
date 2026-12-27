@@ -92,6 +92,21 @@ enum RestoreOrigin {
     Compensation,
 }
 
+pub mod batch;
+pub mod journal;
+
+pub(crate) fn machine_block<R: RegistryStore>(
+    reg: &R,
+    e: &MenuEntry,
+) -> Result<bool, MutationError> {
+    match crate::guard::class(e) {
+        Some(c) => Ok(reg
+            .checked_value(RegistryHive::Hklm, BLOCKED_EXTENSIONS_PATH, &c)?
+            .is_some()),
+        None => Ok(false),
+    }
+}
+
 /// Safe mutation coordinator enforcing:
 /// 1. System-critical protection & root-key guards
 /// 2. Snapshot-before-write guarantee (if snapshot fails, zero writes happen)
@@ -101,6 +116,7 @@ pub struct MutationEngine<'a, R: RegistryStore, S: SnapshotStore> {
     snapshots: &'a mut S,
     sendto: Option<&'a mut dyn SendToStore>,
     scripts_dir: Option<PathBuf>,
+    origin: Option<&'static str>,
 }
 
 impl<'a, R: RegistryStore, S: SnapshotStore> MutationEngine<'a, R, S> {
@@ -110,9 +126,14 @@ impl<'a, R: RegistryStore, S: SnapshotStore> MutationEngine<'a, R, S> {
             snapshots,
             sendto: None,
             scripts_dir: None,
+            origin: None,
         }
     }
 
+    pub(crate) fn with_origin(mut self, origin: &'static str) -> Self {
+        self.origin = Some(origin);
+        self
+    }
     pub fn with_sendto(mut self, sendto: &'a mut dyn SendToStore) -> Self {
         self.sendto = Some(sendto);
         self
@@ -426,6 +447,10 @@ impl<'a, R: RegistryStore, S: SnapshotStore> MutationEngine<'a, R, S> {
 
     pub fn enable_entry(&mut self, entry: &MenuEntry) -> Result<MutationOutcome, MutationError> {
         ensure_not_critical(entry)?;
+        if machine_block(self.reg, entry)? {
+            return Err(unsafe_target());
+        }
+        self.snapshots.check_pending(None)?;
         let shared = matches!(entry.kind, MenuKind::ClassicCom | MenuKind::Win11ModernCom)
             .then_some(entry.clsid.as_deref())
             .flatten();
@@ -438,7 +463,7 @@ impl<'a, R: RegistryStore, S: SnapshotStore> MutationEngine<'a, R, S> {
         result
     }
 
-    fn enable_without_guard(
+    pub(crate) fn enable_without_guard(
         &mut self,
         entry: &MenuEntry,
     ) -> Result<MutationOutcome, MutationError> {
@@ -557,6 +582,14 @@ impl<'a, R: RegistryStore, S: SnapshotStore> MutationEngine<'a, R, S> {
                         engine
                             .reg
                             .delete_value(hive, BLOCKED_EXTENSIONS_PATH, &clsid)?;
+                    }
+                    if machine_block(engine.reg, entry)?
+                        || engine
+                            .reg
+                            .checked_value(RegistryHive::Hkcu, BLOCKED_EXTENSIONS_PATH, &clsid)?
+                            .is_some()
+                    {
+                        return Err(unsafe_target());
                     }
 
                     engine.complete(MutationOutcome {
@@ -2057,6 +2090,19 @@ impl<'a, R: RegistryStore, S: SnapshotStore> MutationEngine<'a, R, S> {
             }
         }
 
+        if !compensate {
+            self.snapshots.check_pending(Some(snapshot_id))?;
+            if record.archive_only() {
+                return Err(unsafe_target());
+            }
+            self.verify_identity(&record)?;
+            if record.batch.is_some() {
+                return self.undo_batch(record);
+            }
+            if matches!(record.origin.as_deref(), Some("batch_rules" | "batch")) {
+                return Err(unsafe_target());
+            }
+        }
         let current = self.capture(&record.operations)?;
         if !compensate && (current != record.operations || record.expected.is_none()) {
             let expected = record.expected.as_ref().ok_or_else(unsafe_target)?;
@@ -2091,9 +2137,6 @@ impl<'a, R: RegistryStore, S: SnapshotStore> MutationEngine<'a, R, S> {
             current,
         )?;
         self.snapshots.mark_rolled_back(&backup)?;
-        if !compensate {
-            crate::guard::disarm(self.snapshots, &record.entry_ids, None, &record.operations)?;
-        }
         for op in record.operations.iter().rev() {
             match op {
                 RevertOp::RestoreValue {
@@ -2195,16 +2238,20 @@ impl<'a, R: RegistryStore, S: SnapshotStore> MutationEngine<'a, R, S> {
                 return Err(unsafe_target());
             }
         }
+        if !compensate {
+            crate::guard::disarm(self.snapshots, &record.entry_ids, None, &record.operations)?;
+        }
         self.snapshots.mark_rolled_back(snapshot_id)?;
         self.snapshots.load(snapshot_id)
     }
 
     /// Rolls back the most recent snapshot that has not yet been rolled back.
     pub fn rollback_latest(&mut self) -> Result<SnapshotRecord, MutationError> {
+        let book = self.snapshots.guard_book()?;
         let records = self.snapshots.list()?;
         let latest = records
             .into_iter()
-            .find(|r| !r.rolled_back && r.expected.is_some())
+            .find(|r| r.quick_undo(&book))
             .ok_or_else(|| MutationError::SnapshotNotFound("没有可回滚的历史快照".to_string()))?;
         self.rollback_snapshot(&latest.id)
     }
@@ -2218,6 +2265,9 @@ impl<'a, R: RegistryStore, S: SnapshotStore> MutationEngine<'a, R, S> {
         entry_ids: Vec<String>,
         operations: Vec<RevertOp>,
     ) -> Result<String, MutationError> {
+        if !entry_ids.is_empty() {
+            self.snapshots.check_pending(None)?;
+        }
         let (id, created_unix_secs) = new_snapshot_id();
         let mut record = SnapshotRecord {
             id: id.clone(),
@@ -2231,10 +2281,14 @@ impl<'a, R: RegistryStore, S: SnapshotStore> MutationEngine<'a, R, S> {
             reg_backup_file: None,
             expected: None,
             rolled_back: false,
+            origin: Some(self.origin.unwrap_or("manual").to_owned()),
+            identity: None,
+            batch: None,
         };
         for op in &record.operations {
             validate_registry_op(op, self.reg.merged_fallback())?;
         }
+        self.bind_identity(&mut record)?;
         self.snapshots.save(&mut record)?;
         Ok(id)
     }
@@ -2809,6 +2863,7 @@ mod tests {
             extended_shift_only: false,
             position: None,
             target_path: Some(r"C:\Test\app.exe".to_string()),
+            reference_class: None,
             target_exists: Some(true),
             is_dead_entry: false,
         }
@@ -2934,6 +2989,7 @@ mod tests {
             extended_shift_only: false,
             position: None,
             target_path: None,
+            reference_class: None,
             target_exists: None,
             is_dead_entry: false,
         };
@@ -3068,6 +3124,7 @@ mod tests {
             extended_shift_only: false,
             position: None,
             target_path: None,
+            reference_class: None,
             target_exists: None,
             is_dead_entry: false,
         };
@@ -3135,6 +3192,7 @@ mod tests {
             extended_shift_only: false,
             position: None,
             target_path: Some(existing_path.to_string_lossy().to_string()),
+            reference_class: None,
             target_exists: Some(true),
             is_dead_entry: false,
         };
@@ -3242,6 +3300,7 @@ mod tests {
             extended_shift_only: true,
             position: Some("Top".to_string()),
             target_path: Some(r"C:\Windows\notepad.exe".to_string()),
+            reference_class: None,
             target_exists: Some(true),
             is_dead_entry: false,
         };
@@ -3571,6 +3630,9 @@ mod tests {
             reg_backup_file: None,
             expected: None,
             rolled_back: false,
+            origin: None,
+            identity: None,
+            batch: None,
         };
         snaps.save(&mut malicious).unwrap();
         let err = MutationEngine::new(&mut reg, &mut snaps)
@@ -3609,6 +3671,7 @@ mod tests {
             extended_shift_only: false,
             position: None,
             target_path: Some(lnk_path.to_string_lossy().to_string()),
+            reference_class: None,
             target_exists: Some(true),
             is_dead_entry: false,
         };

@@ -168,6 +168,12 @@ pub fn filter_entries<'a>(
             shown.contains(&q)
                 || e.display_name.to_ascii_lowercase().contains(&q)
                 || e.source_app.to_ascii_lowercase().contains(&q)
+                || {
+                    let a = frcm_core::management::identify(e);
+                    a.name.to_lowercase().contains(&q)
+                        || a.aliases.contains(&q)
+                        || a.id.contains(&q)
+                }
                 || (source != e.source_app && source.to_ascii_lowercase().contains(&q))
                 || e.registry_path.to_ascii_lowercase().contains(&q)
                 || e.item_type_filter
@@ -401,6 +407,23 @@ pub fn badge_rgb(entry: &MenuEntry) -> (u8, u8, u8) {
     PALETTE[hash % PALETTE.len()]
 }
 
+pub fn event_target(event: &frcm_core::guard::Event) -> &str {
+    event.snapshot.as_deref().unwrap_or(&event.id)
+}
+
+#[test]
+fn guard_event_opens_the_exact_snapshot() {
+    let mut event = frcm_core::guard::Event {
+        time: 0,
+        id: "menu".into(),
+        state: "protected".into(),
+        snapshot: Some("snapshot-1".into()),
+    };
+    assert_eq!(event_target(&event), "snapshot-1");
+    event.snapshot = None;
+    assert_eq!(event_target(&event), "menu");
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -431,6 +454,7 @@ mod tests {
             extended_shift_only: false,
             position: None,
             target_path: None,
+            reference_class: None,
             target_exists: Some(!dead),
             is_dead_entry: dead,
         }

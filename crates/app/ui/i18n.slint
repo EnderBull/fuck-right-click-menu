@@ -50,7 +50,7 @@ export global I18n {
     // Snapshot sidebar footer
     out property <string> snapshot-title: zh ? "自动快照保护" : "Snapshot Shield";
     out property <string> snapshot-unit: zh ? "份" : "saved";
-    out property <string> undo-latest-btn: zh ? "一键撤销上次改动" : "Undo Last Change";
+    out property <string> undo-latest-btn: zh ? "撤销最近手动改动" : "Undo Last Manual Edit";
     out property <string> view-history-btn: zh ? "查看完整操作记录" : "View History";
     out property <string> open-backups-btn: zh ? "打开备份目录" : "Open Backups";
 
@@ -144,7 +144,7 @@ export global I18n {
     out property <string> set-open-data-btn: zh ? "打开数据目录" : "Open Data Folder";
 
     out property <string> mcp-title: zh ? "本地 MCP 服务（Streamable HTTP）" : "Local MCP Server (Streamable HTTP)";
-    out property <string> mcp-desc: zh ? "开启后仅监听本机 127.0.0.1，可供 Antigravity、Cursor、Claude、Codex 等 AI Agent 直接用自然语言帮你新增、编辑或清理右键菜单" : "Listens strictly on 127.0.0.1 so AI Agents (Antigravity, Cursor, Claude, Codex) can safely manage context menus via natural language";
+    out property <string> mcp-desc: zh ? "服务只监听本机 127.0.0.1。每次运行默认只读，令牌只提供给可信客户端。" : "Listens on 127.0.0.1 only. Read-only by default for each session. Share tokens only with trusted clients.";
     out property <string> mcp-status-running: zh ? "运行中" : "Running";
     out property <string> mcp-status-stopped: zh ? "已停止" : "Stopped";
     out property <string> mcp-port-label: zh ? "监听端口" : "Listen Port";
@@ -156,8 +156,8 @@ export global I18n {
     out property <string> mcp-rotate-token-btn: zh ? "重置令牌" : "Rotate Token";
     out property <string> mcp-tools-title: zh ? "已开放的 MCP 工具与安全护栏" : "Exposed MCP Tools & Safety Guardrails";
     out property <string> mcp-tools-list: zh
-        ? "• list_context_menus / toggle_context_menu — 扫描与无损启停经典、COM、Win11、新建、发送到项\n• create_custom_menu / update_custom_menu / add_sendto_shortcut — 新增或编辑自定义右键与发送到项\n• list_templates / apply_template / export_preset / preview_preset — 一键管理实用模板与方案预设\n• delete_context_menu / clean_dead_entries / set_win11_menu_style — 清理失效残余与切换 Win11 菜单风格\n• list_snapshots / rollback_snapshot — 查询操作历史并一键回滚\n安全提示：AI 发起的所有写入均会先自动生成快照、锁定系统核心项，并在本界面实时刷新提示。"
-        : "• list_context_menus / toggle_context_menu — Inspect & losslessly toggle Classic, COM, Win11, ShellNew & SendTo\n• create_custom_menu / update_custom_menu / add_sendto_shortcut — Create or edit custom commands & SendTo shortcuts\n• list_templates / apply_template / export_preset / preview_preset — Manage practical templates & JSON presets\n• delete_context_menu / clean_dead_entries / set_win11_menu_style — Clean dead entries & switch Win11 menu style\n• list_snapshots / rollback_snapshot — Inspect history and undo any change\nSafety: Every AI write creates an automatic rollback snapshot, blocks critical system verbs, and updates this UI live.";
+        ? "• 只读　按软件查看、比对变更、诊断关联、查看守护状态和事件、预览批量操作\n• 标准　另可启停菜单、设置规则、执行守护检查和应用已确认的批量预览\n• 高级　另可创建或编辑命令、管理模板、删除、回滚及清理 Arke 缓存，须传入 confirm=true\n• 写入须传 request_id。超时可用 get_operation_result 查询。check_guard_rules 可能重新禁用菜单。"
+        : "• Read only · Inspect software, changes, dependencies, guard health and events. Preview batches.\n• Standard · Also toggle entries, manage rules, run checks and apply confirmed batches.\n• Advanced · Also edit commands, manage templates, delete, undo and clear Arke rows. Requires confirm=true.\n• Writes require request_id. Use get_operation_result after a timeout. check_guard_rules may re-block entries.";
 
     // Phase 5: Practical Templates & Portable JSON Presets
     out property <string> hub-title: zh ? "实用模板与方案中心" : "Templates & Presets";

@@ -1,6 +1,7 @@
 use frcm_core::{
-    handle_mcp_request_with_scripts_dir, resolve_portable_data_dir, ContextMenuScanner,
-    FileSnapshotStore, MenuEntry, MenuScope, MutationEngine, ProtectionLevel, SnapshotStore,
+    mcp::{dispatch, Access},
+    resolve_portable_data_dir, ContextMenuScanner, FileSnapshotStore, MenuEntry, MenuScope,
+    MutationEngine, ProtectionLevel, SnapshotStore,
 };
 use frcm_win_backend::{
     collect_probe_targets, notify_shell_assoc_changed, probe_com_titles_in_current_process,
@@ -66,7 +67,11 @@ fn main() {
             }
         }
         "internal-probe" => run_probe_titles(),
-        "mcp" => run_mcp_stdio(),
+        "mcp" => run_mcp_stdio(match args.get(1).map(String::as_str) {
+            Some("--standard") => Access::Standard,
+            Some("--advanced") => Access::Advanced,
+            _ => Access::ReadOnly,
+        }),
         "help" | "-h" | "--help" => print_usage(),
         other => {
             eprintln!("未知子命令: {other}");
@@ -399,9 +404,16 @@ fn run_snapshots() {
     match snaps.list() {
         Ok(list) if list.is_empty() => println!("暂无快照记录。"),
         Ok(list) => {
+            let book = snaps.guard_book().ok();
             for rec in list {
                 let state = if rec.rolled_back {
                     "已回滚"
+                } else if rec.pending() {
+                    "待恢复"
+                } else if book.as_ref().is_some_and(|b| rec.expired(b)) {
+                    "规则恢复记录已过期"
+                } else if rec.archive_only() || book.is_none() {
+                    "仅供核对"
                 } else {
                     "可回滚"
                 };
@@ -427,6 +439,17 @@ fn run_rollback(args: &[String]) {
     let (mut snaps, _, _) = open_snapshot_store();
     let mut sendto = WinSendToStore::new();
     let scripts = snaps.backups_dir().parent().unwrap().join("scripts");
+    if let Some(id) = args.first() {
+        if snaps
+            .load(id)
+            .and_then(|r| snaps.guard_book().map(|b| r.guarded(&b)))
+            .unwrap_or(true)
+            && !args.iter().any(|s| s == "--confirm-guard")
+        {
+            eprintln!("回滚可能改变关联保护，请核对后加 --confirm-guard / Review protection changes first");
+            std::process::exit(1);
+        }
+    }
     let mut engine = MutationEngine::new(&mut store, &mut snaps)
         .with_sendto(&mut sendto)
         .with_scripts_dir(scripts);
@@ -502,7 +525,7 @@ fn powershell_line_preamble_does_not_swallow_a_request() {
     assert_eq!(mcp_line(" \n"), "");
 }
 
-fn run_mcp_stdio() {
+fn run_mcp_stdio(access: Access) {
     let stdin = std::io::stdin();
     let mut stdout = std::io::stdout();
     let mut reg = WinRegistryStore::new();
@@ -531,13 +554,14 @@ fn run_mcp_stdio() {
         let Ok(req) = serde_json::from_str::<serde_json::Value>(trimmed) else {
             continue;
         };
-        let out = handle_mcp_request_with_scripts_dir(
+        let out = dispatch(
             &req,
             &mut reg,
             &env,
             &mut snaps,
             &mut sendto,
             Some(&scripts_dir),
+            access,
         );
         if out.mutated_action.is_some() {
             notify_shell_assoc_changed();
@@ -575,10 +599,10 @@ fn print_usage() {
     println!("  frcm clean-dead --yes              自动备份后批量清理失效残余项");
     println!("  frcm win11-style <classic|modern>  切换 Win11 经典/新版菜单风格");
     println!("  frcm snapshots                     查看历史自动备份快照");
-    println!("  frcm rollback [snapshot_id]        一键回滚最近一次或指定快照");
+    println!("  frcm rollback [snapshot_id] [--confirm-guard] 一键回滚最近一次或指定快照");
     println!("  frcm refresh-shell [--restart-explorer --yes]");
     println!(
-        "  frcm mcp                           以标准 stdio MCP Server 模式运行（供 AI Agent 调用）"
+        "  frcm mcp [--standard|--advanced]   默认只读，以标准 stdio MCP Server 模式运行（供 AI Agent 调用）"
     );
 }
 
@@ -609,6 +633,7 @@ fn loopback_status_rotation_and_shutdown() {
     let mut server = http_tests::McpHttpServer::start(
         port,
         old.clone(),
+        Access::ReadOnly,
         PathBuf::new(),
         PathBuf::new(),
         Arc::new(Mutex::new(())),

@@ -1,3 +1,4 @@
+use crate::management::History;
 use crate::model::RegistryHive;
 use crate::mutation::MutationError;
 use crate::reg_export::render_revert_reg_script;
@@ -62,6 +63,13 @@ pub struct SnapshotRecord {
     #[serde(default)]
     pub expected: Option<Vec<RevertOp>>,
     pub rolled_back: bool,
+    // None must serialize exactly like a v0.2 snapshot (including the signed bytes).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batch: Option<crate::mutation::journal::Journal>,
 }
 
 pub fn timestamp(seconds: u64, tz_offset_secs: i64) -> String {
@@ -80,6 +88,42 @@ pub fn timestamp(seconds: u64, tz_offset_secs: i64) -> String {
 }
 
 impl SnapshotRecord {
+    pub fn expired(&self, book: &GuardBook) -> bool {
+        !self.rolled_back
+            && !self.pending()
+            && self.origin.as_deref() == Some("batch_rules")
+            && !book.has_undo(&self.id)
+    }
+    pub fn archive_only(&self) -> bool {
+        self.expected.is_none() || (self.batch.is_none() && matches!(self.origin.as_deref(),Some("batch_rules"|"batch"))) ||
+        (self.identity.is_none() && self.origin.is_none() && self.operations.iter().any(|o|matches!(o,RevertOp::RestoreValue{path,name,..} if path.eq_ignore_ascii_case(crate::mutation::BLOCKED_EXTENSIONS_PATH)||matches!(name.as_str(),"LegacyDisable"|"ProgrammaticAccessOnly"))))
+    }
+    pub fn undoable(&self, book: &GuardBook) -> bool {
+        !self.rolled_back && !self.archive_only() && !self.expired(book)
+    }
+    pub fn guarded(&self, book: &crate::guard::GuardBook) -> bool {
+        self.pending()
+            || matches!(
+                self.origin.as_deref(),
+                Some("guard" | "pass" | "batch_rules")
+            )
+            || book
+                .events
+                .iter()
+                .any(|e| e.snapshot.as_deref() == Some(&self.id))
+            || book
+                .rules
+                .iter()
+                .any(|r| r.affected(&self.entry_ids, None, &self.operations))
+    }
+    pub fn quick_undo(&self, book: &crate::guard::GuardBook) -> bool {
+        matches!(self.origin.as_deref(), Some("manual" | "batch"))
+            && self.undoable(book)
+            && !self.guarded(book)
+    }
+    pub fn pending(&self) -> bool {
+        !self.rolled_back && self.batch.as_ref().is_some_and(|j| j.pending())
+    }
     /// Returns human-readable `(before, after)` state descriptions, automatically
     /// synthesizing them from `operations` for older snapshot files created before diff fields existed.
     pub fn resolved_before_after(&self, zh: bool) -> (String, String) {
@@ -332,6 +376,31 @@ pub fn new_snapshot_id() -> (String, u64) {
 
 use crate::guard::GuardBook;
 pub trait SnapshotStore {
+    fn track_pending(&mut self, _id: &str) -> Result<(), MutationError> {
+        Ok(())
+    }
+    fn check_pending(&self, except: Option<&str>) -> Result<(), MutationError> {
+        if let Some(r) = self
+            .list()?
+            .iter()
+            .find(|r| r.pending() && Some(r.id.as_str()) != except)
+        {
+            return Err(MutationError::RegistryError(format!(
+                "请先从历史恢复未完成批次 / Recover pending batch first: {}",
+                r.id
+            )));
+        }
+        Ok(())
+    }
+    fn ensure_guard_writable(&self) -> Result<(), MutationError> {
+        Ok(())
+    }
+    fn history(&self) -> Result<History, MutationError> {
+        Ok(History::default())
+    }
+    fn save_history(&mut self, _: &History) -> Result<(), MutationError> {
+        Err(MutationError::SnapshotFailed("History unsupported".into()))
+    }
     fn guard_book(&self) -> Result<GuardBook, MutationError> {
         Ok(GuardBook::default())
     }
@@ -356,6 +425,7 @@ pub trait SnapshotStore {
 pub struct FileSnapshotStore {
     backups_dir: PathBuf,
     guard_dir: Result<Option<PathBuf>, String>,
+    outdated: bool,
 }
 
 impl FileSnapshotStore {
@@ -363,6 +433,7 @@ impl FileSnapshotStore {
         Self {
             backups_dir,
             guard_dir: Ok(None),
+            outdated: false,
         }
     }
 
@@ -370,6 +441,13 @@ impl FileSnapshotStore {
     pub fn with_guard_dir(mut self, dir: Result<Option<PathBuf>, String>) -> Self {
         self.guard_dir = dir;
         self
+    }
+    pub fn with_outdated_guard(mut self, old: bool) -> Self {
+        self.outdated = old;
+        self
+    }
+    pub fn needs_upgrade(&self) -> bool {
+        self.outdated
     }
     fn book_path(&self) -> Result<PathBuf, MutationError> {
         match &self.guard_dir {
@@ -438,6 +516,11 @@ struct SignedRecord {
 
 #[cfg(windows)]
 fn record_digest(rec: &SnapshotRecord) -> Result<[u8; 32], MutationError> {
+    digest(rec)
+}
+
+#[cfg(windows)]
+pub(crate) fn digest<T: Serialize>(rec: &T) -> Result<[u8; 32], MutationError> {
     use windows_sys::Win32::Security::Cryptography::{
         CryptHashCertificate2, BCRYPT_SHA256_ALGORITHM,
     };
@@ -538,6 +621,85 @@ fn decode_record(content: &str) -> Result<SnapshotRecord, MutationError> {
 }
 
 impl SnapshotStore for FileSnapshotStore {
+    // Every transaction registers the ID before the signed snapshot enters an
+    // in-progress stage. A stale pointer to a completed record is harmless.
+    fn track_pending(&mut self, id: &str) -> Result<(), MutationError> {
+        validate_snapshot_id(id)?;
+        self.check_pending(Some(id))?;
+        let p = self.safe_snapshot_path("pending-batch", "dat")?;
+        let bytes = id.as_bytes().to_vec();
+        #[cfg(windows)]
+        let bytes = protect_bytes(&mut bytes.to_vec(), true)?;
+        atomic_write(&p, &bytes, true).map_err(|e| MutationError::SnapshotFailed(e.to_string()))
+    }
+    fn check_pending(&self, except: Option<&str>) -> Result<(), MutationError> {
+        let p = self.safe_snapshot_path("pending-batch", "dat")?;
+        let fail = |e: std::io::Error| MutationError::SnapshotFailed(e.to_string());
+        if !p.try_exists().map_err(fail)? {
+            if let Some(r) = self
+                .list()?
+                .iter()
+                .find(|r| r.pending() && Some(r.id.as_str()) != except)
+            {
+                return Err(MutationError::RegistryError(format!(
+                    "请先从历史恢复未完成批次 / Recover pending batch first: {}",
+                    r.id
+                )));
+            }
+            return Ok(());
+        }
+        if p.metadata().map_err(fail)?.len() > 4096 {
+            return Err(MutationError::SnapshotFailed(
+                "Invalid recovery index".into(),
+            ));
+        }
+        let bytes = std::fs::read(p).map_err(fail)?;
+        #[cfg(windows)]
+        let bytes = protect_bytes(&mut bytes.to_vec(), false)?;
+        let id = std::str::from_utf8(&bytes)
+            .map_err(|e| MutationError::SnapshotFailed(e.to_string()))?;
+        if id != "idle" && Some(id) != except && self.load(id)?.pending() {
+            return Err(MutationError::RegistryError(format!(
+                "请先从历史恢复未完成批次 / Recover pending batch first: {id}"
+            )));
+        }
+        Ok(())
+    }
+    fn ensure_guard_writable(&self) -> Result<(), MutationError> {
+        if self.outdated {
+            return Err(MutationError::SnapshotFailed(
+                "登录守护需升级 / Sign-in guard update required".into(),
+            ));
+        }
+        self.book_path().map(|_| ())
+    }
+    fn history(&self) -> Result<History, MutationError> {
+        let p = self.safe_snapshot_path("management-v1", "dat")?;
+        let fail = |e: std::io::Error| MutationError::SnapshotFailed(e.to_string());
+        if !p.try_exists().map_err(fail)? {
+            return Ok(History::default());
+        }
+        if p.metadata().map_err(fail)?.len() > 16 * 1024 * 1024 {
+            return Err(MutationError::SnapshotFailed("History too large".into()));
+        }
+        let raw = std::fs::read(p).map_err(fail)?;
+        #[cfg(windows)]
+        let raw = protect_bytes(&mut raw.to_vec(), false)?;
+        serde_json::from_slice(&raw).map_err(|e| MutationError::SnapshotFailed(e.to_string()))
+    }
+    fn save_history(&mut self, h: &History) -> Result<(), MutationError> {
+        let p = self.safe_snapshot_path("management-v1", "dat")?;
+        let fail = |e: std::io::Error| MutationError::SnapshotFailed(e.to_string());
+        std::fs::create_dir_all(&self.backups_dir).map_err(fail)?;
+        let raw =
+            serde_json::to_vec(h).map_err(|e| MutationError::SnapshotFailed(e.to_string()))?;
+        #[cfg(windows)]
+        let raw = protect_bytes(&mut raw.to_vec(), true)?;
+        if raw.len() > 16 * 1024 * 1024 {
+            return Err(MutationError::SnapshotFailed("History too large".into()));
+        }
+        atomic_write(&p, &raw, true).map_err(fail)
+    }
     fn guard_book(&self) -> Result<GuardBook, MutationError> {
         let path = self.book_path()?;
         let fail = |e: std::io::Error| MutationError::SnapshotFailed(e.to_string());
@@ -555,6 +717,9 @@ impl SnapshotStore for FileSnapshotStore {
     }
 
     fn save_guards(&mut self, book: &GuardBook) -> Result<(), MutationError> {
+        if self.outdated {
+            return Err(MutationError::SnapshotFailed("请先关闭旧登录守护并从新版便携程序重新开启 / Re-enable sign-in from the new portable app".into()));
+        }
         let path = self.book_path()?;
         let fail = |e: std::io::Error| MutationError::SnapshotFailed(e.to_string());
         std::fs::create_dir_all(&self.backups_dir).map_err(fail)?;
@@ -643,17 +808,26 @@ impl SnapshotStore for FileSnapshotStore {
     fn update(&mut self, rec: SnapshotRecord) -> Result<(), MutationError> {
         let path = self.safe_snapshot_path(&rec.id, "json")?;
         atomic_write(&path, &encode_record(&rec)?, true)
-            .map_err(|e| MutationError::SnapshotFailed(e.to_string()))
+            .map_err(|e| MutationError::SnapshotFailed(e.to_string()))?;
+        if rec.batch.is_some() && !rec.pending() {
+            // No outstanding mutation. A crash before clearing is safe because
+            // check_pending verifies the final state of the signed record.
+            let _ = self.track_pending("idle");
+        }
+        Ok(())
     }
 }
 
 /// In-memory snapshot store for fast deterministic unit tests.
 #[derive(Debug, Default, Clone)]
 pub struct MemorySnapshotStore {
+    pub history: History,
     pub guard: GuardBook,
     pub records: Vec<SnapshotRecord>,
     pub reg_scripts: Vec<(String, String)>,
     pub fail_on_save: bool,
+    pub fail_rules: bool,
+    pub fail_final_mark: bool,
 }
 
 impl MemorySnapshotStore {
@@ -663,10 +837,22 @@ impl MemorySnapshotStore {
 }
 
 impl SnapshotStore for MemorySnapshotStore {
+    fn history(&self) -> Result<History, MutationError> {
+        Ok(self.history.clone())
+    }
+    fn save_history(&mut self, h: &History) -> Result<(), MutationError> {
+        self.history = h.clone();
+        Ok(())
+    }
     fn guard_book(&self) -> Result<GuardBook, MutationError> {
         Ok(self.guard.clone())
     }
     fn save_guards(&mut self, book: &GuardBook) -> Result<(), MutationError> {
+        if self.fail_rules {
+            return Err(MutationError::SnapshotFailed(
+                "simulated guard save failure".into(),
+            ));
+        }
         self.guard = book.clone();
         Ok(())
     }
@@ -699,6 +885,11 @@ impl SnapshotStore for MemorySnapshotStore {
     }
 
     fn update(&mut self, rec: SnapshotRecord) -> Result<(), MutationError> {
+        if self.fail_final_mark && rec.rolled_back {
+            return Err(MutationError::SnapshotFailed(
+                "simulated mark failure".into(),
+            ));
+        }
         let pos = self
             .records
             .iter()

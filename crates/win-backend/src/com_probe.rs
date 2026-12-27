@@ -95,6 +95,12 @@ pub fn sample(kind: &str) -> Result<Vec<String>, String> {
         "folder" => windows.join("System32"),
         "file" => windows.join("win.ini"),
         "image" => windows.join(r"Web\Wallpaper\Windows\img0.jpg"),
+        "video" | "zip" => {
+            let nonce = std::env::var("FRCM_SAMPLE_NONCE").map_err(|_| "Missing sample")?;
+            let file = crate::menu_check::sample_path(kind, &nonce).map_err(|e| e.to_string())?;
+            frcm_core::snapshot::reject_links(&file).map_err(|e| e.to_string())?;
+            file
+        }
         _ => return Err("Unknown sample".into()),
     };
     if !p.exists() {

@@ -15,11 +15,16 @@ pub(super) struct State {
 }
 
 pub(super) struct Info {
+    history: Result<(frcm_core::management::History, u64), String>,
+    outdated: bool,
     book: Result<GuardBook, String>,
     login: Result<frcm_win_backend::login::LoginState, String>,
 }
-pub(super) fn info(dir: &std::path::Path) -> Info {
+pub(super) fn info(dir: &std::path::Path, report: &ScanReport) -> Info {
+    let mut store = frcm_win_backend::login::store(dir.to_owned());
     Info {
+        history: manage::scan(&mut store, report),
+        outdated: store.needs_upgrade(),
         book: frcm_win_backend::login::store(dir.to_owned())
             .guard_book()
             .map_err(|e| e.to_string()),
@@ -27,6 +32,7 @@ pub(super) fn info(dir: &std::path::Path) -> Info {
     }
 }
 pub(super) struct Notice {
+    preview: Option<Box<frcm_core::mutation::batch::Preview>>,
     text: String,
     alert: bool,
     refresh: bool,
@@ -40,8 +46,14 @@ fn tr(zh: bool, cn: &str, en: &str) -> String {
         en.into()
     }
 }
-fn state(key: &str, zh: bool) -> String {
+pub(super) fn state(key: &str, zh: bool) -> String {
     let (cn, en) = match key {
+        "allowed" => ("临时放行", "Allowed temporarily"),
+        "expired" => ("放行到期", "Pass expired"),
+        "new_app_menu" => ("软件新增菜单", "New app menu"),
+        "watch_app" => ("关注软件", "Watching app"),
+        "unwatch_app" => ("不再关注软件", "Unwatched app"),
+        "batch_undo" => ("撤销批量操作", "Batch undone"),
         "protected" => ("已保护", "Protected"),
         "reblocked" => ("已重新禁用", "Blocked again"),
         "missing" => ("注册项暂时不存在", "Registration missing"),
@@ -75,9 +87,45 @@ pub(super) fn execute(
         alert: false,
         refresh: false,
         sample: None,
+        preview: None,
     };
     let mut changed = false;
     match cmd {
+        "source" | "location" => {
+            let report = fresh_report();
+            let path = report
+                .entries
+                .iter()
+                .find(|e| e.id == arg)
+                .and_then(|e| e.target_path.as_deref())
+                .ok_or("无可验证的文件 / No local file")?;
+            if cmd == "location" {
+                let binary =
+                    frcm_win_backend::source::local_binary(path).map_err(|e| e.to_string())?;
+                let dir = binary.parent().ok_or("Missing directory")?;
+                open_folder_in_explorer(dir).map_err(err)?;
+                note.text = dir.display().to_string();
+            } else {
+                let (product, signer) =
+                    frcm_win_backend::source::inspect(path).map_err(|e| e.to_string())?;
+                note.text = format!(
+                    "{} · {} {} · {}",
+                    product,
+                    tr(zh, "签名人线索（未验证）", "Embedded signer (unverified)"),
+                    signer.as_deref().unwrap_or("—"),
+                    path
+                );
+            }
+        }
+        "manage" => {
+            note.preview = manage::work(&mut snaps, &mut reg, arg)?;
+            note.refresh = note.preview.is_none();
+            note.text = if note.refresh {
+                tr(zh, "已保存", "Saved")
+            } else {
+                tr(zh, "请核对预览", "Review preview")
+            };
+        }
         "auto" | "notify" => {
             let p = if cmd == "auto" {
                 Policy::Auto
@@ -88,18 +136,48 @@ pub(super) fn execute(
             note.text = state("armed", zh);
             note.refresh = true;
         }
+        "remove_restore" | "remove_keep" => {
+            changed = guard::remove_pass(
+                &mut reg,
+                &mut snaps,
+                &fresh_report(),
+                arg,
+                cmd == "remove_restore",
+            )
+            .map_err(err)?;
+            note.text = state("removed", zh);
+            note.refresh = true;
+        }
         "remove" => {
             guard::remove(&mut snaps, arg).map_err(err)?;
             note.text = state("removed", zh);
             note.refresh = true;
         }
-        "check" | "watch" | "startup" => {
-            if snaps.guard_book().map_err(err)?.rules.is_empty() {
+        "check" | "watch" | "startup" | "closing" => {
+            snaps.check_pending(None).map_err(err)?;
+            if snaps.needs_upgrade() {
+                note.text = tr(zh, "请更新登录守护", "Update sign-in guard");
+                return Ok(note);
+            }
+            let b = snaps.guard_book().map_err(err)?;
+            if (b.rules.is_empty() && b.watching.is_empty())
+                || (cmd == "closing" && !b.rules.iter().any(|r| r.until == Some(0)))
+            {
                 note.text = tr(zh, "暂无规则", "No rules");
                 return Ok(note);
             }
-            let result =
-                guard::check(&mut reg, &mut snaps, &fresh_report(), guard::now()).map_err(err)?;
+            let result = guard::run(
+                &mut reg,
+                &mut snaps,
+                &fresh_report(),
+                guard::now(),
+                match cmd {
+                    "startup" => guard::Run::Startup,
+                    "closing" => guard::Run::Closing,
+                    _ => guard::Run::Normal,
+                },
+            )
+            .map_err(err)?;
             changed = result.disabled > 0;
             note.alert = changed || result.alerts > 0 || !result.failures.is_empty();
             note.refresh = result.updated || cmd != "watch";
@@ -171,6 +249,14 @@ pub(super) fn execute(
 
 impl Controller {
     pub(super) fn guard_info(&mut self, ui: &AppWindow, info: Info) {
+        ui.set_guard_outdated(info.outdated);
+        match info.history {
+            Ok((h, bytes)) => {
+                self.desk.history = h;
+                self.desk.bytes = bytes;
+            }
+            Err(e) => self.show_toast(ui, e, true, false),
+        }
         match info.login {
             Ok(status) => {
                 use frcm_win_backend::login::LoginState;
@@ -205,24 +291,15 @@ impl Controller {
             }
         }
         self.guard.retry.stop();
-        if self.guard.tray.is_some() {
-            let now = guard::now();
-            let pending = self
-                .guard
-                .book
-                .rules
-                .iter()
-                .filter(|r| r.policy == Policy::Auto && r.state == "cooldown")
-                .filter_map(|r| r.last_attempt)
-                .map(|last| guard::COOLDOWN_SECONDS.saturating_sub(now.saturating_sub(last)))
-                .min();
+        {
+            let pending = self.guard.book.delay(guard::now());
             if let Some(wait) = pending {
                 let weak = ui.as_weak();
                 self.guard.retry.start(
                     slint::TimerMode::SingleShot,
                     Duration::from_secs(wait.max(1)),
                     move || {
-                        if let Some(ui) = weak.upgrade().filter(|ui| ui.get_guard_tray()) {
+                        if let Some(ui) = weak.upgrade() {
                             ui.invoke_guard_action("watch".into(), "".into());
                         }
                     },
@@ -311,7 +388,16 @@ impl Controller {
         let silent = matches!(cmd.as_str(), "startup" | "watch");
         let (text, alert, error) = match res {
             Ok(note) => {
+                if cmd == "source" && ui.get_active_nav() == 10 {
+                    ui.set_desk_summary(note.text.clone().into())
+                }
+                if note.preview.is_some() && ui.get_active_nav() == 10 {
+                    self.desk.preview = note.preview;
+                    self.sync_desk(ui)
+                }
                 if let Some((cache, labels)) = note.sample {
+                    self.desk.observations = Some((cache, labels.clone()));
+                    self.sync_desk(ui);
                     ui.set_cache_view(cache);
                     ui.set_observed_rows(ModelRc::new(VecModel::from(
                         labels
@@ -345,7 +431,7 @@ impl Controller {
             self.guard_job(ui, "watch", "")
         }
     }
-    fn guard_job(&mut self, ui: &AppWindow, cmd: &str, arg: &str) {
+    pub(super) fn guard_job(&mut self, ui: &AppWindow, cmd: &str, arg: &str) {
         if ui.get_guard_busy() {
             if cmd == "watch" {
                 self.guard.recheck = true

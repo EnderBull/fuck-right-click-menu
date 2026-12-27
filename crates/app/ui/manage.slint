@@ -1,0 +1,86 @@
+import { ListView, LineEdit } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import { I18n } from "i18n.slint";
+import { ActionButton } from "components.slint";
+
+export struct DeskRow {
+    id:string, title:string, detail:string, tag:string, active:bool, alert:bool, extra:string,
+}
+export struct DeskButton { key:string, label:string, primary:bool }
+component Toolbar inherits HorizontalLayout {
+    in property <[DeskButton]> buttons;
+    in property <bool> busy;
+    callback action(string);
+    spacing: 6px;
+    for btn in buttons: ActionButton {
+        label: btn.label;
+        primary: btn.primary;
+        disabled: root.busy;
+        clicked => { root.action(btn.key); }
+    }
+}
+export component ManagePanel inherits VerticalLayout {
+    in property <[DeskRow]> rows;
+    in property <[DeskButton]> actions;
+    in property <[DeskButton]> more;
+    in property <string> heading;
+    in property <string> summary;
+    in property <bool> busy;
+    in property <bool> editing;
+    in-out property <string> note;
+    callback action(string,string);
+    padding-left: 18px;
+    padding-right: 18px;
+    padding-top: 14px;
+    padding-bottom: 10px;
+    spacing: 9px;
+    HorizontalLayout {
+        spacing: 8px;
+        Text { font-size: 17px; font-weight: 650; color: Theme.text-primary; text: root.heading; overflow: elide; horizontal-stretch: 1; }
+        Text { color: Theme.accent; font-size: 12px; vertical-alignment: center; text: root.busy ? (I18n.zh ? "处理中…" : "Working…") : root.rows.length + (I18n.zh ? " 项" : " items"); }
+    }
+    Rectangle {
+        background: Theme.bg-sidebar; border-radius: 8px; border-width: 1px; border-color: Theme.border;
+        VerticalLayout {
+            padding: 10px; spacing: 9px;
+            Text { text: root.summary; font-size: 13px; color: Theme.text-secondary; wrap: char-wrap; overflow: elide; max-height: 68px; }
+            if root.actions.length > 0: Toolbar { buttons: root.actions; busy: root.busy; action(k)=>{root.action(k,"");} }
+            if root.more.length > 0: Toolbar { buttons: root.more; busy: root.busy; action(k)=>{root.action(k,"");} }
+            if root.editing: HorizontalLayout {
+                spacing: 8px;
+                LineEdit { text <=> root.note; placeholder-text: I18n.zh ? "快照备注（最多 120 字）" : "Snapshot note (120 characters)"; horizontal-stretch: 1; }
+                ActionButton { label: I18n.zh ? "保存备注" : "Save note"; disabled: root.busy; clicked=>{root.action("save_note",root.note);} }
+            }
+        }
+    }
+    if root.rows.length == 0: Text {
+        vertical-stretch: 1; text: I18n.zh ? "当前没有匹配记录" : "No matching records";
+        horizontal-alignment: center; vertical-alignment: center; font-size: 14px; color: Theme.text-muted;
+    }
+    if root.rows.length > 0: ListView {
+        vertical-stretch: 1;
+        for row in root.rows : Rectangle {
+            height: 76px;
+            Rectangle {
+                width: max(240px,parent.width - 8px); height: parent.height - 6px;
+                background: row.active ? Theme.accent-soft : hit.has-hover ? Theme.bg-card-hover : Theme.bg-card;
+                border-radius: 8px; border-width: 1px; border-color: row.active ? Theme.accent : Theme.border;
+                animate background { duration: Theme.dur-fast; easing: ease-out; }
+                hit := TouchArea { enabled: !root.busy; mouse-cursor: pointer; clicked=>{root.action("row",row.id);} }
+                HorizontalLayout {
+                    padding-left: 14px; padding-right: 10px; spacing: 10px;
+                    VerticalLayout {
+                        horizontal-stretch: 1; padding-top: 8px; padding-bottom: 7px; spacing: 3px;
+                        Text { text: row.title; font-size: 14px; font-weight: 600; color: Theme.text-primary; overflow: elide; }
+                        Text { text: row.detail; font-size: 12px; color: Theme.text-secondary; overflow: elide; wrap: char-wrap; }
+                    }
+                    Text { text: row.tag; font-size: 12px; color: row.alert ? Theme.danger : Theme.accent; vertical-alignment: center; overflow: elide; max-width: 160px; }
+                    if row.extra != "": VerticalLayout {
+                        alignment: center;
+                        ActionButton { fit-content: true; label: row.extra; disabled: root.busy; clicked=>{root.action("extra",row.id);} }
+                    }
+                }
+            }
+        }
+    }
+}

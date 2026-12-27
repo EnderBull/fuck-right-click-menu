@@ -58,6 +58,50 @@ where
     S: SnapshotStore,
     T: SendToStore,
 {
+    dispatch(
+        raw,
+        reg,
+        env,
+        snapshots,
+        sendto,
+        scripts_dir,
+        Access::ReadOnly,
+    )
+}
+mod manage;
+mod session;
+use crate::mutation::batch::Tickets;
+pub use manage::Access;
+pub use session::HttpSession;
+pub fn dispatch<R: RegistryStore, E: SystemEnvView, S: SnapshotStore, T: SendToStore>(
+    raw: &Value,
+    reg: &mut R,
+    env: &E,
+    snapshots: &mut S,
+    sendto: &mut T,
+    scripts_dir: Option<&Path>,
+    access: Access,
+) -> McpDispatchOutput {
+    static TICKETS: std::sync::LazyLock<[Tickets; 3]> = std::sync::LazyLock::new(Default::default);
+    dispatch_in(
+        raw,
+        reg,
+        env,
+        snapshots,
+        sendto,
+        scripts_dir,
+        (access, &TICKETS[access as usize]),
+    )
+}
+fn dispatch_in<R: RegistryStore, E: SystemEnvView, S: SnapshotStore, T: SendToStore>(
+    raw: &Value,
+    reg: &mut R,
+    env: &E,
+    snapshots: &mut S,
+    sendto: &mut T,
+    scripts_dir: Option<&Path>,
+    (access, tickets): (Access, &Tickets),
+) -> McpDispatchOutput {
     let id = raw.get("id").cloned();
     let Some(method) = raw.get("method").and_then(Value::as_str) else {
         return McpDispatchOutput {
@@ -118,7 +162,7 @@ where
             requires_explorer_restart: false,
         },
         "tools/list" => McpDispatchOutput {
-            response: Some(jsonrpc_ok(id, json!({ "tools": mcp_tool_definitions() }))),
+            response: Some(jsonrpc_ok(id, json!({ "tools": definitions(access) }))),
             mutated_action: None,
             requires_explorer_restart: false,
         },
@@ -135,7 +179,23 @@ where
                 .cloned()
                 .unwrap_or_else(|| json!({}));
             let (tool_res, mutated_action, requires_explorer_restart) =
-                execute_tool(name, &args, reg, env, snapshots, sendto, scripts_dir);
+                if manage::permitted(name, &args, access) {
+                    execute_tool(
+                        name,
+                        &args,
+                        reg,
+                        env,
+                        snapshots,
+                        sendto,
+                        (scripts_dir, tickets),
+                    )
+                } else {
+                    (
+                        tool_err("Access denied or explicit confirmation missing"),
+                        None,
+                        false,
+                    )
+                };
             McpDispatchOutput {
                 response: Some(jsonrpc_ok(id, tool_res)),
                 mutated_action,
@@ -155,211 +215,218 @@ where
 }
 
 pub fn mcp_tool_definitions() -> Value {
-    json!([
-        {
-            "name":"list_guard_rules","description":"List this profile's guard rules, pending review and recent events.",
-            "inputSchema":{"type":"object","properties":{}}
-        },{
-            "name":"set_guard_rule","description":"Protect an already disabled, noncritical classic or modern entry. Auto re-disables exact matches only.",
-            "inputSchema":{"type":"object","properties":{"id":{"type":"string"},"policy":{"type":"string","enum":["auto","notify"]}},"required":["id","policy"]}
-        },{
-            "name":"remove_guard_rule","description":"Stop guarding. Does not enable the menu.",
-            "inputSchema":{"type":"object","properties":{"id":{"type":"string"}},"required":["id"]}
-        },{
-            "name":"check_guard_rules","description":"Check the live scan and apply existing auto rules with snapshots. Never enroll new entries.",
-            "inputSchema":{"type":"object","properties":{}}
-        },{
-            "name":"hide_library_menu","description":"Use the reversible current-user Library Location override on the exact supported system handler.",
-            "inputSchema":{"type":"object","properties":{"id":{"type":"string"},"confirm":{"type":"boolean"}},"required":["id","confirm"]}
-        },{
-            "name":"inspect_menu","description":"Read visible classic Explorer popup labels, the Arke cache or a fixed sample in a non-elevated CLI. A missing caption is not proof of global disablement.",
-            "inputSchema":{"type":"object","properties":{"sample":{"type":"string","enum":["explorer","folder","file","image","arke_folder","arke_all"]},"label":{"type":"string"}},"required":["sample"]}
-        },{
-            "name":"forget_arke_label","description":"With Arke closed, back up its menu-rows cache and forget an exact caption across item types. Does not change menu settings.",
-            "inputSchema":{"type":"object","properties":{"label":{"type":"string"},"confirm":{"type":"boolean"}},"required":["label","confirm"]}
-        },{
-            "name": "list_context_menus",
-            "description": "Scan and list Windows context menu entries (classic shell, COM handlers, Windows 11 modern extensions, ShellNew, and SendTo). Supports filtering by scope, query keyword, disabled/dead/third-party flags.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "scope": {
-                        "type": "string",
-                        "description": "Optional scope filter: all, file, directory, directory_bg, folder, drive, desktop_bg, win11_modern, shell_new, send_to"
-                    },
-                    "query": {
-                        "type": "string",
-                        "description": "Optional case-insensitive substring matched against display name, source app, raw key, or registry path"
-                    },
-                    "only_third_party": { "type": "boolean" },
-                    "only_disabled": { "type": "boolean" },
-                    "only_dead": { "type": "boolean" },
-                    "limit": {
-                        "type": "integer",
-                        "description": "Maximum number of entries to return (default 50, max 200)"
+    definitions(Access::ReadOnly)
+}
+fn definitions(access: Access) -> Value {
+    manage::definitions(
+        json!([
+            {
+                "name":"list_guard_rules","description":"List this profile's guard rules, pending review and recent events.",
+                "inputSchema":{"type":"object","properties":{}}
+            },{
+                "name":"set_guard_rule","description":"Protect an already disabled, noncritical classic or modern entry. Auto re-disables exact matches only.",
+                "inputSchema":{"type":"object","properties":{"id":{"type":"string"},"policy":{"type":"string","enum":["auto","notify"]}},"required":["id","policy"]}
+            },{
+                "name":"remove_guard_rule","description":"Stop guarding. Does not enable the menu.",
+                "inputSchema":{"type":"object","properties":{"id":{"type":"string"},"pass_action":{"type":"string","enum":["restore","keep_enabled"],"description":"For an active pass only. Restore the block or keep enabled, then remove the rule. Requires confirm."},"confirm":{"type":"boolean"}},"required":["id"]}
+            },{
+                "name":"check_guard_rules","description":"Check the live scan and apply existing auto rules with snapshots. Never enroll new entries.",
+                "inputSchema":{"type":"object","properties":{}}
+            },{
+                "name":"hide_library_menu","description":"Use the reversible current-user Library Location override on the exact supported system handler.",
+                "inputSchema":{"type":"object","properties":{"id":{"type":"string"},"confirm":{"type":"boolean"}},"required":["id","confirm"]}
+            },{
+                "name":"inspect_menu","description":"Read visible classic Explorer popup labels, the Arke cache or a fixed sample in a non-elevated CLI. A missing caption is not proof of global disablement.",
+                "inputSchema":{"type":"object","properties":{"sample":{"type":"string","enum":["explorer","folder","file","image","zip","video","arke_folder","arke_all"]},"label":{"type":"string"}},"required":["sample"]}
+            },{
+                "name":"forget_arke_label","description":"With Arke closed, back up its menu-rows cache and forget an exact caption across item types. Does not change menu settings.",
+                "inputSchema":{"type":"object","properties":{"label":{"type":"string"},"confirm":{"type":"boolean"}},"required":["label","confirm"]}
+            },{
+                "name": "list_context_menus",
+                "description": "Scan and list Windows context menu entries (classic shell, COM handlers, Windows 11 modern extensions, ShellNew, and SendTo). Supports filtering by scope, query keyword, disabled/dead/third-party flags.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "scope": {
+                            "type": "string",
+                            "description": "Optional scope filter: all, file, directory, directory_bg, folder, drive, desktop_bg, win11_modern, shell_new, send_to"
+                        },
+                        "query": {
+                            "type": "string",
+                            "description": "Optional case-insensitive substring matched against display name, source app, raw key, or registry path"
+                        },
+                        "only_third_party": { "type": "boolean" },
+                        "only_disabled": { "type": "boolean" },
+                        "only_dead": { "type": "boolean" },
+                        "limit": {
+                            "type": "integer",
+                            "description": "Maximum number of entries to return (default 50, max 200)"
+                        }
                     }
                 }
-            }
-        },
-        {
-            "name": "toggle_context_menu",
-            "description": "Losslessly enable or disable a context menu item by its ID (supports classic shell, classic COM, Win11 modern extensions, ShellNew, and SendTo). Automatically saves a rollback snapshot first and blocks SystemCritical items.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "id": { "type": "string", "description": "Entry ID returned by list_context_menus" },
-                    "enabled": { "type": "boolean", "description": "true to enable/restore, false to losslessly disable/hide" }
-                },
-                "required": ["id", "enabled"]
-            }
-        },
-        {
-            "name": "create_custom_menu",
-            "description": "Create a new user-scoped custom Windows context menu command under HKCU with automatic rollback snapshot.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "display_name": { "type": "string", "description": "Visible menu caption shown on right-click" },
-                    "scope": {
-                        "type": "string",
-                        "enum": ["file", "directory", "directory_bg", "desktop_bg"],
-                        "description": "Where the menu appears: file (*), directory, directory_bg, or desktop_bg"
+            },
+            {
+                "name": "toggle_context_menu",
+                "description": "Losslessly enable or disable a context menu item by its ID (supports classic shell, classic COM, Win11 modern extensions, ShellNew, and SendTo). Automatically saves a rollback snapshot first and blocks SystemCritical items.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "id": { "type": "string", "description": "Entry ID returned by list_context_menus" },
+                        "enabled": { "type": "boolean", "description": "true to enable/restore, false to losslessly disable/hide" },
+                        "confirm": {"type":"boolean","description":"Confirm impact on shared entries or an active guard rule"}
                     },
-                    "command": {
-                        "type": "string",
-                        "description": "Executable command line, e.g. \"C:\\\\Windows\\\\notepad.exe\" \"%1\" (use \"%1\" for file/directory or \"%V\" for directory_bg/desktop_bg)"
+                    "required": ["id", "enabled"]
+                }
+            },
+            {
+                "name": "create_custom_menu",
+                "description": "Create a new user-scoped custom Windows context menu command under HKCU with automatic rollback snapshot.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "display_name": { "type": "string", "description": "Visible menu caption shown on right-click" },
+                        "scope": {
+                            "type": "string",
+                            "enum": ["file", "directory", "directory_bg", "desktop_bg"],
+                            "description": "Where the menu appears: file (*), directory, directory_bg, or desktop_bg"
+                        },
+                        "command": {
+                            "type": "string",
+                            "description": "Executable command line, e.g. \"C:\\\\Windows\\\\notepad.exe\" \"%1\" (use \"%1\" for file/directory or \"%V\" for directory_bg/desktop_bg)"
+                        },
+                        "icon_location": { "type": "string", "description": "Optional icon file or binary resource like C:\\\\Windows\\\\notepad.exe,0" },
+                        "extended_shift_only": { "type": "boolean", "description": "Only show when holding Shift while right-clicking" },
+                        "position": { "type": "string", "enum": ["default", "top", "bottom"] }
                     },
-                    "icon_location": { "type": "string", "description": "Optional icon file or binary resource like C:\\\\Windows\\\\notepad.exe,0" },
-                    "extended_shift_only": { "type": "boolean", "description": "Only show when holding Shift while right-clicking" },
-                    "position": { "type": "string", "enum": ["default", "top", "bottom"] }
-                },
-                "required": ["display_name", "scope", "command"]
-            }
-        },
-        {
-            "name": "update_custom_menu",
-            "description": "Edit an existing non-critical classic shell context menu entry (name, command, icon, shift-only, position) after automatically saving a full backup snapshot.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "id": { "type": "string", "description": "ClassicShell entry ID returned by list_context_menus" },
-                    "display_name": { "type": "string" },
-                    "command": { "type": "string" },
-                    "icon_location": { "type": "string", "description": "Empty string clears explicit icon" },
-                    "extended_shift_only": { "type": "boolean" },
-                    "position": { "type": "string", "enum": ["default", "top", "bottom"] }
-                },
-                "required": ["id", "display_name", "command"]
-            }
-        },
-        {
-            "name": "add_sendto_shortcut",
-            "description": "Add a new program shortcut (.lnk) to the Windows 'Send to' menu with full snapshot rollback support.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "display_name": { "type": "string", "description": "Shortcut name shown in Send To menu" },
-                    "target_path": { "type": "string", "description": "Full path to target executable or folder" },
-                    "arguments": { "type": "string", "description": "Optional command-line arguments" }
-                },
-                "required": ["display_name", "target_path"]
-            }
-        },
-        {
-            "name": "delete_context_menu",
-            "description": "Backup (JSON + .reg / file bytes) and delete a non-critical ClassicShell, ClassicCom, or SendTo entry. Requires confirm=true.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "id": { "type": "string" },
-                    "confirm": { "type": "boolean", "description": "Must be true to perform deletion" }
-                },
-                "required": ["id", "confirm"]
-            }
-        },
-        {
-            "name": "clean_dead_entries",
-            "description": "Backup and remove orphaned classic context menu entries whose target executable/DLL no longer exists. Requires confirm=true.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "confirm": { "type": "boolean", "description": "Must be true to execute cleanup" }
-                },
-                "required": ["confirm"]
-            }
-        },
-        {
-            "name": "set_win11_menu_style",
-            "description": "Switch Windows 11 File Explorer right-click menu between 'classic' and 'modern' style (with automatic rollback snapshot).",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "style": { "type": "string", "enum": ["classic", "modern"] }
-                },
-                "required": ["style"]
-            }
-        },
-        {
-            "name": "list_snapshots",
-            "description": "List recent automatic backup snapshots and operation history (showing before/after diffs and rollback availability).",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "limit": { "type": "integer", "description": "Maximum records to return (default 20)" }
+                    "required": ["display_name", "scope", "command"]
+                }
+            },
+            {
+                "name": "update_custom_menu",
+                "description": "Edit an existing non-critical classic shell context menu entry (name, command, icon, shift-only, position) after automatically saving a full backup snapshot.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "id": { "type": "string", "description": "ClassicShell entry ID returned by list_context_menus" },
+                        "display_name": { "type": "string" },
+                        "command": { "type": "string" },
+                        "icon_location": { "type": "string", "description": "Empty string clears explicit icon" },
+                        "extended_shift_only": { "type": "boolean" },
+                        "position": { "type": "string", "enum": ["default", "top", "bottom"] }
+                    },
+                    "required": ["id", "display_name", "command"]
+                }
+            },
+            {
+                "name": "add_sendto_shortcut",
+                "description": "Add a new program shortcut (.lnk) to the Windows 'Send to' menu with full snapshot rollback support.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "display_name": { "type": "string", "description": "Shortcut name shown in Send To menu" },
+                        "target_path": { "type": "string", "description": "Full path to target executable or folder" },
+                        "arguments": { "type": "string", "description": "Optional command-line arguments" }
+                    },
+                    "required": ["display_name", "target_path"]
+                }
+            },
+            {
+                "name": "delete_context_menu",
+                "description": "Backup (JSON + .reg / file bytes) and delete a non-critical ClassicShell, ClassicCom, or SendTo entry. Requires confirm=true.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "id": { "type": "string" },
+                        "confirm": { "type": "boolean", "description": "Must be true to perform deletion" }
+                    },
+                    "required": ["id", "confirm"]
+                }
+            },
+            {
+                "name": "clean_dead_entries",
+                "description": "Backup and remove orphaned classic context menu entries whose target executable/DLL no longer exists. Requires confirm=true.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "confirm": { "type": "boolean", "description": "Must be true to execute cleanup" }
+                    },
+                    "required": ["confirm"]
+                }
+            },
+            {
+                "name": "set_win11_menu_style",
+                "description": "Switch Windows 11 File Explorer right-click menu between 'classic' and 'modern' style (with automatic rollback snapshot).",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "style": { "type": "string", "enum": ["classic", "modern"] }
+                    },
+                    "required": ["style"]
+                }
+            },
+            {
+                "name": "list_snapshots",
+                "description": "List recent automatic backup snapshots and operation history (showing before/after diffs and rollback availability).",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "limit": { "type": "integer", "description": "Maximum records to return (default 20)" }
+                    }
+                }
+            },
+            {
+                "name": "rollback_snapshot",
+                "description": "Roll back a specific snapshot by ID, or omit snapshot_id to undo the latest undoable change.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "snapshot_id": { "type": "string", "description": "Optional snapshot ID; omit to roll back the latest change" }
+                    }
+                }
+            },
+            {
+                "name": "list_templates",
+                "description": "List all built-in practical Windows context menu templates (Copy Full Path, Open Terminal, SHA-256 Hash, etc.) and their current install state.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {}
+                }
+            },
+            {
+                "name": "apply_template",
+                "description": "Install or uninstall a built-in practical template atomically with an automatic rollback snapshot.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "template_id": { "type": "string", "description": "Template ID from list_templates (e.g. 'copy_full_path', 'compute_sha256')" },
+                        "install": { "type": "boolean", "description": "true to install, false to uninstall" },
+                        "lang": { "type": "string", "enum": ["zh", "en"], "description": "Menu caption language when installing (default 'zh')" }
+                    },
+                    "required": ["template_id", "install"]
+                }
+            },
+            {
+                "name": "export_preset",
+                "description": "Export the current machine's disabled context menu rules, Win11 menu style, installed templates, and custom menus as a portable JSON preset bundle.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {}
+                }
+            },
+            {
+                "name": "preview_preset",
+                "description": "Preview what changes a JSON preset bundle would apply to this machine without writing anything (shows disables, template installs, custom creations, missing skips, and protected blocks).",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "preset": { "type": "object", "description": "PresetBundle JSON object previously produced by export_preset" }
+                    },
+                    "required": ["preset"]
                 }
             }
-        },
-        {
-            "name": "rollback_snapshot",
-            "description": "Roll back a specific snapshot by ID, or omit snapshot_id to undo the latest undoable change.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "snapshot_id": { "type": "string", "description": "Optional snapshot ID; omit to roll back the latest change" }
-                }
-            }
-        },
-        {
-            "name": "list_templates",
-            "description": "List all built-in practical Windows context menu templates (Copy Full Path, Open Terminal, SHA-256 Hash, etc.) and their current install state.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {}
-            }
-        },
-        {
-            "name": "apply_template",
-            "description": "Install or uninstall a built-in practical template atomically with an automatic rollback snapshot.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "template_id": { "type": "string", "description": "Template ID from list_templates (e.g. 'copy_full_path', 'compute_sha256')" },
-                    "install": { "type": "boolean", "description": "true to install, false to uninstall" },
-                    "lang": { "type": "string", "enum": ["zh", "en"], "description": "Menu caption language when installing (default 'zh')" }
-                },
-                "required": ["template_id", "install"]
-            }
-        },
-        {
-            "name": "export_preset",
-            "description": "Export the current machine's disabled context menu rules, Win11 menu style, installed templates, and custom menus as a portable JSON preset bundle.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {}
-            }
-        },
-        {
-            "name": "preview_preset",
-            "description": "Preview what changes a JSON preset bundle would apply to this machine without writing anything (shows disables, template installs, custom creations, missing skips, and protected blocks).",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "preset": { "type": "object", "description": "PresetBundle JSON object previously produced by export_preset" }
-                },
-                "required": ["preset"]
-            }
-        }
-    ])
+        ]),
+        access,
+    )
 }
 
 fn execute_tool<R, E, S, T>(
@@ -369,7 +436,7 @@ fn execute_tool<R, E, S, T>(
     env: &E,
     snapshots: &mut S,
     sendto: &mut T,
-    scripts_dir: Option<&Path>,
+    (scripts_dir, tickets): (Option<&Path>, &Tickets),
 ) -> (Value, Option<String>, bool)
 where
     R: RegistryStore,
@@ -381,6 +448,22 @@ where
         return (tool_err("Invalid tool parameters"), None, false);
     }
     match name {
+        "list_menu_apps"
+        | "get_app_menus"
+        | "get_menu_changes"
+        | "preview_batch_operation"
+        | "apply_batch_operation"
+        | "diagnose_menu"
+        | "get_guard_health"
+        | "get_guard_events"
+        | "get_menu_dependencies" => match manage::run(name, args, reg, env, snapshots, tickets) {
+            Ok((p, restart)) => (
+                tool_ok_json(&p),
+                (name == "apply_batch_operation").then(|| name.into()),
+                restart,
+            ),
+            Err(e) => (tool_err(&e), None, false),
+        },
         "list_guard_rules" | "set_guard_rule" | "remove_guard_rule" | "check_guard_rules"
         | "hide_library_menu" | "inspect_menu" | "forget_arke_label" => {
             let id = args["id"].as_str().unwrap_or_default();
@@ -390,9 +473,29 @@ where
                 let err = |e: crate::MutationError| e.to_string();
                 match name {
                     "list_guard_rules" => {
-                        Ok((json!(snapshots.guard_book().map_err(err)?), false, false))
+                        let b = snapshots.guard_book().map_err(err)?;
+                        Ok((
+                            json!({"rules":b.rules,"events":b.events,"watching":b.watching.keys().collect::<Vec<_>>()}),
+                            false,
+                            false,
+                        ))
                     }
                     "remove_guard_rule" => {
+                        if let Some(action) = args["pass_action"].as_str() {
+                            if args["confirm"] != true {
+                                return Err("Confirmation required".into());
+                            }
+                            let report = ContextMenuScanner::new(reg, env).scan_all();
+                            let restart = guard::remove_pass(
+                                reg,
+                                snapshots,
+                                &report,
+                                id,
+                                action == "restore",
+                            )
+                            .map_err(err)?;
+                            return Ok((json!({"removed":true}), true, restart));
+                        }
                         let removed = guard::remove(snapshots, id).map_err(err)?;
                         Ok((json!({"removed":removed}), removed, false))
                     }
@@ -493,11 +596,6 @@ where
                 .get("only_dead")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
-            let limit = args
-                .get("limit")
-                .and_then(Value::as_u64)
-                .unwrap_or(50)
-                .clamp(1, 200) as usize;
 
             let mut matched = Vec::new();
             for e in &report.entries {
@@ -542,7 +640,7 @@ where
                     "registry_path": e.registry_path,
                     "clsid": e.clsid,
                     "applies_to": e.item_type_filter,
-                    "shared_block_read_only": e.shared_block_read_only(),
+                    "shared_block_read_only": e.shared_block_read_only(),"switch_id":crate::management::switch(e),"app_id":crate::management::identify(e).id,
                     "visibility": "not_observed",
                     "command": e.command,
                     "icon_location": e.icon_location,
@@ -550,15 +648,13 @@ where
                     "position": e.position,
                 }));
             }
-            let total_matched = matched.len();
-            matched.truncate(limit);
-            let payload = json!({
-                "summary": report.summary,
-                "total_matched": total_matched,
-                "returned": matched.len(),
-                "items": matched,
-            });
-            (tool_ok_json(&payload), None, false)
+            match manage::page(args, matched) {
+                Ok(mut p) => {
+                    p["summary"] = json!(report.summary);
+                    (tool_ok_json(&p), None, false)
+                }
+                Err(e) => (tool_err(&e), None, false),
+            }
         }
         "toggle_context_menu" => {
             let Some(id) = args.get("id").and_then(Value::as_str) else {
@@ -568,9 +664,29 @@ where
                 return (tool_err("Missing required parameter: enabled"), None, false);
             };
             let report = ContextMenuScanner::new(reg, env).scan_all();
-            let Some(entry) = report.entries.into_iter().find(|e| e.id == id) else {
+            let Some(entry) = report.entries.iter().find(|e| e.id == id).cloned() else {
                 return (tool_err(&format!("Entry not found: {id}")), None, false);
             };
+            let peers = crate::management::peers(&report, &entry);
+            if peers
+                .iter()
+                .any(|p| p.protection == ProtectionLevel::SystemCritical)
+            {
+                return (tool_err("Protected switch"), None, false);
+            }
+            if args["confirm"] != true
+                && (peers.len() > 1
+                    || enabled
+                        && snapshots
+                            .guard_book()
+                            .map_or(true, |b| b.rules.iter().any(|r| r.covers(&entry))))
+            {
+                return (
+                    tool_err("Review get_menu_dependencies and confirm shared or guarded changes"),
+                    None,
+                    false,
+                );
+            }
             let mut engine = MutationEngine::new(reg, snapshots).with_sendto(sendto);
             let res = if enabled {
                 engine.enable_entry(&entry)
@@ -812,6 +928,7 @@ where
                 .clamp(1, 100) as usize;
             match snapshots.list() {
                 Ok(list) => {
+                    let book = snapshots.guard_book().ok();
                     let items: Vec<Value> = list
                         .into_iter()
                         .take(limit)
@@ -824,7 +941,9 @@ where
                                 "target_name": r.target_name,
                                 "before": before,
                                 "after": after,
-                                "rolled_back": r.rolled_back,
+                                "rolled_back":r.rolled_back,"origin":r.origin,"quick_undo":book.as_ref().is_some_and(|b|r.quick_undo(b)),
+                                "pending":r.pending(),"undoable":book.as_ref().is_some_and(|b|r.undoable(b)),
+                                "rules_expired":book.as_ref().is_some_and(|b|r.expired(b)),
                                 "reg_backup_file": r.reg_backup_file,
                             })
                         })
@@ -1031,7 +1150,7 @@ fn valid_arguments(name: &str, args: &Value) -> bool {
     let Some(fields) = args.as_object() else {
         return false;
     };
-    let defs = mcp_tool_definitions();
+    let defs = definitions(Access::Advanced);
     let Some(def) = defs.as_array().unwrap().iter().find(|d| d["name"] == name) else {
         return false;
     };
@@ -1054,7 +1173,16 @@ fn valid_arguments(name: &str, args: &Value) -> bool {
             Some("string") => v
                 .as_str()
                 .is_some_and(|s| s.len() <= 8192 && !s.chars().any(char::is_control)),
-            Some("integer") => v.as_u64().is_some_and(|n| n > 0),
+            Some("integer") => v.as_u64().is_some_and(|n| n > 0 || k == "offset"),
+            Some("array") => v.as_array().is_some_and(|a| {
+                !a.is_empty()
+                    && a.len() <= 1024
+                    && a.iter().all(|id| {
+                        id.as_str().is_some_and(|s| {
+                            !s.is_empty() && s.len() <= 1024 && !s.chars().any(char::is_control)
+                        })
+                    })
+            }),
             Some("boolean") => v.is_boolean(),
             Some("object") => v.is_object(),
             _ => false,
@@ -1063,7 +1191,7 @@ fn valid_arguments(name: &str, args: &Value) -> bool {
 }
 #[test]
 fn schemas_reject_wrong_types() {
-    for d in mcp_tool_definitions().as_array().unwrap() {
+    for d in definitions(Access::Advanced).as_array().unwrap() {
         assert!(!valid_arguments(
             d["name"].as_str().unwrap(),
             &json!({"unknown":true})
@@ -1095,39 +1223,43 @@ mod tests {
         let mut sendto = MemorySendToStore::default();
 
         // 1. Initialize handshake
-        let init = handle_mcp_request(
+        let init = dispatch(
             &json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}),
             &mut reg,
             &env,
             &mut snaps,
             &mut sendto,
+            None,
+            Access::Advanced,
         );
         let init_resp = init.response.expect("init response");
         assert_eq!(init_resp["result"]["serverInfo"]["name"], MCP_SERVER_NAME);
 
         // 2. List tools
-        let tools = handle_mcp_request(
+        let tools = dispatch(
             &json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}),
             &mut reg,
             &env,
             &mut snaps,
             &mut sendto,
+            None,
+            Access::Advanced,
         );
         let list = tools.response.unwrap()["result"]["tools"]
             .as_array()
             .cloned()
             .unwrap();
-        assert_eq!(list.len(), 21);
+        assert_eq!(list.len(), 30);
 
         // 3. Create custom menu via MCP
-        let create = handle_mcp_request(
+        let create = dispatch(
             &json!({
                 "jsonrpc":"2.0",
                 "id":3,
                 "method":"tools/call",
                 "params":{
                     "name":"create_custom_menu",
-                    "arguments":{
+                    "arguments":{"confirm":true,
                         "display_name":"用 VSCode 打开",
                         "scope":"file",
                         "command":"\"C:\\\\Apps\\\\Code.exe\" \"%1\"",
@@ -1139,6 +1271,8 @@ mod tests {
             &env,
             &mut snaps,
             &mut sendto,
+            None,
+            Access::Advanced,
         );
         assert!(create.mutated_action.is_some());
         assert_eq!(create.response.unwrap()["result"]["isError"], false);
@@ -1149,17 +1283,19 @@ mod tests {
         );
 
         // 4. Rollback via MCP
-        let rb = handle_mcp_request(
+        let rb = dispatch(
             &json!({
                 "jsonrpc":"2.0",
                 "id":4,
                 "method":"tools/call",
-                "params":{"name":"rollback_snapshot","arguments":{}}
+                "params":{"name":"rollback_snapshot","arguments":{"confirm":true}}
             }),
             &mut reg,
             &env,
             &mut snaps,
             &mut sendto,
+            None,
+            Access::Advanced,
         );
         assert_eq!(rb.response.unwrap()["result"]["isError"], false);
         assert!(reg
@@ -1167,21 +1303,25 @@ mod tests {
             .is_empty());
 
         // 5. List & apply built-in template via MCP, then export preset
-        let tpls = handle_mcp_request(
+        let tpls = dispatch(
             &json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"list_templates","arguments":{}}}),
             &mut reg,
             &env,
             &mut snaps,
             &mut sendto,
+            None,
+            Access::Advanced,
         );
         assert_eq!(tpls.response.unwrap()["result"]["isError"], false);
 
-        let inst = handle_mcp_request(
-            &json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"apply_template","arguments":{"template_id":"open_in_notepad","install":true,"lang":"zh"}}}),
+        let inst = dispatch(
+            &json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"apply_template","arguments":{"confirm":true,"template_id":"open_in_notepad","install":true,"lang":"zh"}}}),
             &mut reg,
             &env,
             &mut snaps,
             &mut sendto,
+            None,
+            Access::Advanced,
         );
         assert_eq!(inst.response.unwrap()["result"]["isError"], false);
         assert!(reg.key_exists(
@@ -1189,12 +1329,14 @@ mod tests {
             r"Software\Classes\*\shell\frcm_tpl_open_in_notepad"
         ));
 
-        let exp = handle_mcp_request(
+        let exp = dispatch(
             &json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"export_preset","arguments":{}}}),
             &mut reg,
             &env,
             &mut snaps,
             &mut sendto,
+            None,
+            Access::Advanced,
         );
         assert_eq!(exp.response.unwrap()["result"]["isError"], false);
     }

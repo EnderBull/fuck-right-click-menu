@@ -13,6 +13,9 @@ use std::{
     path::{Path, PathBuf},
 };
 
+pub(crate) fn local_binary_path(path: &Path) -> io::Result<()> {
+    security::local(path)
+}
 const IMAGE: &str = "MenuGuard.exe";
 const BOOK: &str = "guard-v1.dat";
 const RECEIPT: &str = "registration.json";
@@ -26,6 +29,8 @@ fn conflict() -> io::Error {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Binding {
+    #[serde(default)]
+    version: String,
     backups: PathBuf,
     task: String,
 }
@@ -102,6 +107,7 @@ impl Location {
                 .map_err(io::Error::other)?;
             let task = scheduler.create(&self.sid, &exe)?;
             let binding = Binding {
+                version: env!("CARGO_PKG_VERSION").into(),
                 backups: backups.to_owned(),
                 task,
             };
@@ -203,22 +209,39 @@ if(([IO.File]::GetAttributes($r) -band [IO.FileAttributes]::ReparsePoint) -or [I
     Ok(())
 }
 
+fn same_profile(registered: &Path, requested: &Path) -> io::Result<()> {
+    if registered != requested {
+        return Err(io::Error::other("已为另一数据目录开启登录守护，请从原目录关闭 / Another profile is registered. Disable sign-in from the original profile first."));
+    }
+    Ok(())
+}
+
+#[test]
+fn registered_profile_never_falls_back_to_moved_copy() {
+    let profile = Path::new("portable/data/backups");
+    assert!(same_profile(profile, profile).is_ok());
+    assert!(same_profile(profile, Path::new("copy/data/backups")).is_err());
+}
+
 /// All GUI and CLI writers resolve the same rule book. Deny ambiguous storage,
 /// including an unreadable installed profile, rather than editing stale rules.
 pub fn store(backups: PathBuf) -> FileSnapshotStore {
+    let mut old = false;
     let dir = (|| -> io::Result<_> {
         let loc = Location::resolve()?;
         if let Some(b) = loc.binding()? {
-            if b.backups == backups {
-                if !loc.file(BOOK).is_file() {
-                    return Err(invalid());
-                }
-                return Ok(Some(loc.root));
+            same_profile(&b.backups, &backups)?;
+            if !loc.file(BOOK).is_file() {
+                return Err(invalid());
             }
+            old = b.version != env!("CARGO_PKG_VERSION");
+            return Ok(Some(loc.root));
         }
         Ok(None)
     })();
-    FileSnapshotStore::new(backups).with_guard_dir(dir.map_err(|e| e.to_string()))
+    FileSnapshotStore::new(backups)
+        .with_guard_dir(dir.map_err(|e| e.to_string()))
+        .with_outdated_guard(old)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -231,11 +254,7 @@ pub enum LoginState {
 pub fn status(backups: &Path) -> io::Result<LoginState> {
     let loc = Location::resolve()?;
     if let Some(binding) = loc.binding()? {
-        if binding.backups != backups {
-            return Err(io::Error::other(
-                "已为另一数据目录开启登录守护 / Another profile is registered",
-            ));
-        }
+        same_profile(&binding.backups, backups)?;
         let task = Scheduler::open(&loc.sid)?.read()?;
         if task.as_ref().is_some_and(|value| value != &binding.task) {
             return Err(conflict());
@@ -257,6 +276,9 @@ pub fn status(backups: &Path) -> io::Result<LoginState> {
 }
 
 pub fn set(backups: &Path, on: bool) -> io::Result<()> {
+    store(backups.to_owned())
+        .check_pending(None)
+        .map_err(io::Error::other)?;
     let loc = Location::resolve()?;
     if let Some(binding) = loc.binding()? {
         if on {

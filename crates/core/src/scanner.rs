@@ -266,6 +266,7 @@ impl<'a, R: RegistryView, E: SystemEnvView> ContextMenuScanner<'a, R, E> {
                 extended_shift_only,
                 position,
                 target_path,
+                reference_class: None,
                 target_exists,
                 is_dead_entry,
             });
@@ -320,7 +321,8 @@ impl<'a, R: RegistryView, E: SystemEnvView> ContextMenuScanner<'a, R, E> {
             });
             let blocked_class = clsid.as_ref().filter(|c| classic.blocked.contains(*c));
             let is_blocked = shadow || blocked_class.is_some();
-            if let Some(class) = blocked_class {
+            // Index registrations independent of their current block state.
+            if let Some(class) = &clsid {
                 classic
                     .registrations
                     .entry((subkey.to_ascii_lowercase(), class.clone()))
@@ -417,6 +419,7 @@ impl<'a, R: RegistryView, E: SystemEnvView> ContextMenuScanner<'a, R, E> {
                 extended_shift_only: false,
                 position: None,
                 target_path,
+                reference_class: None,
                 target_exists,
                 is_dead_entry,
             });
@@ -455,12 +458,9 @@ impl<'a, R: RegistryView, E: SystemEnvView> ContextMenuScanner<'a, R, E> {
                 continue;
             };
             // A normalized lookalike among the value names is insufficient.
-            if ![RegistryHive::Hkcu, RegistryHive::Hklm]
+            let blocked = [RegistryHive::Hkcu, RegistryHive::Hklm]
                 .iter()
-                .any(|&hive| self.reg.value_exists(hive, BLOCKED_EXTENSIONS_PATH, &class))
-            {
-                continue;
-            }
+                .any(|&hive| self.reg.value_exists(hive, BLOCKED_EXTENSIONS_PATH, &class));
             // Both views must agree on the malformed value. A separate machine
             // registration must contain exactly the corresponding valid GUID.
             let machine = format!(r"Software\Classes\{path}");
@@ -483,6 +483,10 @@ impl<'a, R: RegistryView, E: SystemEnvView> ContextMenuScanner<'a, R, E> {
                 .and_then(|s| self.resolve_command_target(&s))
                 .is_some_and(|p| self.env.path_exists(&p))
             {
+                entry.reference_class = Some(class);
+                if !blocked {
+                    continue;
+                }
                 entry.status = ItemStatus::DisabledByBlockedClsid;
                 entry.protection_reason = Some(crate::protection::SHARED_BLOCK_REASON.into());
             }
@@ -660,6 +664,7 @@ impl<'a, R: RegistryView, E: SystemEnvView> ContextMenuScanner<'a, R, E> {
                     extended_shift_only: false,
                     position: None,
                     target_path,
+                    reference_class: None,
                     target_exists,
                     is_dead_entry,
                 });
@@ -764,6 +769,7 @@ impl<'a, R: RegistryView, E: SystemEnvView> ContextMenuScanner<'a, R, E> {
                 extended_shift_only: false,
                 position: None,
                 target_path: None,
+                reference_class: None,
                 target_exists: None,
                 is_dead_entry: false,
             });
@@ -810,6 +816,7 @@ impl<'a, R: RegistryView, E: SystemEnvView> ContextMenuScanner<'a, R, E> {
                 extended_shift_only: false,
                 position: None,
                 target_path: Some(item.full_path),
+                reference_class: None,
                 target_exists: Some(true),
                 is_dead_entry: false,
             });

@@ -1,6 +1,7 @@
 pub mod config;
 pub mod guard;
 pub mod localized_names;
+pub mod management;
 pub mod manifest;
 pub mod mcp;
 pub mod model;

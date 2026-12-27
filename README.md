@@ -20,6 +20,29 @@
 
 **从旧版升级**　如果已开启「登录后启动」，请先在旧版关闭它，等规则写回原目录，再退出托盘。保留原 `data` 目录，在原位置替换程序，打开新版核对规则后按需重新启用托盘和登录启动。
 
+### v0.3.0 开发版
+
+上方链接提供 v0.2.0 正式版。以下功能目前仅在开发分支提供。
+
+- **按软件管理**。按产品、应用包与本地路径线索归类。选择一项可查看文件产品信息、嵌入签名人线索或打开所在目录。签名人名称未做信任验证。归属只供筛选，操作对象仍由实际注册项决定。
+- **先预览，再批量执行**。可逆开关覆盖常规静态命令和有明确编号的共享扩展。先看受影响入口和跳过项，再确认禁用、启用、禁用并守护或调整规则。启用会解除关联保护。新建菜单、发送到和特殊系统项继续单独管理。预览过期要重做。
+- **最近变更**。可主动保存一份确认基线，也可与前一次不同的扫描比较。忽略仅对当前差异有效。确认基线会替换旧基线。扫描记录、手动保存的搜索词和快照备注保存在备份目录的 `management-v1.dat` 中，Windows 下按当前账户加密。
+- **守护**。关注软件只提醒新入口。点击自动规则可临时放行 5、30、60 分钟或本次会话。程序运行时到期复查，退出期间到期则下次启动补查。会话放行在正常退出或异常退出后的下一次启动收回。身份发生变化仅提醒。最近 1,000 条事件可按 7 天或 30 天统计。
+- **恢复与诊断**。快捷撤销跳过守护关联记录。手动回滚可能改变保护规则，请仔细确认。含规则的批处理可在最近 12 个规则批次内连同规则撤销，原规则已变时拒绝覆盖。系统配置、这次经典菜单实测和 Arke 旧记录分开查看，现代菜单可见性仍标为未知。
+
+**升级前先备份整个数据目录**。启用登录守护的用户先按上方升级步骤将规则写回原目录，再备份。新版检测到旧登录副本会保护规则文件，需手动关闭并重新开启登录启动。新版数据含额外字段，降级请使用升级前的数据副本。
+
+**MCP 权限变化**。每次启动默认只读。停止服务后可选择本次运行的权限。标准允许开关、规则和批量应用，高级还允许自定义命令、删除、模板、回滚和其他高影响操作，后者要求 `confirm=true`。命令行使用 `frcm mcp`、`frcm mcp --standard` 或 `frcm mcp --advanced`。请仅向可信客户端授权。单项开关影响多个入口或启用时会解除守护，也需显式确认。使用 `get_guard_health` 只读检查，`check_guard_rules` 会执行现有自动规则。分页需回传上一页的 `revision` 和 `next_offset`（作为 `offset`）。批量应用需回传原动作、ID 集合、预览令牌和确认值。
+
+#### 恢复、升级与 MCP 客户端兼容性
+
+- 如历史出现 **待恢复**，请先保留整个备份目录，从历史打开原批次并确认继续恢复。程序会暂停自动守护写入。恢复只处理仍与记录匹配的项目，遇到身份或数据冲突会停止。不要手动覆盖第三方更新，也不要单独删除 `pending-batch.dat`、规则文件或历史文件。文件与注册表之间没有系统级断电事务。
+- 最近 12 个更改规则的批次可联合恢复。拦截次数、运行状态变化不影响恢复，策略或放行状态变化会阻止覆盖。守护事件中的「快照」打开对应记录。缺少开关身份依据的旧快照只供核对，未知来源不进入快捷撤销。
+- 已登记其他数据目录时，回原目录关闭登录启动再迁移。旧规则会从仍禁用的菜单学习标记。首次启动时已复活且找不到可靠的精确快照，转为待核实，请重新核对并禁用。机器级屏蔽仍存在时不能单独恢复用户开关。临时放行期间解除规则，须选择「恢复禁用」或「保持启用」。MCP 使用 `remove_guard_rule` 时同时传 `confirm=true` 和 `pass_action=restore` 或 `keep_enabled`。
+- **提升 MCP 权限会更换令牌**，请重新复制客户端配置。令牌对整个服务生效。预览和应用必须在同一会话、同一权限下完成，令牌五分钟内有效且只能使用一次。每个会话最多保留 256 份预览。stdio 客户端请保持同一进程。
+- HTTP 只读、标准、高级分别提供 15、21、31 项工具，stdio 分别为 15、20、30 项。HTTP 写工具必须额外传入唯一的 `request_id`，使用 8–96 位英文字母、数字、下划线或连字符，建议使用 UUID。它与 JSON-RPC 的 `id` 不同。回复超时，可用相同编号和原参数重试，或用 `get_operation_result` 查询 `running`、`finished`、`unknown`。同一编号不同参数会被拒绝。已完成的请求还需检查 `result.isError`。
+- 查询结果只保存在当前服务内存，最多 512 个写请求，超过 64 KiB 的回复仅保留核对提示。停止服务、更换端口或令牌会结束会话。未知状态不代表没有执行，请先核对菜单、规则与历史，切勿直接换号重试。
+
 ### 菜单防复活
 
 如果某个软件更新后又把禁用的命令加了回来，可以让菜单守护自动重新禁用，也可以只接收提醒。
@@ -127,6 +150,24 @@ cargo clippy --workspace --all-targets -- -D warnings
 **[Download v0.2.0 for Windows x64](https://github.com/EnderBull/fuck-right-click-menu/releases/download/v0.2.0/FuckRightClickMenu-v0.2.0-win64-portable.zip)** · [Release notes](https://github.com/EnderBull/fuck-right-click-menu/releases/tag/v0.2.0)
 
 **Upgrading an existing installation**  If sign-in startup is on, turn it off in the old version and wait for rules to be copied back. Exit the tray app. Keep the original `data` folder and replace the executable in place. Check your rules before re-enabling the tray and sign-in options.
+
+### v0.3.0 development build
+
+The download above is the v0.2.0 stable release. This branch adds software grouping, shared-switch previews, reversible batch changes, accepted and previous scan comparisons, watch-only software alerts, timed or session passes, event summaries and separate diagnostic views. Product and embedded signer names are unverified hints. Only exact registrations are eligible for guard writes. Classic popup observations and Arke cache records do not establish modern menu visibility.
+
+Turn off sign-in in the old version, exit the tray, back up the full data directory and upgrade in place. Review rules before enabling sign-in again. A different registered guard version makes rule writes unavailable. Restore the original data copy if downgrading. Quick undo skips guard-related backups. The last 12 batches that changed rules support joint rollback if the relevant rules still match. The last 1,000 events feed 7- and 30-day reports. Timed passes expire while running or on next launch. Session passes end on exit or at the next startup after a crash.
+
+MCP starts read-only. Stop the server before selecting Standard or Advanced for this session. CLI equivalents are `frcm mcp`, `frcm mcp --standard` and `frcm mcp --advanced`. Advanced actions require explicit confirmation. The same applies to toggling shared controls and enabling a protected item. Use `get_guard_health` for a read-only check. Use the returned revision and next offset for pagination. Reuse the exact IDs, action and preview token with confirmation when applying a batch.
+
+#### Recovery and client compatibility
+
+Keep the whole backup directory together. A pending batch pauses automatic changes. Resume from its original history record. A changed identity or unexpected value requires review. Storage across files and the registry is not crash-atomic. Expired rule deltas and legacy switch records without identity evidence are for inspection only. Guard counters may change without preventing joint undo.
+
+Disable sign-in in the original profile before moving. A returned legacy entry without trustworthy marker evidence needs review. Removing a temporary pass requires an explicit outcome. Use `remove_guard_rule` with `confirm=true` and `pass_action` set to `restore` or `keep_enabled`.
+
+Raising access rotates the shared token. Copy the new configuration. Preview and apply in the same session at the same access level, keeping the stdio process alive. Previews expire after five minutes or one use. Only the latest 256 are retained.
+
+HTTP exposes 15, 21 or 31 tools by level. Stdio exposes 15, 20 or 30. Each HTTP write requires a unique `request_id` of 8–96 ASCII letters, digits, underscores or hyphens. Use a UUID distinct from the JSON-RPC ID. Retry with identical arguments and the same request ID or call `get_operation_result`. Check `result.isError` when finished. The service retains 512 writes in memory and replaces results over 64 KiB with a review notice. Changing ports, stopping the listener or rotating the token ends the session. For unknown results, inspect history and current state before issuing another write.
 
 ### Menu guard
 

@@ -62,6 +62,46 @@ fn explorer() -> Result<Vec<String>, String> {
     }
     Err("未读取到桌面经典菜单 / No readable classic desktop popup".into())
 }
+// The supervisor owns the handle, including when a handler crashes or is killed.
+fn temporary_sample(kind: &str) -> io::Result<Option<(String, fs::File)>> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_DELETE_ON_CLOSE;
+    if !matches!(kind, "video" | "zip") {
+        return Ok(None);
+    }
+    let nonce = crate::generate_secure_token_hex();
+    let path = sample_path(kind, &nonce)?;
+    let file = fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .custom_flags(FILE_FLAG_DELETE_ON_CLOSE)
+        .open(path)?;
+    Ok(Some((nonce, file)))
+}
+pub(crate) fn sample_path(kind: &str, nonce: &str) -> io::Result<PathBuf> {
+    if nonce.len() != 64 || !nonce.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(io::Error::other("Bad sample identifier"));
+    }
+    let ext = match kind {
+        "video" => "mp4",
+        "zip" => "zip",
+        _ => return Err(io::Error::other("Bad sample type")),
+    };
+    Ok(std::env::temp_dir().join(format!("frcm-{nonce}.{ext}")))
+}
+
+#[test]
+fn temporary_file_lifetime_is_owned_by_parent() {
+    for kind in ["video", "zip"] {
+        let (nonce, handle) = temporary_sample(kind).unwrap().unwrap();
+        let path = sample_path(kind, &nonce).unwrap();
+        assert_eq!(handle.metadata().unwrap().len(), 0);
+        drop(handle);
+        assert!(!path.try_exists().unwrap());
+    }
+    assert!(sample_path("zip", "../sample").is_err());
+}
+
 fn sample(kind: &str) -> io::Result<Vec<String>> {
     if crate::is_process_elevated() {
         return Err(io::Error::other(
@@ -69,7 +109,12 @@ fn sample(kind: &str) -> io::Result<Vec<String>> {
         ));
     }
     // The CLI handles this private switch before acquiring the writer lease.
-    let mut child = Command::new(std::env::current_exe()?)
+    let temporary = temporary_sample(kind)?;
+    let mut command = Command::new(std::env::current_exe()?);
+    if let Some((nonce, _)) = &temporary {
+        command.env("FRCM_SAMPLE_NONCE", nonce);
+    }
+    let mut child = command
         .args(["--internal-menu-sample", kind])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -139,7 +184,7 @@ fn read(path: &Path) -> Result<(Vec<u8>, Value), String> {
 pub fn labels(kind: &str) -> Result<Vec<String>, String> {
     match kind {
         "explorer" => explorer(),
-        "file" | "image" | "folder" => sample(kind).map_err(|e| e.to_string()),
+        "file" | "image" | "folder" | "zip" | "video" => sample(kind).map_err(|e| e.to_string()),
         "arke_folder" | "arke_all" => {
             let (_, doc) = read(&cache_path()?)?;
             let mut labels = vec![];

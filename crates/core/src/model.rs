@@ -208,6 +208,9 @@ pub struct MenuEntry {
     #[serde(default)]
     pub position: Option<String>,
     pub target_path: Option<String>,
+    /// Corroborated read-only alias, never substitute this for a writable CLSID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reference_class: Option<String>,
     pub target_exists: Option<bool>,
     pub is_dead_entry: bool,
 }

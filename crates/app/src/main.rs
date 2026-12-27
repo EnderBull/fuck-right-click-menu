@@ -1,6 +1,7 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 mod guard_ui;
+mod manage;
 mod mcp_http;
 mod ui_state;
 
@@ -46,6 +47,9 @@ const GITHUB_REPO_URL: &str = "https://github.com/EnderBull/fuck-right-click-men
 
 struct Controller {
     guard: guard_ui::State,
+    desk: manage::Desk,
+    confirm_undo: Option<(String, std::time::Instant)>,
+    toggle_confirm: Option<(String, std::time::Instant)>,
     data_dir: PathBuf,
     backups_dir: PathBuf,
     scripts_dir: PathBuf,
@@ -69,6 +73,7 @@ struct Controller {
     retired: Vec<std::thread::JoinHandle<()>>,
     mcp_server: Option<McpHttpServer>,
     mcp_paused: bool,
+    access: frcm_core::mcp::Access,
     mcp_error: String,
     loaded_preset: Option<(String, PresetBundle)>,
     toast_timer: slint::Timer,
@@ -121,6 +126,9 @@ impl Controller {
             mutation_lock,
             config,
             guard: Default::default(),
+            desk: Default::default(),
+            confirm_undo: None,
+            toggle_confirm: None,
             pending: false,
             generation: 0,
             refresh_tx: None,
@@ -139,6 +147,7 @@ impl Controller {
             retired: Vec::new(),
             mcp_server: None,
             mcp_paused: installed,
+            access: Default::default(),
             mcp_error: String::new(),
             loaded_preset: None,
             toast_timer: slint::Timer::default(),
@@ -190,12 +199,40 @@ impl Controller {
         }
     }
 
+    fn confirm_restore(&mut self, ui: &AppWindow, id: &str) -> Option<bool> {
+        let record = self
+            .snapshots_cache
+            .iter()
+            .find(|r| r.id == id && r.undoable(&self.guard.book))?;
+        let guarded = !record.quick_undo(&self.guard.book);
+        if guarded
+            && !self
+                .confirm_undo
+                .take()
+                .is_some_and(|(s, t)| s == id && t.elapsed().as_secs() < 10)
+        {
+            self.confirm_undo = Some((id.into(), std::time::Instant::now()));
+            self.show_toast(
+                ui,
+                if self.zh {
+                    "撤销会更改或解除关联保护。10 秒内再次点击确认"
+                } else {
+                    "Undo changes or removes protection. Click again within 10 s."
+                }
+                .into(),
+                true,
+                false,
+            );
+            return None;
+        }
+        Some(guarded)
+    }
     fn snapshot_stats(&self) -> (i32, bool) {
         let total = self.snapshots_cache.len() as i32;
         let has_undoable = self
             .snapshots_cache
             .iter()
-            .any(|r| !r.rolled_back && r.expected.is_some());
+            .any(|r| r.quick_undo(&self.guard.book));
         (total, has_undoable)
     }
 
@@ -258,7 +295,9 @@ impl Controller {
                 .iter()
                 .find(|r| r.id == entry.id)
                 .map_or(0, |r| {
-                    if r.policy == frcm_core::guard::Policy::Auto {
+                    if r.until.is_some() {
+                        3
+                    } else if r.policy == frcm_core::guard::Policy::Auto {
                         2
                     } else {
                         1
@@ -300,7 +339,8 @@ impl Controller {
         let (before, after) = rec.resolved_before_after(self.zh);
         let ts = rec.format_timestamp(frcm_core::snapshot::local_offset(rec.created_unix_secs));
         let short_ts = ts.get(5..).unwrap_or(&ts);
-        let active = !rec.rolled_back && rec.expected.is_some();
+        let active = rec.undoable(&self.guard.book);
+        let expired = rec.expired(&self.guard.book);
         let diff_preview = format!("{before} → {after}");
         let title = if !self.zh {
             format!("Snapshot {}", rec.id)
@@ -308,6 +348,11 @@ impl Controller {
             format!("{} · {}", rec.target_name, rec.action)
         } else {
             rec.action.clone()
+        };
+        let title = if rec.guarded(&self.guard.book) {
+            format!("{} · {title}", if self.zh { "守护关联" } else { "Guarded" })
+        } else {
+            title
         };
         let (badge_r, badge_g, badge_b) = if active {
             (0, 103, 192)
@@ -320,7 +365,19 @@ impl Controller {
             display_name: SharedString::from(title.as_str()),
             source_app: SharedString::from(diff_preview.as_str()),
             scope_label: SharedString::from(short_ts),
-            kind_label: SharedString::from(if rec.expected.is_none() {
+            kind_label: SharedString::from(if rec.pending() {
+                if self.zh {
+                    "待恢复"
+                } else {
+                    "Pending"
+                }
+            } else if expired {
+                if self.zh {
+                    "规则恢复记录已过期"
+                } else {
+                    "Rule recovery expired"
+                }
+            } else if rec.archive_only() {
                 if self.zh {
                     "仅供核对"
                 } else {
@@ -337,7 +394,13 @@ impl Controller {
             } else {
                 "Rolled Back"
             }),
-            status_label: SharedString::from(if rec.expected.is_none() {
+            status_label: SharedString::from(if rec.pending() {
+                if self.zh {
+                    "未完成，请继续恢复"
+                } else {
+                    "Resume recovery"
+                }
+            } else if expired || rec.archive_only() {
                 if self.zh {
                     "不可自动回放"
                 } else {
@@ -364,7 +427,7 @@ impl Controller {
             registry_path: SharedString::from(rec.touched_paths_summary()),
             command_or_target: SharedString::default(),
             item_type_filter: SharedString::default(),
-            badge_text: SharedString::from(if rec.expected.is_none() {
+            badge_text: SharedString::from(if expired || rec.archive_only() {
                 "—"
             } else if !self.zh {
                 if active {
@@ -810,6 +873,10 @@ impl Controller {
     fn sync_ui(&self, ui: &AppWindow) {
         self.sync_guard(ui);
         self.sync_meta_counts(ui);
+        if ui.get_active_nav() >= 10 {
+            self.sync_desk(ui);
+            return;
+        }
 
         let ui_items = self.build_current_items();
         ui.set_filtered_count(ui_items.len() as i32);
@@ -893,6 +960,7 @@ impl Controller {
         match McpHttpServer::start(
             target_port,
             target_token,
+            self.access,
             self.backups_dir.clone(),
             self.scripts_dir.clone(),
             Arc::clone(&self.mutation_lock),
@@ -938,10 +1006,12 @@ enum WorkerJob {
     Change(ChangeKind, ApplyChange),
     Refresh(u64),
     ToggleEntry {
+        revision: String,
         entry: Box<MenuEntry>,
         target_enable: bool,
     },
     RollbackSnapshot {
+        confirmed: bool,
         snapshot_id: String,
     },
 }
@@ -977,7 +1047,12 @@ fn spawn_mutation_worker(
     let handle = std::thread::spawn(move || {
         while let Ok(job) = rx.recv() {
             let outcome = match job {
-                WorkerJob::Shutdown => break,
+                WorkerJob::Shutdown => {
+                    if let Ok(_lock) = mutation_lock.lock() {
+                        let _ = guard_ui::execute(&backups_dir, "closing", "", true);
+                    }
+                    break;
+                }
                 WorkerJob::Guard(cmd, arg, zh) => {
                     let result = match mutation_lock.lock() {
                         Ok(_lock) => guard_ui::execute(&backups_dir, &cmd, &arg, zh),
@@ -1009,9 +1084,11 @@ fn spawn_mutation_worker(
                     let list = frcm_win_backend::login::store(backups_dir.clone())
                         .list()
                         .unwrap_or_default();
-                    WorkerResult::Refreshed(generation, report, list, guard_ui::info(&backups_dir))
+                    let info = guard_ui::info(&backups_dir, &report);
+                    WorkerResult::Refreshed(generation, report, list, info)
                 }
                 WorkerJob::ToggleEntry {
+                    revision,
                     entry,
                     target_enable,
                 } => {
@@ -1020,14 +1097,18 @@ fn spawn_mutation_worker(
                         let mut store = WinRegistryStore::new();
                         let mut snaps = frcm_win_backend::login::store(backups_dir.clone());
                         let mut sendto = WinSendToStore::new();
+                        let report = fresh_report();
+                        let fresh = snaps.guard_book().and_then(|b| {
+                            frcm_core::management::revision(&(
+                                frcm_core::management::peers(&report, &entry),
+                                b.rules,
+                            ))
+                        });
                         let mut engine = MutationEngine::new(&mut store, &mut snaps)
                             .with_sendto(&mut sendto)
                             .with_scripts_dir(scripts_dir.clone());
-                        match fresh_report().entries.into_iter().find(|now| {
-                            now.id == entry.id
-                                && now.registry_path == entry.registry_path
-                                && now.clsid == entry.clsid
-                                && now.command == entry.command
+                        match report.entries.into_iter().find(|now| {
+                            now.id == entry.id && fresh.as_ref().is_ok_and(|v| v == &revision)
                         }) {
                             Some(current) if target_enable => engine.enable_entry(&current),
                             Some(current) => engine.disable_entry(&current),
@@ -1060,7 +1141,10 @@ fn spawn_mutation_worker(
                         }
                     }
                 }
-                WorkerJob::RollbackSnapshot { snapshot_id } => {
+                WorkerJob::RollbackSnapshot {
+                    snapshot_id,
+                    confirmed,
+                } => {
                     let res = {
                         let _guard = mutation_lock.lock().unwrap_or_else(|p| p.into_inner());
                         let mut store = WinRegistryStore::new();
@@ -1071,10 +1155,19 @@ fn spawn_mutation_worker(
                             Ok(frcm_win_backend::login::LoginState::Off
                                 | frcm_win_backend::login::LoginState::Legacy)
                         );
+                        let snaps_check = snaps
+                            .guard_book()
+                            .and_then(|b| snaps.load(&snapshot_id).map(|r| r.quick_undo(&b)))
+                            .unwrap_or(false);
                         let mut engine = MutationEngine::new(&mut store, &mut snaps)
                             .with_sendto(&mut sendto)
                             .with_scripts_dir(scripts_dir.clone());
-                        if allow_legacy {
+                        let safe = confirmed || snaps_check;
+                        if !safe {
+                            Err(frcm_core::MutationError::UnsupportedAction {
+                                reason: "请重新确认保护状态 / Confirm guard changes".into(),
+                            })
+                        } else if allow_legacy {
                             engine.rollback_from_gui(&snapshot_id)
                         } else {
                             engine.rollback_snapshot(&snapshot_id)
@@ -1516,6 +1609,7 @@ fn main() {
                             continue;
                         }
                         ui.set_cleanup_armed(false);
+                        c.desk.armed.clear();
                         c.guard_info(&ui, info);
                         c.report = report;
                         c.snapshots_cache = list;
@@ -1603,6 +1697,7 @@ fn main() {
     }
 
     ctrl.borrow_mut().refresh_tx = Some(worker_tx.clone());
+    manage::bind(&ctrl, &ui);
     let start_hidden = guard_ui::bind(&ctrl, &ui);
     ctrl.borrow_mut().rescan();
 
@@ -1612,6 +1707,7 @@ fn main() {
         let ui_weak = ui.as_weak();
         ui.on_nav_changed(move |idx| {
             let mut c = ctrl.borrow_mut();
+            c.desk_reset();
             c.nav = NavCategory::from_index(idx);
             if c.nav == NavCategory::History {
                 c.rescan();
@@ -1642,6 +1738,8 @@ fn main() {
         ui.on_search_changed(move |text| {
             let mut c = ctrl.borrow_mut();
             c.query = text.to_string();
+            c.desk.selected.clear();
+            c.desk.armed.clear();
             if let Some(ui) = ui_weak.upgrade() {
                 c.sync_ui(&ui);
             }
@@ -1734,6 +1832,9 @@ fn main() {
             };
 
             if c.nav == NavCategory::History {
+                let Some(confirmed) = c.confirm_restore(&ui, id.as_str()) else {
+                    return;
+                };
                 if let Some(rec) = c
                     .snapshots_cache
                     .iter_mut()
@@ -1744,6 +1845,7 @@ fn main() {
                     let updated = c.to_history_item_data(&rec_clone);
                     c.patch_single_item_in_place(&ui, &updated);
                     let _ = worker_tx.send(WorkerJob::RollbackSnapshot {
+                        confirmed,
                         snapshot_id: id.to_string(),
                     });
                 }
@@ -1763,6 +1865,51 @@ fn main() {
                 return;
             }
 
+            let peers = frcm_core::management::peers(&c.report, &entry);
+            if peers
+                .iter()
+                .any(|e| e.protection == ProtectionLevel::SystemCritical)
+            {
+                c.show_toast(
+                    &ui,
+                    "共用开关含系统关键项 / Protected switch".into(),
+                    true,
+                    false,
+                );
+                return;
+            }
+            let affected = peers.len();
+            let disarm =
+                !entry.status.is_enabled() && c.guard.book.rules.iter().any(|r| r.covers(&entry));
+            let Ok(rev) = frcm_core::management::revision(&(&peers, &c.guard.book.rules)) else {
+                return;
+            };
+            if (affected > 1 || disarm)
+                && !c
+                    .toggle_confirm
+                    .take()
+                    .is_some_and(|(k, t)| k == rev && t.elapsed().as_secs() < 10)
+            {
+                c.toggle_confirm = Some((rev, std::time::Instant::now()));
+                let msg = if c.zh {
+                    format!(
+                        "影响 {affected} 个入口{}。10 秒内再次点击确认",
+                        if disarm { "，并解除保护" } else { "" }
+                    )
+                } else {
+                    format!(
+                        "Affects {affected} entries{}. Click again within 10 s.",
+                        if disarm {
+                            " and removes protection"
+                        } else {
+                            ""
+                        }
+                    )
+                };
+                c.show_toast(&ui, msg, true, false);
+                c.sync_ui(&ui);
+                return;
+            }
             // Store authentic friendly name inside the snapshot record
             entry.display_name = effective_display_name(&entry, &c.probed_titles, c.zh);
             let target_enable = !entry.status.is_enabled();
@@ -1815,6 +1962,7 @@ fn main() {
 
             let _ = worker_tx.send(WorkerJob::ToggleEntry {
                 entry: Box::new(entry),
+                revision: rev,
                 target_enable,
             });
         });
@@ -1830,6 +1978,9 @@ fn main() {
             let Some(ui) = ui_weak.upgrade() else {
                 return;
             };
+            let Some(confirmed) = c.confirm_restore(&ui, id.as_str()) else {
+                return;
+            };
             if let Some(rec) = c
                 .snapshots_cache
                 .iter_mut()
@@ -1840,6 +1991,7 @@ fn main() {
                 let updated = c.to_history_item_data(&rec_clone);
                 c.patch_single_item_in_place(&ui, &updated);
                 let _ = worker_tx.send(WorkerJob::RollbackSnapshot {
+                    confirmed,
                     snapshot_id: id.to_string(),
                 });
             }
@@ -1913,11 +2065,12 @@ fn main() {
             if let Some(rec) = c
                 .snapshots_cache
                 .iter()
-                .find(|r| !r.rolled_back && r.expected.is_some())
+                .find(|r| r.quick_undo(&c.guard.book))
             {
                 if let Some(tx) = &c.refresh_tx {
                     let _ = tx.send(WorkerJob::RollbackSnapshot {
                         snapshot_id: rec.id.clone(),
+                        confirmed: false,
                     });
                 }
             } else if let Some(ui) = ui_weak.upgrade() {

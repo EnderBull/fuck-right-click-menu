@@ -27,6 +27,7 @@ impl Lab {
             r#""C:\Apps\Sync.exe" "%1""#,
         );
         lab.env.add_existing_path(r"C:\Apps\Sync.exe");
+        lab.r.live_env = lab.env.clone();
         lab
     }
     fn report(&self) -> ScanReport {
@@ -56,12 +57,14 @@ impl Lab {
     }
     fn mcp(&mut self, name: &str, args: Value) -> Value {
         let req = json!({"id":1,"jsonrpc":"2.0","method":"tools/call","params":{"name":name,"arguments":args}});
-        handle_mcp_request(
+        mcp::dispatch(
             &req,
             &mut self.r,
             &self.env,
             &mut self.s,
             &mut MemorySendToStore::default(),
+            None,
+            mcp::Access::Standard,
         )
         .response
         .unwrap()["result"]
@@ -669,4 +672,1008 @@ fn default_profile_and_legacy_profiles_never_start_tray() {
             .unwrap()
             .guard_tray
     );
+}
+
+#[test]
+fn exact_marker_migration_and_guard_history() {
+    let mut l = Lab::new();
+    let raw = RegistryValue::Binary {
+        reg_type: 1,
+        bytes: vec![],
+    };
+    l.r.set_value(Hkcr, KEY, "LegacyDisable", &raw).unwrap();
+    let rep = l.report();
+    guard::set(&l.r, &mut l.s, &rep, ID, Policy::Auto).unwrap();
+    let mut legacy = json!(l.s.guard);
+    legacy["rules"][0].as_object_mut().unwrap().remove("marks");
+    l.s.guard = serde_json::from_value(legacy).unwrap();
+    l.check(1);
+    l.resurrect();
+    assert_eq!(l.check(10).disabled, 1);
+    assert_eq!(
+        l.r.checked_value(Hkcr, KEY, "LegacyDisable").unwrap(),
+        Some(raw)
+    );
+    let rec = l.s.list().unwrap().remove(0);
+    assert!(!rec.quick_undo(&l.s.guard));
+    assert_eq!(rec.origin.as_deref(), Some("guard"));
+    assert!(MutationEngine::new(&mut l.r, &mut l.s)
+        .rollback_latest()
+        .is_err());
+    assert_eq!(l.s.guard.rules.len(), 1);
+}
+#[test]
+fn static_clsid_is_not_a_shared_switch() {
+    let mut l = Lab::new();
+    l.r.set_string(Hkcr, KEY, "ExplorerCommandHandler", CLS);
+    l.arm(Policy::Auto);
+    l.r.set_string(Hkcr, r"Directory\shellex\ContextMenuHandlers\Acme", "", CLS);
+    let report = l.report();
+    let com = report
+        .entries
+        .iter()
+        .find(|e| e.kind == MenuKind::ClassicCom)
+        .unwrap();
+    assert!(!l.s.guard.rules[0].covers(com));
+    assert_eq!(management::peers(&report, com).len(), 1);
+    MutationEngine::new(&mut l.r, &mut l.s)
+        .disable_entry(com)
+        .unwrap();
+    let current = l.report();
+    guard::set(&l.r, &mut l.s, &current, &com.id, Policy::Auto).unwrap();
+    MutationEngine::new(&mut l.r, &mut l.s)
+        .enable_entry(com)
+        .unwrap();
+    assert_eq!(l.s.guard.rules[0].id, ID);
+    assert_eq!(l.s.guard.rules.len(), 1);
+    assert_eq!(l.s.records[0].origin.as_deref(), Some("manual"));
+}
+
+use mutation::batch::{preview, Action};
+#[test]
+fn preview_is_read_only_deduplicated_and_rechecked() {
+    let mut l = Lab::default();
+    for scope in ["*", "Directory"] {
+        l.r.set_string(
+            Hkcr,
+            &format!(r"{scope}\shellex\ContextMenuHandlers\Acme"),
+            "",
+            CLS,
+        )
+    }
+    let report = l.report();
+    let ids: Vec<_> = report.entries.iter().map(|e| e.id.clone()).collect();
+    let p = preview(&l.r, &l.s.guard, &report, Action::DisableAuto, &ids).unwrap();
+    assert_eq!((p.switches, p.affected, p.writes), (1, 2, 1));
+    assert!(l.s.records.is_empty());
+    assert!(MutationEngine::new(&mut l.r, &mut l.s)
+        .apply_batch(&report, Action::Disable, &ids, &p.token)
+        .is_err());
+    let out = MutationEngine::new(&mut l.r, &mut l.s)
+        .apply_batch(&report, p.action, &ids, &p.token)
+        .unwrap();
+    assert_eq!(l.s.guard.rules.len(), 1);
+    assert!(l.r.value_exists(Hkcu, BLOCK, CLS));
+    assert_eq!(l.s.records.len(), 1);
+    MutationEngine::new(&mut l.r, &mut l.s)
+        .rollback_snapshot(&out.snapshot_id)
+        .unwrap();
+    assert!(!l.r.value_exists(Hkcu, BLOCK, CLS));
+    assert!(l.s.guard.rules.is_empty());
+}
+#[test]
+fn stale_plan_or_partial_failure_never_arms_or_leaves_first_edit() {
+    let mut l = Lab::new();
+    let key = r"*\shell\Zulu";
+    l.r.set_string(Hkcr, &format!(r"{key}\command"), "", r"C:\Apps\Sync.exe");
+    let rep = l.report();
+    let ids: Vec<_> = rep.entries.iter().map(|e| e.id.clone()).collect();
+    let p = preview(&l.r, &l.s.guard, &rep, Action::DisableAuto, &ids).unwrap();
+    assert_eq!(p.writes, 2);
+    let mut stale = rep.clone();
+    stale.entries[0].command = None;
+    assert!(MutationEngine::new(&mut l.r, &mut l.s)
+        .apply_batch(&stale, p.action, &ids, &p.token)
+        .is_err());
+    assert!(l.s.records.is_empty());
+    l.r.fail_write_paths.insert(key.to_ascii_lowercase());
+    assert!(MutationEngine::new(&mut l.r, &mut l.s)
+        .apply_batch(&rep, p.action, &ids, &p.token)
+        .is_err());
+    assert!(!l.r.value_exists(Hkcr, KEY, "LegacyDisable"));
+    assert!(l.s.guard.rules.is_empty());
+}
+#[test]
+fn accepted_baseline_is_independent_and_ignore_is_exact() {
+    let mut l = Lab::new();
+    let mut h = management::History::default();
+    l.disable();
+    let initial = management::capture(&l.report());
+    h.confirm(&initial);
+    h.observe(initial);
+    l.resurrect();
+    let mut new = management::capture(&l.report());
+    assert_eq!(h.compare(&new, false)[0].kinds, ["returned"]);
+    h.ignore(&new, ID);
+    h.observe(new.clone());
+    assert!(!h.observe(new.clone()));
+    assert!(h.compare(&new, false).is_empty());
+    assert_eq!(h.compare(&new, true).len(), 1);
+    new.get_mut(ID).unwrap().command = None;
+    assert!(h.compare(&new, false)[0].kinds.contains(&"command"));
+    assert_eq!(h.compare(&Default::default(), false)[0].kinds, ["missing"]);
+}
+
+#[test]
+fn allow_rechecks_on_deadline_and_session_boundary_without_counting_revives() {
+    for (minutes, run) in [
+        (5, guard::Run::Normal),
+        (30, guard::Run::Startup),
+        (60, guard::Run::Normal),
+        (0, guard::Run::Closing),
+        (0, guard::Run::Startup),
+    ] {
+        let mut l = Lab::new();
+        l.arm(Policy::Auto);
+        let rep = l.report();
+        guard::allow(&mut l.r, &mut l.s, &rep, ID, minutes, 100).unwrap();
+        assert!(l.first().status.is_enabled());
+        assert_eq!(l.check(120).disabled, 0);
+        assert_eq!(
+            l.s.guard.delay(120),
+            (minutes != 0).then(|| minutes * 60 - 20)
+        );
+        let rep = l.report();
+        let check = guard::run(&mut l.r, &mut l.s, &rep, 150 + minutes * 60, run).unwrap();
+        assert_eq!(check.disabled, 1);
+        assert_eq!(l.s.guard.rules[0].count, 0);
+        assert!(!l.first().status.is_enabled());
+        assert_eq!(l.s.guard.rules[0].until, None);
+    }
+}
+#[test]
+fn temporary_pass_never_blocks_replacement_and_watches_never_disable() {
+    let mut l = Lab::new();
+    l.arm(Policy::Auto);
+    let rep = l.report();
+    let app = management::identify(&l.first());
+    guard::watch_app(&mut l.s, &rep, &app.id, true).unwrap();
+    guard::allow(&mut l.r, &mut l.s, &rep, ID, 5, 1).unwrap();
+    l.r.set_string(
+        Hkcr,
+        &format!(r"{KEY}\command"),
+        "",
+        r"C:\Apps\Sync.exe /changed",
+    );
+    l.r.set_string(
+        Hkcr,
+        r"Directory\shell\New\command",
+        "",
+        r"C:\Apps\Sync.exe",
+    );
+    let check = l.check(305);
+    assert_eq!(check.disabled, 0);
+    assert_eq!(l.s.guard.rules[0].state, "review");
+    assert!(l.s.guard.events.iter().any(|e| e.state == "new_app_menu"));
+    assert_eq!(l.check(306).alerts, 0);
+    assert!(l.report().entries.iter().all(|e| e.status.is_enabled()));
+}
+
+fn payload(r: Value) -> Value {
+    assert_eq!(r["isError"], false, "{r}");
+    serde_json::from_str(r["content"][0]["text"].as_str().unwrap()).unwrap()
+}
+#[test]
+fn mcp_read_only_cannot_indirectly_repair_or_change_history() {
+    let mut l = Lab::new();
+    l.arm(Policy::Auto);
+    l.resurrect();
+    let before = l.s.guard.clone();
+    for (name, args, deny) in [
+        ("get_guard_health", json!({}), false),
+        ("get_guard_events", json!({"days":7}), false),
+        ("get_menu_changes", json!({}), false),
+        ("get_menu_dependencies", json!({"id":ID}), false),
+        ("diagnose_menu", json!({"id":ID}), false),
+        ("list_menu_apps", json!({}), false),
+        (
+            "preview_batch_operation",
+            json!({"action":"disable","ids":[ID]}),
+            false,
+        ),
+        (
+            "apply_batch_operation",
+            json!({"confirm":true,"token":"anything","action":"disable","ids":[ID]}),
+            true,
+        ),
+        ("check_guard_rules", json!({}), true),
+        ("remove_guard_rule", json!({"id":ID}), true),
+        (
+            "toggle_context_menu",
+            json!({"id":ID,"enabled":false}),
+            true,
+        ),
+        ("rollback_snapshot", json!({"confirm":true}), true),
+    ] {
+        let req = json!({"id":1,"jsonrpc":"2.0","method":"tools/call","params":{"name":name,"arguments":args}});
+        let out = mcp::dispatch(
+            &req,
+            &mut l.r,
+            &l.env,
+            &mut l.s,
+            &mut MemorySendToStore::default(),
+            None,
+            mcp::Access::ReadOnly,
+        );
+        assert!(out.mutated_action.is_none());
+        let result = out.response.unwrap()["result"].clone();
+        assert_eq!(result["isError"], deny, "{name} {result}");
+        if name == "get_guard_health" {
+            assert_eq!(payload(result)["rules"][0]["current"], "returned")
+        }
+    }
+    assert!(l.first().status.is_enabled());
+    assert_eq!(l.s.guard, before);
+    assert_eq!(l.s.records.len(), 1);
+    assert!(l.s.history.latest.is_none());
+}
+#[test]
+fn mcp_full_pagination_and_replay_protection() {
+    let mut l = Lab::new();
+    for i in 0..240 {
+        l.r.set_string(
+            Hkcr,
+            &format!(r"Directory\shell\extra{i}\command"),
+            "",
+            r"C:\Apps\Sync.exe",
+        );
+    }
+    let page = payload(l.mcp("list_context_menus", json!({"limit":200})));
+    assert_eq!(page["next_offset"], 200);
+    let req = json!({"offset":200,"revision":page["revision"]});
+    let end = payload(l.mcp("list_context_menus", req.clone()));
+    assert_eq!(end["returned"], 41);
+    assert!(end["next_offset"].is_null());
+    let p = payload(l.mcp(
+        "preview_batch_operation",
+        json!({"ids":[ID],"action":"disable"}),
+    ));
+    let apply = json!({"ids":[ID],"action":"disable","confirm":true,"token":p["token"]});
+    payload(l.mcp("apply_batch_operation", apply.clone()));
+    assert_eq!(l.mcp("apply_batch_operation", apply)["isError"], true);
+    assert_eq!(l.mcp("list_context_menus", req)["isError"], true);
+    assert_eq!(
+        l.mcp(
+            "preview_batch_operation",
+            json!({"ids":[123],"action":"disable"})
+        )["isError"],
+        true
+    );
+}
+
+#[test]
+fn remove_rule_never_disables_a_returned_entry_and_undo_restores_policy() {
+    let mut l = Lab::new();
+    l.arm(Policy::Notify);
+    l.resurrect();
+    let rep = l.report();
+    let ids = [ID.to_string()];
+    let p = preview(&l.r, &l.s.guard, &rep, Action::Remove, &ids).unwrap();
+    assert_eq!(p.writes, 0);
+    let out = MutationEngine::new(&mut l.r, &mut l.s)
+        .apply_batch(&rep, p.action, &ids, &p.token)
+        .unwrap();
+    assert!(l.first().status.is_enabled());
+    assert!(l.s.guard.rules.is_empty());
+    MutationEngine::new(&mut l.r, &mut l.s)
+        .rollback_snapshot(&out.snapshot_id)
+        .unwrap();
+    assert_eq!(l.s.guard.rules[0].policy, Policy::Notify);
+    assert!(l.first().status.is_enabled());
+}
+#[test]
+fn shared_critical_and_changed_rules_stop_batch() {
+    let mut l = Lab::default();
+    for scope in ["*", "Directory"] {
+        l.r.set_string(
+            Hkcr,
+            &format!(r"{scope}\shellex\ContextMenuHandlers\Acme"),
+            "",
+            CLS,
+        )
+    }
+    let mut rep = l.report();
+    let ids = [rep.entries[0].id.clone()];
+    rep.entries[1].protection = ProtectionLevel::SystemCritical;
+    let p = preview(&l.r, &l.s.guard, &rep, Action::Disable, &ids).unwrap();
+    assert_eq!(p.switches, 0);
+    assert_eq!(p.writes, 0);
+    assert!(p.items[0].reason.is_some());
+    let rep = l.report();
+    let p = preview(&l.r, &l.s.guard, &rep, Action::DisableAuto, &ids).unwrap();
+    let out = MutationEngine::new(&mut l.r, &mut l.s)
+        .apply_batch(&rep, p.action, &ids, &p.token)
+        .unwrap();
+    let rep = l.report();
+    guard::set(&l.r, &mut l.s, &rep, &ids[0], Policy::Notify).unwrap();
+    assert!(MutationEngine::new(&mut l.r, &mut l.s)
+        .rollback_snapshot(&out.snapshot_id)
+        .is_err());
+    assert!(l.r.value_exists(Hkcu, BLOCK, CLS));
+    assert_eq!(l.s.guard.rules[0].policy, Policy::Notify)
+}
+#[test]
+fn batch_enable_restores_both_noncanonical_flags_on_undo() {
+    let mut l = Lab::new();
+    let a = RegistryValue::Binary {
+        reg_type: 1,
+        bytes: vec![],
+    };
+    let b = RegistryValue::Dword(99);
+    for (k, v) in [("LegacyDisable", &a), ("ProgrammaticAccessOnly", &b)] {
+        l.r.set_value(Hkcr, KEY, k, v).unwrap()
+    }
+    let rep = l.report();
+    let ids = [ID.to_owned()];
+    let p = preview(&l.r, &l.s.guard, &rep, Action::Enable, &ids).unwrap();
+    assert_eq!(p.writes, 2);
+    let out = MutationEngine::new(&mut l.r, &mut l.s)
+        .apply_batch(&rep, p.action, &ids, &p.token)
+        .unwrap();
+    assert!(l.first().status.is_enabled());
+    MutationEngine::new(&mut l.r, &mut l.s)
+        .rollback_snapshot(&out.snapshot_id)
+        .unwrap();
+    assert_eq!(
+        l.r.checked_value(Hkcr, KEY, "LegacyDisable").unwrap(),
+        Some(a)
+    );
+    assert_eq!(
+        l.r.checked_value(Hkcr, KEY, "ProgrammaticAccessOnly")
+            .unwrap(),
+        Some(b)
+    );
+}
+#[test]
+fn app_labels_are_hints_and_never_replace_identity() {
+    let mut e = Lab::new().first();
+    let id = e.id.clone();
+    for (path, product) in [
+        (r"C:\Apps\BaiduNetdisk\shell.dll", "baidunetdisk"),
+        (r"D:\Apps\QuarkCloudDrive\shell.dll", "quark"),
+        (r"C:\Thunder\shell.dll", "thunder"),
+    ] {
+        e.target_path = Some(path.into());
+        let app = management::identify(&e);
+        assert_eq!(app.id, format!("product:{product}"));
+        assert_eq!(e.id, id);
+    }
+    e.target_path = None;
+    e.display_name = "百度网盘".into();
+    assert_eq!(management::identify(&e).id, "unknown");
+}
+#[test]
+fn outdated_sign_in_guard_refuses_writes_and_legacy_book_still_decodes() {
+    let old: guard::GuardBook = serde_json::from_value(json!({"rules":[],"events":[]})).unwrap();
+    assert_eq!(old, guard::GuardBook::default());
+    let mut store = FileSnapshotStore::new(Default::default()).with_outdated_guard(true);
+    assert!(store.ensure_guard_writable().is_err());
+    assert!(store.save_guards(&old).is_err());
+}
+
+#[test]
+fn corroborated_alias_is_reported_but_never_a_batch_write_target() {
+    let mut l = shared_block_lab();
+    let rep = l.report();
+    let alias = rep.entries.iter().find(|e| e.id == DIR_ALIAS).unwrap();
+    let real = rep.entries.iter().find(|e| e.clsid.is_some()).unwrap();
+    assert!(alias.clsid.is_none());
+    assert_eq!(management::peers(&rep, alias).len(), 2);
+    let alias_only = preview(
+        &l.r,
+        &l.s.guard,
+        &rep,
+        Action::Enable,
+        &[DIR_ALIAS.to_owned()],
+    )
+    .unwrap();
+    assert_eq!(alias_only.switches, 0);
+    assert_eq!(alias_only.writes, 0);
+    let p = preview(
+        &l.r,
+        &l.s.guard,
+        &rep,
+        Action::Enable,
+        std::slice::from_ref(&real.id),
+    )
+    .unwrap();
+    assert_eq!((p.affected, p.switches, p.writes), (2, 1, 1));
+    assert_eq!(
+        l.mcp("toggle_context_menu", json!({"id":real.id,"enabled":true}))["isError"],
+        true
+    );
+    assert!(l.r.value_exists(Hkcu, BLOCK, CLS));
+    let v = payload(l.mcp("get_menu_dependencies", json!({"id":DIR_ALIAS})));
+    assert_eq!(v["peers"].as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn access_filters_discovery_and_actual_actions_together() {
+    let mut l = Lab::new();
+    let mut sendto = MemorySendToStore::default();
+    for (access, n) in [
+        (mcp::Access::ReadOnly, 15),
+        (mcp::Access::Standard, 20),
+        (mcp::Access::Advanced, 30),
+    ] {
+        let request = json!({"id":1,"jsonrpc":"2.0","method":"tools/list"});
+        let list = mcp::dispatch(
+            &request,
+            &mut l.r,
+            &l.env,
+            &mut l.s,
+            &mut sendto,
+            None,
+            access,
+        );
+        let data = list.response.unwrap();
+        let tools = data["result"]["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), n);
+        let high = tools.iter().any(|d| d["name"] == "create_custom_menu");
+        assert_eq!(high, access == mcp::Access::Advanced);
+        let req = json!({"id":2,"jsonrpc":"2.0","method":"tools/call","params":{"name":"create_custom_menu","arguments":{"scope":"file","display_name":"Demo","command":"demo.exe","confirm":!high}}});
+        let out = mcp::dispatch(&req, &mut l.r, &l.env, &mut l.s, &mut sendto, None, access);
+        assert_eq!(out.response.unwrap()["result"]["isError"], true);
+        assert!(out.mutated_action.is_none());
+        assert!(l.s.records.is_empty());
+    }
+}
+#[test]
+fn pass_snapshot_failure_keeps_protection_and_keeps_flags() {
+    let mut l = Lab::new();
+    l.arm(Policy::Auto);
+    let before = l.s.guard.clone();
+    let report = l.report();
+    l.s.fail_on_save = true;
+    assert!(guard::allow(&mut l.r, &mut l.s, &report, ID, 5, 1).is_err());
+    assert_eq!(l.s.guard, before);
+    assert_eq!(l.report(), report);
+    assert!(guard::allow(&mut l.r, &mut l.s, &report, ID, u64::MAX, 1).is_err());
+    assert_eq!(l.s.guard, before);
+}
+#[test]
+fn marker_migration_does_not_rewrite_portable_v02_json() {
+    let mut l = Lab::new();
+    l.disable();
+    let mut doc = json!(l.s.records[0]);
+    doc.as_object_mut().unwrap().remove("origin");
+    let legacy: SnapshotRecord = serde_json::from_value(doc.clone()).unwrap();
+    assert_eq!(json!(legacy), doc);
+    assert!(!legacy.quick_undo(&l.s.guard));
+    l.s.guard.events.push(guard::Event {
+        time: 1,
+        id: ID.into(),
+        snapshot: Some(legacy.id.clone()),
+        state: "reblocked".into(),
+    });
+    assert!(!legacy.quick_undo(&l.s.guard));
+}
+fn triple() -> Lab {
+    let mut l = Lab::new();
+    for verb in ["Acme", "Zulu"] {
+        l.r.set_string(
+            Hkcr,
+            &format!(r"*\shell\{verb}\command"),
+            "",
+            r"C:\Apps\Sync.exe",
+        );
+    }
+    l
+}
+fn batch_all(l: &mut Lab, action: Action) -> Result<MutationOutcome, MutationError> {
+    let rep = l.report();
+    let ids: Vec<_> = rep.entries.iter().map(|e| e.id.clone()).collect();
+    let p = preview(&l.r, &l.s.guard, &rep, action, &ids)?;
+    MutationEngine::new(&mut l.r, &mut l.s).apply_batch(&rep, p.action, &ids, &p.token)
+}
+fn undo(l: &mut Lab, id: &str) -> Result<SnapshotRecord, MutationError> {
+    MutationEngine::new(&mut l.r, &mut l.s).rollback_snapshot(id)
+}
+#[test]
+fn denied_set_and_delete_at_every_position_compensate_only_written_prefix() {
+    for verb in ["acme", "syncmenu", "zulu"] {
+        let mut l = triple();
+        l.r.fail_write_paths.insert(format!(r"*\shell\{verb}"));
+        assert!(batch_all(&mut l, Action::DisableAuto).is_err());
+        assert!(l.s.records[0].rolled_back);
+        assert_eq!(l.report().summary.disabled, 0);
+        assert!(l.s.guard.rules.is_empty());
+    }
+}
+#[test]
+fn third_party_changes_to_unwritten_or_written_values_are_not_reverted() {
+    for verb in ["Zulu", "Acme"] {
+        let mut l = triple();
+        let key = format!(r"*\shell\{verb}");
+        l.r.fail_write_paths.insert(KEY.to_ascii_lowercase());
+        l.r.change_on_failure = Some((
+            Hkcr,
+            key.clone(),
+            "LegacyDisable".into(),
+            RegistryValue::Sz("external".into()),
+        ));
+        assert!(batch_all(&mut l, Action::Disable).is_err());
+        assert_eq!(
+            l.r.value_string(Hkcr, &key, "LegacyDisable").as_deref(),
+            Some("external")
+        );
+        assert_eq!(l.s.records[0].pending(), verb == "Acme");
+    }
+}
+#[test]
+fn joint_undo_failure_in_registry_or_rules_can_be_resumed_after_restart() {
+    for rules in [true, false] {
+        let mut l = triple();
+        let id = batch_all(&mut l, Action::DisableAuto).unwrap().snapshot_id;
+        if rules {
+            l.s.fail_rules = true;
+        } else {
+            l.r.fail_write_paths.insert(KEY.to_ascii_lowercase());
+        }
+        assert!(undo(&mut l, &id).is_err());
+        assert_eq!(l.report().summary.disabled, 3);
+        assert_eq!(l.s.guard.rules.len(), 3);
+        assert!(l.s.load(&id).unwrap().pending());
+        let rep = l.report();
+        assert!(guard::run(&mut l.r, &mut l.s, &rep, 0, guard::Run::Startup).is_err());
+        l.s.fail_rules = false;
+        l.r.fail_write_paths.clear();
+        assert!(undo(&mut l, &id).unwrap().rolled_back);
+        assert_eq!(l.report().summary.disabled, 0);
+        assert!(l.s.guard.rules.is_empty());
+    }
+}
+#[test]
+fn final_history_error_after_guard_commit_is_idempotent() {
+    let mut l = triple();
+    let id = batch_all(&mut l, Action::DisableAuto).unwrap().snapshot_id;
+    l.s.fail_final_mark = true;
+    assert!(undo(&mut l, &id).is_err());
+    assert!(l.s.guard.rules.is_empty());
+    assert_eq!(l.report().summary.disabled, 0);
+    let events = l.s.guard.events.clone();
+    l.s.fail_final_mark = false;
+    assert!(undo(&mut l, &id).unwrap().rolled_back);
+    assert_eq!(events, l.s.guard.events);
+    assert!(undo(&mut l, &id).is_err());
+}
+#[test]
+fn rollback_rechecks_command_and_critical_delegates_before_any_write() {
+    for delegate in [false, true] {
+        let mut l = triple();
+        let id = batch_all(&mut l, Action::DisableAuto).unwrap().snapshot_id;
+        let path = format!(r"{KEY}\command");
+        if delegate {
+            l.r.set_string(
+                Hkcr,
+                &path,
+                "DelegateExecute",
+                "{09799AFB-AD67-11D1-ABCD-00C04FC30936}",
+            )
+        } else {
+            l.r.set_string(Hkcr, &path, "", r"C:\Apps\Sync.exe /other")
+        }
+        assert!(undo(&mut l, &id).is_err());
+        assert_eq!(l.s.guard.rules.len(), 3);
+        assert_eq!(l.report().summary.disabled, 3);
+        assert_eq!(l.s.records.len(), 1);
+    }
+}
+#[test]
+fn guard_telemetry_is_not_policy_drift() {
+    let mut l = Lab::new();
+    let id = batch_all(&mut l, Action::DisableAuto).unwrap().snapshot_id;
+    l.resurrect();
+    assert_eq!(l.check(101).disabled, 1);
+    assert_eq!(l.s.guard.rules[0].count, 1);
+    undo(&mut l, &id).unwrap();
+    assert!(l.first().status.is_enabled());
+    assert!(l.s.guard.rules.is_empty());
+}
+#[test]
+fn first_launch_already_returned_never_guesses_a_legacy_marker() {
+    let mut l = Lab::new();
+    l.arm(Policy::Auto);
+    let mut b = json!(l.s.guard);
+    b["rules"][0].as_object_mut().unwrap().remove("marks");
+    l.s.guard = serde_json::from_value(b).unwrap();
+    l.resurrect();
+    let rep = l.report();
+    let result = guard::run(&mut l.r, &mut l.s, &rep, 123, guard::Run::Startup).unwrap();
+    assert_eq!(result.disabled, 0);
+    assert_eq!(l.s.guard.rules[0].state, "review");
+    assert!(l.first().status.is_enabled());
+}
+#[test]
+fn first_launch_can_use_verified_batch_evidence() {
+    let mut l = Lab::new();
+    batch_all(&mut l, Action::DisableAuto).unwrap();
+    let mut b = json!(l.s.guard);
+    b["rules"][0].as_object_mut().unwrap().remove("marks");
+    l.s.guard = serde_json::from_value(b).unwrap();
+    l.resurrect();
+    assert_eq!(l.check(123).disabled, 1);
+}
+#[test]
+fn unblocked_alias_needs_confirmation_and_roundtrips() {
+    let mut l = shared_block_lab();
+    l.r.live_env = l.env.clone();
+    l.r.delete_value(Hkcu, BLOCK, CLS).unwrap();
+    let rep = l.report();
+    let real = rep.entries.iter().find(|e| e.clsid.is_some()).unwrap();
+    let alias = rep.entries.iter().find(|e| e.id == DIR_ALIAS).unwrap();
+    assert!(!alias.can_toggle() && alias.status.is_enabled());
+    assert_eq!(management::peers(&rep, real).len(), 2);
+    assert_eq!(
+        l.mcp("toggle_context_menu", json!({"id":real.id,"enabled":false}))["isError"],
+        true
+    );
+    let out = batch_all(&mut l, Action::DisableAuto).unwrap();
+    assert_eq!(out.affected_count, 2);
+    assert_eq!(l.report().summary.disabled, 2);
+    undo(&mut l, &out.snapshot_id).unwrap();
+    assert_eq!(l.report().summary.disabled, 0);
+}
+#[test]
+fn machine_block_is_preserved_along_with_user_block_and_rule() {
+    let mut l = shared_block_lab();
+    l.r.set_string(Hklm, BLOCK, CLS, "machine");
+    let rep = l.report();
+    let e = rep.entries.iter().find(|e| e.clsid.is_some()).unwrap();
+    guard::set(&l.r, &mut l.s, &rep, &e.id, Policy::Auto).unwrap();
+    assert!(MutationEngine::new(&mut l.r, &mut l.s)
+        .enable_entry(e)
+        .is_err());
+    assert!(l.r.value_exists(Hkcu, BLOCK, CLS));
+    assert!(l.r.value_exists(Hklm, BLOCK, CLS));
+    assert_eq!(l.s.guard.rules.len(), 1);
+    assert!(l.s.records.is_empty());
+}
+#[test]
+fn remove_during_a_pass_requires_an_explicit_outcome() {
+    for action in ["keep_enabled", "restore"] {
+        let mut l = Lab::new();
+        l.arm(Policy::Auto);
+        let rep = l.report();
+        guard::allow(&mut l.r, &mut l.s, &rep, ID, 5, 100).unwrap();
+        assert!(guard::remove(&mut l.s, ID).is_err());
+        assert_eq!(
+            l.mcp("remove_guard_rule", json!({"id":ID,"pass_action":action}))["isError"],
+            true
+        );
+        assert_eq!(
+            l.mcp(
+                "remove_guard_rule",
+                json!({"id":ID,"pass_action":action,"confirm":true})
+            )["isError"],
+            false
+        );
+        assert_eq!(l.first().status.is_enabled(), action == "keep_enabled");
+        assert!(l.s.guard.rules.is_empty());
+    }
+}
+#[test]
+fn eighteen_synthetic_rules_survive_migration_and_failed_exit_retry() {
+    let mut l = Lab::new();
+    for i in 1..18 {
+        l.r.set_string(
+            Hkcr,
+            &format!(r"*\shell\Vendor{i}\command"),
+            "",
+            r"C:\Apps\Sync.exe",
+        );
+    }
+    batch_all(&mut l, Action::DisableAuto).unwrap();
+    let mut old = json!(l.s.guard);
+    for rule in old["rules"].as_array_mut().unwrap() {
+        rule.as_object_mut().unwrap().remove("marks");
+    }
+    l.s.guard = serde_json::from_value(old).unwrap();
+    let report = l.report();
+    guard::run(&mut l.r, &mut l.s, &report, 5, guard::Run::Startup).unwrap();
+    assert_eq!(l.s.guard.rules.len(), 18);
+    guard::allow(&mut l.r, &mut l.s, &report, ID, 0, 10).unwrap();
+    l.r.fail_write_paths.insert(KEY.to_ascii_lowercase());
+    let rep = l.report();
+    assert!(
+        !guard::run(&mut l.r, &mut l.s, &rep, 15, guard::Run::Closing)
+            .unwrap()
+            .failures
+            .is_empty()
+    );
+    l.r.fail_write_paths.clear();
+    guard::run(&mut l.r, &mut l.s, &rep, 16, guard::Run::Startup).unwrap();
+    assert_eq!(l.report().summary.disabled, 18);
+    assert_eq!(l.s.guard.rules.len(), 18);
+}
+#[test]
+fn consumed_preview_is_invalid_after_complete_undo() {
+    let mut l = Lab::new();
+    let rep = l.report();
+    let ids = [ID.to_string()];
+    let p = preview(&l.r, &l.s.guard, &rep, Action::Disable, &ids).unwrap();
+    let id = MutationEngine::new(&mut l.r, &mut l.s)
+        .apply_batch(&rep, p.action, &ids, &p.token)
+        .unwrap()
+        .snapshot_id;
+    undo(&mut l, &id).unwrap();
+    assert_eq!(rep, l.report());
+    assert!(MutationEngine::new(&mut l.r, &mut l.s)
+        .apply_batch(&rep, p.action, &ids, &p.token)
+        .is_err());
+    assert!(l.first().status.is_enabled());
+}
+#[test]
+fn http_lost_reply_is_queryable_and_idempotent_within_the_authenticated_session() {
+    use mcp::{Access, HttpSession};
+    let mut l = Lab::new();
+    let request = |id, name: &str, args: Value| json!({"id":id,"method":"tools/call","params":{"name":name,"arguments":args}});
+    let write = |id, enabled| {
+        request(
+            id,
+            "toggle_context_menu",
+            json!({"id":ID,"enabled":enabled,"request_id":"test-00001"}),
+        )
+    };
+    let query = request(
+        10,
+        "get_operation_result",
+        json!({"request_id":"test-00001"}),
+    );
+    let session = HttpSession::new(Access::Standard);
+    let call = |s: &HttpSession, l: &mut Lab, req: &Value| {
+        s.handle(
+            req,
+            &mut l.r,
+            &l.env,
+            &mut l.s,
+            &mut MemorySendToStore::default(),
+            None,
+        )
+    };
+    let result = |out: McpDispatchOutput| out.response.unwrap()["result"].clone();
+    let schema = result(call(
+        &session,
+        &mut l,
+        &json!({"id":0,"method":"tools/list"}),
+    ));
+    assert_eq!(schema["tools"].as_array().unwrap().len(), 21);
+    let mut missing = write(1, false);
+    missing["params"]["arguments"]
+        .as_object_mut()
+        .unwrap()
+        .remove("request_id");
+    assert_eq!(result(call(&session, &mut l, &missing))["isError"], true);
+    let ro = HttpSession::new(Access::ReadOnly);
+    assert_eq!(result(call(&ro, &mut l, &write(1, false)))["isError"], true);
+    assert_eq!(result(call(&ro, &mut l, &query))["isError"], true);
+    assert!(l.s.records.is_empty());
+    let _lost = call(&session, &mut l, &write(2, false));
+    let status = payload(result(session.query(&query).unwrap()));
+    assert_eq!(status["status"], "finished");
+    let again = call(&session, &mut l, &write(3, false));
+    assert!(again.mutated_action.is_none());
+    assert_eq!(again.response.as_ref().unwrap()["id"], 3);
+    assert_eq!(result(again), status["result"]);
+    assert_eq!(
+        result(call(&session, &mut l, &write(4, true)))["isError"],
+        true
+    );
+    assert_eq!(l.s.records.len(), 1);
+    let other = HttpSession::new(Access::Advanced);
+    assert_eq!(
+        payload(result(other.query(&query).unwrap()))["status"],
+        "unknown"
+    );
+    let plan = request(
+        11,
+        "preview_batch_operation",
+        json!({"action":"enable","ids":[ID]}),
+    );
+    let token = payload(result(call(&session, &mut l, &plan)))["token"].clone();
+    let apply = request(
+        12,
+        "apply_batch_operation",
+        json!({"action":"enable","ids":[ID],"request_id":"apply-0001","token":token,"confirm":true}),
+    );
+    assert_eq!(result(call(&other, &mut l, &apply))["isError"], true);
+    assert_eq!(result(call(&session, &mut l, &apply))["isError"], false);
+    assert_eq!(l.s.records.len(), 2);
+}
+#[test]
+fn public_mcp_defaults_never_advertise_or_run_writes() {
+    let mut l = Lab::new();
+    let tools = mcp_tool_definitions();
+    assert_eq!(tools.as_array().unwrap().len(), 15);
+    assert!(!tools
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|t| t["name"] == "toggle_context_menu"));
+    let req = json!({"id":1,"method":"tools/call","params":{"name":"toggle_context_menu","arguments":{"id":ID,"enabled":false}}});
+    let out = handle_mcp_request(
+        &req,
+        &mut l.r,
+        &l.env,
+        &mut l.s,
+        &mut MemorySendToStore::default(),
+    );
+    assert_eq!(out.response.unwrap()["result"]["isError"], true);
+    assert!(l.s.records.is_empty());
+}
+#[test]
+fn expired_rule_delta_and_old_automatic_history_are_not_shortcuts() {
+    let mut l = Lab::new();
+    let id = batch_all(&mut l, Action::DisableAuto).unwrap().snapshot_id;
+    for _ in 0..6 {
+        batch_all(&mut l, Action::Notify).unwrap();
+        batch_all(&mut l, Action::Auto).unwrap();
+    }
+    let s = l.s.load(&id).unwrap();
+    assert!(s.expired(&l.s.guard));
+    assert!(!s.undoable(&l.s.guard));
+    assert!(undo(&mut l, &id).is_err());
+    let mut l = Lab::new();
+    l.arm(Policy::Auto);
+    l.resurrect();
+    let id = l.check(1).snapshots.remove(0);
+    let mut auto = l.s.load(&id).unwrap();
+    auto.origin = None;
+    auto.identity = None;
+    l.s.guard = Default::default();
+    assert!(!auto.quick_undo(&l.s.guard));
+    assert!(auto.archive_only());
+}
+#[test]
+fn signed_file_journal_survives_reopen_and_joint_undo() {
+    let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../target")
+        .join(snapshot::new_snapshot_id().0);
+    let mut l = triple();
+    let report = l.report();
+    let ids: Vec<_> = report.entries.iter().map(|e| e.id.clone()).collect();
+    let p = preview(&l.r, &l.s.guard, &report, Action::DisableAuto, &ids).unwrap();
+    let mut store = FileSnapshotStore::new(root.clone());
+    let id = MutationEngine::new(&mut l.r, &mut store)
+        .apply_batch(&report, p.action, &ids, &p.token)
+        .unwrap()
+        .snapshot_id;
+    assert_eq!(store.guard_book().unwrap().rules.len(), 3);
+    l.r.fail_write_paths.insert(KEY.to_ascii_lowercase());
+    assert!(MutationEngine::new(&mut l.r, &mut store)
+        .rollback_snapshot(&id)
+        .is_err());
+    let mut fresh = FileSnapshotStore::new(root.clone());
+    assert!(fresh.check_pending(None).is_err());
+    assert!(fresh.load(&id).unwrap().pending());
+    l.r.fail_write_paths.clear();
+    MutationEngine::new(&mut l.r, &mut fresh)
+        .rollback_snapshot(&id)
+        .unwrap();
+    assert!(fresh.guard_book().unwrap().rules.is_empty());
+    assert!(fresh.check_pending(None).is_ok());
+    assert_eq!(l.report().summary.disabled, 0);
+    for r in fresh.list().unwrap() {
+        for ext in ["json", "reg"] {
+            std::fs::remove_file(root.join(format!("{}.{ext}", r.id))).unwrap();
+        }
+    }
+    for f in ["pending-batch.dat", "guard-v1.dat"] {
+        std::fs::remove_file(root.join(f)).unwrap()
+    }
+    std::fs::remove_dir(root).unwrap()
+}
+#[test]
+fn http_query_while_writer_waits_does_not_queue_or_duplicate_the_write() {
+    use mcp::{Access, HttpSession};
+    use std::{sync::mpsc, time::Duration};
+    // Block the real dispatcher at the first snapshot save. No timer or real registry needed.
+    struct Paused {
+        store: MemorySnapshotStore,
+        entered: mpsc::Sender<()>,
+        resume: mpsc::Receiver<()>,
+    }
+    impl SnapshotStore for Paused {
+        fn save(&mut self, record: &mut SnapshotRecord) -> Result<(), MutationError> {
+            self.entered.send(()).unwrap();
+            self.resume.recv_timeout(Duration::from_secs(5)).unwrap();
+            self.store.save(record)
+        }
+        fn list(&self) -> Result<Vec<SnapshotRecord>, MutationError> {
+            self.store.list()
+        }
+        fn load(&self, id: &str) -> Result<SnapshotRecord, MutationError> {
+            self.store.load(id)
+        }
+        fn update(&mut self, record: SnapshotRecord) -> Result<(), MutationError> {
+            self.store.update(record)
+        }
+    }
+    let session = HttpSession::new(Access::Standard);
+    let write = json!({"id":1,"method":"tools/call","params":{"name":"toggle_context_menu","arguments":{"id":ID,"enabled":false,"request_id":"pause-0001"}}});
+    let query = json!({"id":2,"method":"tools/call","params":{"name":"get_operation_result","arguments":{"request_id":"pause-0001"}}});
+    let status = || {
+        payload(session.query(&query).unwrap().response.unwrap()["result"].clone())["status"]
+            .clone()
+    };
+    let (entered, ready) = mpsc::channel();
+    let (go, resume) = mpsc::channel();
+    let mut writer = Lab::new();
+    let mut paused = Paused {
+        store: writer.s,
+        entered,
+        resume,
+    };
+    std::thread::scope(|scope| {
+        let pending = scope.spawn(|| {
+            session.handle(
+                &write,
+                &mut writer.r,
+                &writer.env,
+                &mut paused,
+                &mut MemorySendToStore::default(),
+                None,
+            )
+        });
+        ready.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(status(), "running");
+        let mut retry = Lab::new();
+        let duplicate = session.handle(
+            &write,
+            &mut retry.r,
+            &retry.env,
+            &mut retry.s,
+            &mut MemorySendToStore::default(),
+            None,
+        );
+        assert!(duplicate.mutated_action.is_none());
+        assert!(retry.s.records.is_empty());
+        go.send(()).unwrap();
+        assert!(pending.join().unwrap().mutated_action.is_some());
+    });
+    assert_eq!(paused.store.records.len(), 1);
+    assert_eq!(status(), "finished");
+}
+
+#[test]
+fn http_full_session_refuses_new_writes_and_retains_the_oldest_receipt() {
+    use mcp::{Access, HttpSession};
+    let session = HttpSession::new(Access::Standard);
+    let mut l = Lab::new();
+    let mut toggle = |i: usize, enabled: bool| {
+        let req = json!({"id":i,"method":"tools/call","params":{"name":"toggle_context_menu","arguments":{"id":ID,"enabled":enabled,"request_id":format!("full-{i:04}")}}});
+        session.handle(
+            &req,
+            &mut l.r,
+            &l.env,
+            &mut l.s,
+            &mut MemorySendToStore::default(),
+            None,
+        )
+    };
+    let first = toggle(0, false);
+    assert!(first.mutated_action.is_some());
+    for i in 1..512 {
+        // A no-op against an already disabled menu also consumes a request id.
+        toggle(i, false);
+    }
+    let refused = toggle(512, true);
+    assert!(refused.response.unwrap()["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("limit reached"));
+    let replay = toggle(0, false);
+    assert_eq!(replay.response, first.response);
+    assert!(replay.mutated_action.is_none());
+    assert!(!l.first().status.is_enabled());
 }

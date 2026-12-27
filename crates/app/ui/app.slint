@@ -4,7 +4,8 @@ import { I18n } from "i18n.slint";
 import { ToggleSwitch, CloseIconButton, WindowCaptionButton, NavItem, FilterPill, ActionButton, DensitySwitcher, SortDropdownButton, SortDropdownMenu } from "components.slint";
 
 import { GuardPanel, GuardRow } from "guard.slint";
-export { Theme, I18n, GuardRow }
+import { ManagePanel, DeskRow, DeskButton } from "manage.slint";
+export { Theme, I18n, GuardRow, DeskRow, DeskButton }
 
 export struct MenuItemData {
     id: string,
@@ -503,6 +504,16 @@ export component AppWindow inherits Window {
     in-out property <[string]> observed-rows;
     in-out property <bool> cache-view;
     callback guard-action(string,string);
+    callback desk-action(string,string);
+    in property <[DeskRow]> desk-rows;
+    in property <[DeskButton]> desk-actions;
+    in property <[DeskButton]> desk-more;
+    in property <string> desk-heading;
+    in property <string> desk-summary;
+    in property <bool> desk-editing;
+    in-out property <string> desk-note;
+    in-out property <int> mcp-access;
+    in property <bool> guard-outdated;
     // Window chrome state
     in-out property <bool> is-maximized: false;
     changed height => { root.window-size-changed(); }
@@ -588,7 +599,7 @@ export component AppWindow inherits Window {
     in-out property <string> mcp-endpoint-url: "http://127.0.0.1:27182/mcp";
     in-out property <string> mcp-config-snippet: "";
     in-out property <string> mcp-status-error: "";
-    in-out property <string> app-version: "v0.2.0";
+    in-out property <string> app-version: "v0.3.0";
     in-out property <string> github-repo-url: "https://github.com/EnderBull/fuck-right-click-menu";
 
     // Responsive grid columns tracker
@@ -868,7 +879,7 @@ changed toast-visible => {restart-armed=false;}
                         alignment: space-between;
 
                         VerticalLayout {
-                            spacing: 3px;
+                            spacing: 1px;
                             NavItem {
                                 label: I18n.nav-all;
                                 count: count-all;
@@ -916,6 +927,12 @@ changed toast-visible => {restart-armed=false;}
                             Rectangle { height: 1px; background: Theme.border-subtle; }
                             Rectangle { height: 4px; }
 
+                            for name[n] in [I18n.zh ? "按软件管理" : "By software", I18n.zh ? "最近变更" : "Recent changes", I18n.zh ? "防复活守护" : "Menu guard", I18n.zh ? "菜单诊断" : "Diagnostics", I18n.zh ? "数据管理" : "Local data"]: NavItem {
+                                label: name;
+                                show-count: false;
+                                active: root.active-nav == 10 + n;
+                                clicked => { root.active-nav = 10 + n; root.nav-changed(10 + n); }
+                            }
                             NavItem {
                                 label: I18n.nav-templates;
                                 count: count-installed-templates;
@@ -995,7 +1012,13 @@ changed toast-visible => {restart-armed=false;}
                 clip: true;
 
                 // Standard Menu List / Operation History View
-                if active-nav != 8 && active-nav != 9 : Rectangle {
+                if active-nav >= 10 : ManagePanel {
+                    rows: root.desk-rows; actions: root.desk-actions; more: root.desk-more;
+                    heading: root.desk-heading; summary: root.desk-summary; busy: root.guard-busy;
+                    editing: root.desk-editing; note <=> root.desk-note;
+                    action(k,v)=>{root.desk-action(k,v);}
+                }
+                if active-nav < 8 : Rectangle {
                     VerticalLayout {
                     // Unified Single-Row Section Toolbar (Title + Filter Pills + Sort Dropdown + Density Switcher)
                     Rectangle {
@@ -1425,6 +1448,10 @@ changed toast-visible => {restart-armed=false;}
                             width: max(360px, parent.width - 40px);
                             spacing: 14px;
 
+                            if settings-tab == 3 && guard-outdated : Text {
+                                color: Theme.danger; font-size: 13px; wrap: word-wrap;
+                                text: I18n.zh ? "登录守护版本不同，规则只读。请先关闭登录启动，再从新版便携程序开启。不会自动替换。" : "Sign-in version differs. Rules are read-only. Switch startup off and on from the new portable app.";
+                            }
                             if settings-tab == 3 : GuardPanel {
                                 tray: root.guard-tray;
                                 login: root.guard-login;
@@ -1751,6 +1778,16 @@ changed toast-visible => {restart-armed=false;}
 
                                         Rectangle { height: 1px; background: Theme.border-subtle; }
 
+                                        Text { font-size: 12px; color: Theme.text-secondary; wrap: word-wrap;
+                                            text: I18n.zh ? "关闭服务后调整。提升权限会更换令牌。标准可开关菜单和管理规则，高级还可删除、写命令与回滚。" : "Stop MCP to change access. Raising access replaces the token. Standard edits switches and rules. Advanced adds delete, commands and undo.";
+                                        }
+                                        HorizontalLayout {
+                                            spacing: 8px;
+                                            for a[i] in [I18n.zh ? "只读" : "Read only",I18n.zh ? "标准" : "Standard",I18n.zh ? "高级" : "Advanced"]: ActionButton {
+                                                label:a; primary:root.mcp-access == i; disabled:root.mcp-running;
+                                                clicked=>{root.desk-action("access",i + "");}
+                                            }
+                                        }
                                         // Port & Endpoint Row
                                         HorizontalLayout {
                                             spacing: 12px;
@@ -2662,7 +2699,12 @@ changed toast-visible => {restart-armed=false;}
                                         spacing: 6px;
                                         ActionButton { label: I18n.zh ? "自动禁用" : "Auto-block"; primary: selected-item.guard-mode == 2; disabled: root.guard-busy || selected-item.enabled; clicked => {root.guard-action("auto",selected-item.id);} }
                                         ActionButton { label: I18n.zh ? "仅提醒" : "Notify"; primary: selected-item.guard-mode == 1; disabled: root.guard-busy || selected-item.enabled; clicked => {root.guard-action("notify",selected-item.id);} }
-                                        if selected-item.guard-mode != 0 : ActionButton { label: I18n.zh ? "解除" : "Remove"; disabled: root.guard-busy; clicked => {root.guard-action("remove",selected-item.id);} }
+                                        if selected-item.guard-mode == 1 || selected-item.guard-mode == 2 : ActionButton { label: I18n.zh ? "解除" : "Remove"; disabled: root.guard-busy; clicked => {root.guard-action("remove",selected-item.id);} }
+                                    }
+                                    if selected-item.guard-mode == 3 : VerticalLayout {
+                                        spacing: 4px;
+                                        ActionButton { label: I18n.zh ? "恢复禁用并解除规则" : "Block and remove rule"; disabled: root.guard-busy; clicked => {root.guard-action("remove_restore",selected-item.id);} }
+                                        ActionButton { label: I18n.zh ? "保持启用并解除规则" : "Keep enabled and remove rule"; disabled: root.guard-busy; clicked => {root.guard-action("remove_keep",selected-item.id);} }
                                     }
                                     if selected-item.enabled : Text { text: I18n.zh ? "请先关闭上方菜单开关，再选择保护方式。" : "Disable the menu first, then select a policy."; font-size: 11px; color: Theme.text-muted; wrap: word-wrap; }
                                 }

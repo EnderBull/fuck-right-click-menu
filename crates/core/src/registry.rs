@@ -46,6 +46,7 @@ pub trait RegistryView {
 
 /// Mutable registry store used strictly behind `MutationEngine` and snapshot guards.
 pub trait RegistryStore: RegistryView {
+    fn live_report(&self) -> crate::ScanReport;
     fn checked_value(
         &self,
         h: RegistryHive,
@@ -109,6 +110,9 @@ pub struct MemoryRegistry {
     values: BTreeMap<(RegistryHive, String, String), (String, RegistryValue)>,
     pub fail_snapshot_paths: BTreeSet<String>,
     pub fail_write_paths: BTreeSet<String>,
+    pub live_env: MemoryEnv,
+    /// Simulate a concurrent writer at the point of a denied operation.
+    pub change_on_failure: Option<(RegistryHive, String, String, RegistryValue)>,
 }
 
 impl MemoryRegistry {
@@ -240,6 +244,9 @@ impl RegistryView for MemoryRegistry {
 }
 
 impl RegistryStore for MemoryRegistry {
+    fn live_report(&self) -> crate::ScanReport {
+        crate::ContextMenuScanner::new(self, &self.live_env).scan_all()
+    }
     fn merged_fallback(&self) -> bool {
         true
     }
@@ -263,6 +270,9 @@ impl RegistryStore for MemoryRegistry {
     ) -> Result<(), MutationError> {
         let norm = Self::normalize_path(path);
         if self.fail_write_paths.contains(&norm) {
+            if let Some((h, p, n, v)) = self.change_on_failure.take() {
+                self.set_named_value(h, &p, &n, v);
+            }
             return Err(MutationError::RegistryError(format!(
                 "simulated write failure on {path}"
             )));
@@ -279,6 +289,11 @@ impl RegistryStore for MemoryRegistry {
     ) -> Result<(), MutationError> {
         let p = Self::normalize_path(path);
         let n = Self::normalize_name(name);
+        if self.fail_write_paths.contains(&p) {
+            return Err(MutationError::RegistryError(format!(
+                "simulated access denied on {path}"
+            )));
+        }
         self.values.remove(&(hive, p, n));
         Ok(())
     }

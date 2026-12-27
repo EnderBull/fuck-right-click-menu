@@ -115,8 +115,11 @@ pub struct Rule {
     pub count: u64,
     pub state: String,
     pub last_attempt: Option<u64>,
+    /// Zero means until this writer session ends.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until: Option<u64>,
     pub class: Option<String>,
-    kind: MenuKind,
+    pub(crate) kind: MenuKind,
     backing: Option<crate::RegistryHive>,
     path: String,
     raw: String,
@@ -125,8 +128,10 @@ pub struct Rule {
     command: Option<String>,
     pub related: Vec<String>,
     known: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) marks: Option<crate::mutation::batch::Marks>,
 }
-fn class(e: &MenuEntry) -> Option<String> {
+pub(crate) fn class(e: &MenuEntry) -> Option<String> {
     match e.kind {
         MenuKind::ClassicCom | MenuKind::Win11ModernCom => e.clsid.clone(),
         _ => None,
@@ -144,7 +149,7 @@ fn owner(e: &MenuEntry) -> String {
     }
     e.source_app.trim().to_ascii_lowercase()
 }
-fn allowed(e: &MenuEntry) -> bool {
+pub(crate) fn allowed(e: &MenuEntry) -> bool {
     e.protection != ProtectionLevel::SystemCritical
         && !e.is_dead_entry
         && match e.kind {
@@ -153,13 +158,45 @@ fn allowed(e: &MenuEntry) -> bool {
             _ => false,
         }
 }
-fn backing<R: RegistryStore>(reg: &R, e: &MenuEntry) -> Result<Option<crate::RegistryHive>> {
+pub(crate) fn backing<R: RegistryStore>(
+    reg: &R,
+    e: &MenuEntry,
+) -> Result<Option<crate::RegistryHive>> {
     if e.kind == MenuKind::ClassicShell {
         return crate::mutation::resolve_backing_key(reg, e).map(|(h, _)| Some(h));
     }
     Ok(None)
 }
 impl Rule {
+    pub(crate) fn same_policy(&self, other: &Self) -> bool {
+        self.id == other.id
+            && self.policy == other.policy
+            && self.until == other.until
+            && self.kind == other.kind
+            && self.class == other.class
+            && self.backing == other.backing
+            && self.path == other.path
+            && self.raw == other.raw
+            && self.owner == other.owner
+            && self.target == other.target
+            && self.command == other.command
+            && self.marks == other.marks
+    }
+    pub fn affected(&self, ids: &[String], cls: Option<&str>, ops: &[RevertOp]) -> bool {
+        ids.contains(&self.id) || (matches!(self.kind, MenuKind::ClassicCom|MenuKind::Win11ModernCom) &&
+          self.class.as_deref().is_some_and(|c|cls.is_some_and(|x|x.eq_ignore_ascii_case(c)) || ops.iter().any(|op|
+          matches!(op,RevertOp::RestoreValue{path,name,..} if path.eq_ignore_ascii_case(crate::mutation::BLOCKED_EXTENSIONS_PATH)&&name.eq_ignore_ascii_case(c)))))
+    }
+    pub fn covers(&self, e: &MenuEntry) -> bool {
+        self.affected(
+            std::slice::from_ref(&e.id),
+            class(e).as_deref().or(e.reference_class.as_deref()),
+            &[],
+        )
+    }
+    pub(crate) fn verified<R: RegistryStore>(&self, reg: &R, e: &MenuEntry) -> Result<bool> {
+        Ok(self.matches(e) && self.backing == backing(reg, e)?)
+    }
     fn related_to(&self, e: &MenuEntry) -> bool {
         self.path.eq_ignore_ascii_case(&e.registry_path)
             || (self.kind == e.kind && self.raw.eq_ignore_ascii_case(&e.raw_name))
@@ -218,9 +255,13 @@ pub struct Event {
 pub struct GuardBook {
     pub rules: Vec<Rule>,
     pub events: Vec<Event>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub watching: std::collections::BTreeMap<String, BTreeSet<String>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) undo: Vec<crate::mutation::batch::Undo>,
 }
 impl GuardBook {
-    fn log(&mut self, time: u64, id: String, state: &str, snapshot: Option<String>) {
+    pub(crate) fn log(&mut self, time: u64, id: String, state: &str, snapshot: Option<String>) {
         self.events.insert(
             0,
             Event {
@@ -230,11 +271,17 @@ impl GuardBook {
                 snapshot,
             },
         );
-        self.events.truncate(100);
+        self.events.truncate(1000);
     }
 }
 pub fn remove<S: SnapshotStore>(s: &mut S, id: &str) -> Result<bool> {
+    s.check_pending(None)?;
     let mut b = s.guard_book()?;
+    if b.rules.iter().any(|r| r.id == id && r.until.is_some()) {
+        return Err(invalid(
+            "请明确选择收回放行或保持启用 / Choose whether to restore or keep enabled",
+        ));
+    }
     let n = b.rules.len();
     b.rules.retain(|r| r.id != id);
     if n == b.rules.len() {
@@ -244,6 +291,51 @@ pub fn remove<S: SnapshotStore>(s: &mut S, id: &str) -> Result<bool> {
     s.save_guards(&b)?;
     Ok(true)
 }
+/// Removing a temporary pass has two distinct outcomes. Never infer one from a missing argument.
+pub fn remove_pass<R: RegistryStore, S: SnapshotStore>(
+    reg: &mut R,
+    s: &mut S,
+    report: &ScanReport,
+    id: &str,
+    restore: bool,
+) -> Result<bool> {
+    s.check_pending(None)?;
+    s.ensure_guard_writable()?;
+    let mut b = s.guard_book()?;
+    let rule = b
+        .rules
+        .iter()
+        .find(|r| r.id == id && r.until.is_some())
+        .ok_or_else(|| invalid("Pass missing"))?;
+    let entry = report
+        .entries
+        .iter()
+        .find(|e| e.id == id)
+        .ok_or_else(|| invalid("Menu missing"))?;
+    if !rule.verified(reg, entry)?
+        || crate::management::peers(report, entry)
+            .iter()
+            .any(|p| !p.can_toggle() && p.reference_class.is_none())
+    {
+        return Err(invalid("请核对共享菜单 / Check shared menu"));
+    }
+    let mut snap = None;
+    if restore && entry.status.is_enabled() {
+        snap = Some(
+            MutationEngine::new(reg, s)
+                .with_origin("guard")
+                .reblock(entry, rule.marks.as_ref())?
+                .snapshot_id,
+        );
+    } else if !restore && !entry.status.is_enabled() {
+        return Err(invalid("菜单已变化 / Menu changed"));
+    }
+    let changed = snap.is_some();
+    b.rules.retain(|r| r.id != id);
+    b.log(now(), id.into(), "removed", snap);
+    s.save_guards(&b)?;
+    Ok(changed)
+}
 pub(crate) fn disarm<S: SnapshotStore>(
     s: &mut S,
     ids: &[String],
@@ -252,11 +344,7 @@ pub(crate) fn disarm<S: SnapshotStore>(
 ) -> Result<()> {
     let mut b = s.guard_book()?;
     let old = b.rules.len();
-    b.rules.retain(|r|{
-        !ids.contains(&r.id) && !r.class.as_deref().is_some_and(|c|cls==Some(c)||ops.iter().any(|op|{
-            matches!(op,RevertOp::RestoreValue{path,name,..} if path.eq_ignore_ascii_case(crate::mutation::BLOCKED_EXTENSIONS_PATH)&&name.eq_ignore_ascii_case(c))
-        }))
-    });
+    b.rules.retain(|r| !r.affected(ids, cls, ops));
     if old != b.rules.len() {
         b.log(
             now(),
@@ -277,27 +365,43 @@ pub fn set<R: RegistryStore, S: SnapshotStore>(
     id: &str,
     policy: Policy,
 ) -> Result<()> {
+    s.check_pending(None)?;
+    let mut b = s.guard_book()?;
+    set_in_book(reg, &mut b, report, id, policy)?;
+    s.save_guards(&b)
+}
+pub(crate) fn set_in_book<R: RegistryStore>(
+    reg: &R,
+    b: &mut GuardBook,
+    report: &ScanReport,
+    id: &str,
+    policy: Policy,
+) -> Result<()> {
     let e = report
         .entries
         .iter()
         .find(|e| e.id == id)
         .ok_or_else(|| invalid("找不到项目 / Entry missing"))?;
-    if e.status.is_enabled() || !allowed(e) {
+    if e.status.is_enabled()
+        || !allowed(e)
+        || crate::management::peers(report, e)
+            .iter()
+            .any(|p| p.protection == ProtectionLevel::SystemCritical)
+    {
         return Err(invalid(
             "请先禁用有效的非关键菜单 / Disable a supported menu first",
         ));
     }
-    let mut b = s.guard_book()?;
     let origin = backing(reg, e)?;
+    let marks = crate::mutation::batch::Marks::read(reg, e)?;
     if let Some(old) = b.rules.iter_mut().find(|r| r.id == id) {
-        if !old.matches(e) || old.backing != origin {
+        if !old.matches(e) || old.backing != origin || old.until.is_some() {
             return Err(invalid("身份已变，请移除旧规则 / Remove stale rule first"));
         }
         old.policy = policy;
+        old.marks = marks;
     } else {
-        if b.rules.len() >= 256
-            || class(e).is_some_and(|c| b.rules.iter().any(|r| r.class.as_ref() == Some(&c)))
-        {
+        if b.rules.len() >= 256 || b.rules.iter().any(|r| r.covers(e)) {
             return Err(invalid(
                 "规则已满或该扩展已受保护 / Limit or shared extension already covered",
             ));
@@ -309,6 +413,7 @@ pub fn set<R: RegistryStore, S: SnapshotStore>(
             count: 0,
             state: "protected".into(),
             last_attempt: None,
+            until: None,
             backing: origin,
             class: e.clsid.clone(),
             kind: e.kind,
@@ -319,6 +424,7 @@ pub fn set<R: RegistryStore, S: SnapshotStore>(
             command: e.command.clone(),
             related: vec![],
             known: BTreeSet::new(),
+            marks,
         };
         rule.known = report
             .entries
@@ -329,7 +435,7 @@ pub fn set<R: RegistryStore, S: SnapshotStore>(
         b.rules.push(rule);
     }
     b.log(now(), id.into(), "armed", None);
-    s.save_guards(&b)
+    Ok(())
 }
 
 #[derive(Default, Debug, Serialize)]
@@ -348,12 +454,56 @@ pub fn check<R: RegistryStore, S: SnapshotStore>(
     report: &ScanReport,
     time: u64,
 ) -> Result<Check> {
+    run(reg, s, report, time, Run::Normal)
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Run {
+    Normal,
+    Startup,
+    Closing,
+}
+pub fn run<R: RegistryStore, S: SnapshotStore>(
+    reg: &mut R,
+    s: &mut S,
+    report: &ScanReport,
+    time: u64,
+    run: Run,
+) -> Result<Check> {
     let mut book = s.guard_book()?;
+    s.check_pending(None)?;
     let before = book.clone();
     let mut out = Check::default();
+    if !book.watching.is_empty() && run != Run::Closing {
+        for group in crate::management::groups(report, &book) {
+            if let Some(known) = book.watching.get_mut(&group.app.id) {
+                let added: Vec<_> = group
+                    .entries
+                    .into_iter()
+                    .filter(|id| known.insert(id.clone()))
+                    .collect();
+                out.alerts += added.len();
+                for id in added {
+                    book.log(time, id, "new_app_menu", None)
+                }
+            }
+        }
+    }
     let mut acted = BTreeSet::new();
     for i in 0..book.rules.len() {
-        let rule = book.rules[i].clone();
+        let mut rule = book.rules[i].clone();
+        if run == Run::Closing && rule.until != Some(0) {
+            continue;
+        }
+        let expired = rule.until.is_some_and(|end| {
+            if end == 0 {
+                run != Run::Normal
+            } else {
+                time >= end
+            }
+        });
+        if expired {
+            book.rules[i].until = None;
+        }
         let mut related: Vec<_> = report
             .entries
             .iter()
@@ -384,16 +534,42 @@ pub fn check<R: RegistryStore, S: SnapshotStore>(
             {
                 "review"
             }
-            Some(e) if !e.status.is_enabled() => "protected",
+            Some(_) if rule.until.is_some() && !expired => "allowed",
+            Some(e) if !e.status.is_enabled() => {
+                if rule.marks.is_none() {
+                    match crate::mutation::batch::Marks::read(reg, e) {
+                        Ok(m) => book.rules[i].marks = m,
+                        Err(err) => out.failures.push(err.to_string()),
+                    }
+                }
+                "protected"
+            }
             Some(_) if rule.policy == Policy::Notify => "returned",
             Some(_)
-                if rule
-                    .last_attempt
-                    .is_some_and(|t| time.saturating_sub(t) < COOLDOWN_SECONDS) =>
+                if !expired
+                    && rule
+                        .last_attempt
+                        .is_some_and(|t| time.saturating_sub(t) < COOLDOWN_SECONDS) =>
             {
                 "cooldown"
             }
             Some(e) => {
+                if rule.marks.is_none() {
+                    rule.marks = crate::mutation::batch::Marks::recover(reg, s, e)?;
+                    book.rules[i].marks.clone_from(&rule.marks);
+                }
+                if rule.marks.is_none()
+                    || crate::management::peers(report, e)
+                        .iter()
+                        .any(|p| !p.can_toggle() && p.reference_class.is_none())
+                {
+                    book.rules[i].state = "review".into();
+                    if rule.state != "review" {
+                        out.alerts += 1;
+                        book.log(time, rule.id, "review", None);
+                    }
+                    continue;
+                }
                 let key = class(e).unwrap_or_else(|| e.id.clone());
                 if !acted.insert(key) {
                     continue;
@@ -402,9 +578,14 @@ pub fn check<R: RegistryStore, S: SnapshotStore>(
                 // Persist the brake before even attempting a snapshot. A crashing or
                 // unwritable guard store cannot generate a retry storm on restart.
                 s.save_guards(&book)?;
-                match MutationEngine::new(reg, s).disable_entry(e) {
+                match MutationEngine::new(reg, s)
+                    .with_origin("guard")
+                    .reblock(e, rule.marks.as_ref())
+                {
                     Ok(done) => {
-                        book.rules[i].count = rule.count.saturating_add(1);
+                        if !expired {
+                            book.rules[i].count = rule.count.saturating_add(1);
+                        }
                         out.disabled += 1;
                         out.snapshots.push(done.snapshot_id.clone());
                         snapshot = Some(done.snapshot_id);
@@ -412,6 +593,9 @@ pub fn check<R: RegistryStore, S: SnapshotStore>(
                     }
                     Err(err) => {
                         out.failures.push(err.to_string());
+                        if expired && run == Run::Closing {
+                            book.rules[i].until = Some(0);
+                        }
                         "failed"
                     }
                 }
@@ -425,7 +609,9 @@ pub fn check<R: RegistryStore, S: SnapshotStore>(
             book.log(
                 time,
                 rule.id,
-                if snapshot.is_some() {
+                if expired && snapshot.is_some() {
+                    "expired"
+                } else if snapshot.is_some() {
                     "reblocked"
                 } else {
                     state
@@ -439,4 +625,125 @@ pub fn check<R: RegistryStore, S: SnapshotStore>(
         out.updated = true;
     }
     Ok(out)
+}
+
+pub fn watch_app<S: SnapshotStore>(
+    s: &mut S,
+    report: &ScanReport,
+    id: &str,
+    on: bool,
+) -> Result<()> {
+    s.check_pending(None)?;
+    let mut b = s.guard_book()?;
+    if on {
+        if matches!(id, "unknown" | "windows" | "sendto") || b.watching.len() >= 128 {
+            return Err(invalid("请选择可识别的软件 / Choose a known app"));
+        }
+        let group = crate::management::groups(report, &b)
+            .into_iter()
+            .find(|g| g.app.id == id)
+            .ok_or_else(|| invalid("App missing"))?;
+        b.watching
+            .insert(id.into(), group.entries.into_iter().collect());
+    } else {
+        b.watching.remove(id);
+    }
+    b.log(
+        now(),
+        id.into(),
+        if on { "watch_app" } else { "unwatch_app" },
+        None,
+    );
+    s.save_guards(&b)
+}
+
+/// Persist the deadline first. A crash after enable must not silently remove protection.
+pub fn allow<R: RegistryStore, S: SnapshotStore>(
+    reg: &mut R,
+    s: &mut S,
+    report: &ScanReport,
+    id: &str,
+    minutes: u64,
+    time: u64,
+) -> Result<String> {
+    if !matches!(minutes, 0 | 5 | 30 | 60) {
+        return Err(invalid("Invalid duration"));
+    }
+    s.check_pending(None)?;
+    let old = s.guard_book()?;
+    let mut b = old.clone();
+    let bad = || invalid("请检查自动保护规则与共享开关 / Verify auto rule and shared switch");
+    let rule = b.rules.iter_mut().find(|r| r.id == id).ok_or_else(bad)?;
+    let entry = report.entries.iter().find(|e| e.id == id).ok_or_else(bad)?;
+    if rule.policy != Policy::Auto
+        || rule.until.is_some()
+        || !rule.verified(reg, entry)?
+        || entry.clsid.as_deref() == Some(crate::scanner::LIBRARY_CLSID)
+        || crate::mutation::machine_block(reg, entry)?
+        || crate::management::peers(report, entry)
+            .iter()
+            .any(|e| (!e.can_toggle() && e.reference_class.is_none()) || e.status.is_enabled())
+    {
+        return Err(bad());
+    }
+    rule.marks = Some(crate::mutation::batch::Marks::read(reg, entry)?.ok_or_else(bad)?);
+    rule.until = Some(if minutes == 0 {
+        0
+    } else {
+        time.saturating_add(minutes * 60)
+    });
+    rule.state = "allowed".into();
+    b.log(time, id.into(), "allowed", None);
+    s.save_guards(&b)?;
+    match MutationEngine::new(reg, s)
+        .with_origin("pass")
+        .enable_without_guard(entry)
+    {
+        Ok(out) => {
+            b.events[0].snapshot = Some(out.snapshot_id.clone());
+            s.save_guards(&b)?;
+            Ok(out.snapshot_id)
+        }
+        Err(e) => {
+            s.save_guards(&old)?;
+            Err(e)
+        }
+    }
+}
+impl GuardBook {
+    pub fn delay(&self, time: u64) -> Option<u64> {
+        self.rules
+            .iter()
+            .filter_map(|r| {
+                if let Some(until) = r.until {
+                    return (until != 0).then_some(until.saturating_sub(time));
+                }
+                if r.policy == Policy::Auto && matches!(r.state.as_str(), "cooldown" | "failed") {
+                    return r
+                        .last_attempt
+                        .map(|last| COOLDOWN_SECONDS.saturating_sub(time.saturating_sub(last)));
+                }
+                None
+            })
+            .min()
+    }
+    pub fn stats(&self, time: u64, days: u64) -> serde_json::Value {
+        let start = time.saturating_sub(days.saturating_mul(86400));
+        let mut counts = std::collections::BTreeMap::new();
+        let mut top = std::collections::BTreeMap::new();
+        for ev in self
+            .events
+            .iter()
+            .filter(|e| e.time >= start && e.time <= time)
+        {
+            *counts.entry(ev.state.clone()).or_insert(0u32) += 1;
+            if ev.state == "reblocked" {
+                *top.entry(ev.id.clone()).or_insert(0u32) += 1;
+            }
+        }
+        let mut top: Vec<_> = top.into_iter().collect();
+        top.sort_by_key(|(_, count)| std::cmp::Reverse(*count));
+        top.truncate(10);
+        serde_json::json!({"days":days,"counts":counts,"top":top,"stored":self.events.len(),"limited":self.events.len()>=1000})
+    }
 }

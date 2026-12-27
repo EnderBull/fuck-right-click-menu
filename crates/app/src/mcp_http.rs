@@ -1,4 +1,7 @@
-use frcm_core::{handle_mcp_request_with_scripts_dir, MCP_SERVER_NAME};
+use frcm_core::{
+    mcp::{Access, HttpSession},
+    MCP_SERVER_NAME,
+};
 use frcm_win_backend::{
     notify_shell_assoc_changed, WinRegistryStore, WinSendToStore, WinSystemEnv,
 };
@@ -9,6 +12,42 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+pub(super) fn credential(
+    old: frcm_core::mcp::Access,
+    new: frcm_core::mcp::Access,
+    current: &str,
+    generate: impl FnOnce() -> String,
+) -> Option<String> {
+    if new <= old {
+        return Some(current.into());
+    }
+    let next = generate();
+    (next.len() == 64 && next.bytes().all(|b| b.is_ascii_hexdigit()) && next != current)
+        .then_some(next)
+}
+
+#[test]
+fn raising_access_invalidates_old_credentials_or_stays_closed() {
+    use frcm_core::mcp::Access::*;
+    let old = "a".repeat(64);
+    for (a, b) in [
+        (ReadOnly, Standard),
+        (Standard, Advanced),
+        (ReadOnly, Advanced),
+    ] {
+        assert_eq!(credential(a, b, &old, || old.clone()), None);
+        assert_eq!(credential(a, b, &old, String::new), None);
+        assert_eq!(
+            credential(a, b, &old, || "b".repeat(64)),
+            Some("b".repeat(64))
+        );
+    }
+    assert_eq!(
+        credential(Advanced, ReadOnly, &old, String::new),
+        Some(old.clone())
+    );
+}
 
 const MAX_CONCURRENT_CONNS: usize = 8;
 const CONNECTION_DEADLINE: Duration = Duration::from_secs(5);
@@ -36,14 +75,29 @@ pub struct McpMutationNotice {
 pub struct McpHttpServer {
     listener_thread: Option<std::thread::JoinHandle<()>>,
     port: u16,
-    token: Arc<Mutex<String>>,
+    token: Arc<Mutex<Authorization>>,
     running: Arc<AtomicBool>,
+}
+struct Authorization {
+    secret: String,
+    access: Access,
+    session: Arc<HttpSession>,
+}
+impl Authorization {
+    fn new(secret: String, access: Access) -> Self {
+        Self {
+            secret,
+            access,
+            session: Arc::new(HttpSession::new(access)),
+        }
+    }
 }
 
 impl McpHttpServer {
     pub fn start<F>(
         port: u16,
         auth_token: String,
+        access: Access,
         backups_dir: PathBuf,
         scripts_dir: PathBuf,
         mutation_lock: Arc<Mutex<()>>,
@@ -69,7 +123,7 @@ impl McpHttpServer {
         let running_bg = Arc::clone(&running);
         let notify_cb = Arc::new(on_mutated);
         let active_conns = Arc::new(AtomicUsize::new(0));
-        let token = Arc::new(Mutex::new(auth_token));
+        let token = Arc::new(Mutex::new(Authorization::new(auth_token, access)));
         let token_arc = token.clone();
 
         let listener_thread = std::thread::spawn(move || {
@@ -136,7 +190,10 @@ impl McpHttpServer {
     }
 
     pub fn rotate(&self, t: String) {
-        *self.token.lock().unwrap() = t;
+        let mut auth = self.token.lock().unwrap();
+        if t != auth.secret {
+            *auth = Authorization::new(t, auth.access)
+        }
     }
     /// Signals the listener loop to exit immediately without blocking the UI thread.
     pub fn retire(&mut self) -> Option<std::thread::JoinHandle<()>> {
@@ -167,7 +224,7 @@ struct ParsedRequest {
 fn handle_connection<F>(
     mut stream: TcpStream,
     port: u16,
-    auth: &(Arc<Mutex<String>>, Arc<AtomicBool>),
+    auth: &(Arc<Mutex<Authorization>>, Arc<AtomicBool>),
     backups_dir: &Path,
     scripts_dir: &Path,
     mutation_lock: &Arc<Mutex<()>>,
@@ -238,10 +295,12 @@ fn handle_connection<F>(
 
     // 3. Bearer token authentication (constant-time comparison)
     let authorized = || {
-        auth.1.load(Ordering::Acquire)
-            && is_valid_bearer_auth(req.authorization.as_deref(), &auth.0.lock().unwrap())
+        let state = auth.0.lock().ok()?;
+        (auth.1.load(Ordering::Acquire)
+            && is_valid_bearer_auth(req.authorization.as_deref(), &state.secret))
+        .then(|| Arc::clone(&state.session))
     };
-    if !authorized() {
+    if authorized().is_none() {
         write_http_response(
             deadline,
             &mut stream,
@@ -325,9 +384,12 @@ fn handle_connection<F>(
         }
     };
 
-    let out = {
+    let Some(session) = authorized() else { return };
+    let out = if let Some(result) = session.query(&payload) {
+        result
+    } else {
         let _guard = loop {
-            if Instant::now() >= deadline || !authorized() {
+            if Instant::now() >= deadline || authorized().is_none() {
                 return;
             }
             match mutation_lock.try_lock() {
@@ -338,14 +400,14 @@ fn handle_connection<F>(
                 Err(_) => return,
             }
         };
-        if !authorized() || Instant::now() >= deadline {
+        if !authorized().is_some_and(|s| Arc::ptr_eq(&s, &session)) || Instant::now() >= deadline {
             return;
         }
         let mut reg = WinRegistryStore::new();
         let env = WinSystemEnv::new();
         let mut snaps = frcm_win_backend::login::store(backups_dir.to_path_buf());
         let mut sendto = WinSendToStore::new();
-        handle_mcp_request_with_scripts_dir(
+        session.handle(
             &payload,
             &mut reg,
             &env,

@@ -4,6 +4,7 @@ pub mod login;
 pub mod menu_check;
 pub mod resident;
 pub mod sendto_win;
+pub mod source;
 pub mod work_area;
 
 pub use com_probe::{
@@ -143,6 +144,9 @@ impl RegistryView for WinRegistryStore {
 }
 
 impl RegistryStore for WinRegistryStore {
+    fn live_report(&self) -> frcm_core::ScanReport {
+        frcm_core::ContextMenuScanner::new(self, &WinSystemEnv::new()).scan_all()
+    }
     fn checked_exists(&self, h: RegistryHive, p: &str) -> Result<bool, MutationError> {
         match Self::root_key(h).open_subkey_with_flags(p, KEY_READ) {
             Ok(_) => Ok(true),
@@ -1086,6 +1090,9 @@ mod tests {
             reg_backup_file: None,
             expected: None,
             rolled_back: false,
+            origin: None,
+            identity: None,
+            batch: None,
         };
         snap_store.save(&mut rec).expect("save snapshot files");
         assert!(backup_dir.join(format!("test-{ts}.reg")).exists());
@@ -1138,6 +1145,7 @@ pub fn writer_lease() -> std::io::Result<std::fs::File> {
 #[test]
 fn raw_registry_values_preserve_type_and_bytes() {
     for (vtype, bytes) in [
+        (RegType::REG_SZ, vec![]),
         (RegType::REG_SZ, vec![0xff]),
         (RegType::REG_EXPAND_SZ, vec![65, 0, 0, 0, 0, 0]),
         (RegType::REG_MULTI_SZ, vec![65, 0, 0, 0, 66, 0, 0, 0, 0, 0]),
