@@ -64,6 +64,21 @@ pub struct SnapshotRecord {
     pub rolled_back: bool,
 }
 
+pub fn timestamp(seconds: u64, tz_offset_secs: i64) -> String {
+    if seconds == 0 {
+        return "-".into();
+    }
+    let adjusted = (seconds as i64).saturating_add(tz_offset_secs);
+    let (year, month, day) = civil_from_days(adjusted.div_euclid(86400));
+    let sod = adjusted.rem_euclid(86400);
+    format!(
+        "{year:04}-{month:02}-{day:02} {:02}:{:02}:{:02}",
+        sod / 3600,
+        sod / 60 % 60,
+        sod % 60
+    )
+}
+
 impl SnapshotRecord {
     /// Returns human-readable `(before, after)` state descriptions, automatically
     /// synthesizing them from `operations` for older snapshot files created before diff fields existed.
@@ -207,18 +222,7 @@ impl SnapshotRecord {
     /// Formats `created_unix_secs` as readable `YYYY-MM-DD HH:MM:SS` (UTC+8 friendly fallback
     /// or UTC when offset unavailable).
     pub fn format_timestamp(&self, tz_offset_secs: i64) -> String {
-        if self.created_unix_secs == 0 {
-            return "-".to_string();
-        }
-        let adjusted = (self.created_unix_secs as i64).saturating_add(tz_offset_secs);
-        let secs_per_day = 86_400i64;
-        let days = adjusted.div_euclid(secs_per_day);
-        let sod = adjusted.rem_euclid(secs_per_day);
-        let hour = sod / 3600;
-        let min = (sod % 3600) / 60;
-        let sec = sod % 60;
-        let (year, month, day) = civil_from_days(days);
-        format!("{year:04}-{month:02}-{day:02} {hour:02}:{min:02}:{sec:02}")
+        timestamp(self.created_unix_secs, tz_offset_secs)
     }
 
     pub fn touched_paths_summary(&self) -> String {
@@ -326,7 +330,16 @@ pub fn new_snapshot_id() -> (String, u64) {
     )
 }
 
+use crate::guard::GuardBook;
 pub trait SnapshotStore {
+    fn guard_book(&self) -> Result<GuardBook, MutationError> {
+        Ok(GuardBook::default())
+    }
+    fn save_guards(&mut self, _: &GuardBook) -> Result<(), MutationError> {
+        Err(MutationError::SnapshotFailed(
+            "Guard store unavailable".into(),
+        ))
+    }
     fn save(&mut self, record: &mut SnapshotRecord) -> Result<(), MutationError>;
     fn list(&self) -> Result<Vec<SnapshotRecord>, MutationError>;
     fn load(&self, id: &str) -> Result<SnapshotRecord, MutationError>;
@@ -342,11 +355,28 @@ pub trait SnapshotStore {
 #[derive(Debug, Clone)]
 pub struct FileSnapshotStore {
     backups_dir: PathBuf,
+    guard_dir: Result<Option<PathBuf>, String>,
 }
 
 impl FileSnapshotStore {
     pub fn new(backups_dir: PathBuf) -> Self {
-        Self { backups_dir }
+        Self {
+            backups_dir,
+            guard_dir: Ok(None),
+        }
+    }
+
+    /// A sign-in guard must not trust the portable copy of a rule book.
+    pub fn with_guard_dir(mut self, dir: Result<Option<PathBuf>, String>) -> Self {
+        self.guard_dir = dir;
+        self
+    }
+    fn book_path(&self) -> Result<PathBuf, MutationError> {
+        match &self.guard_dir {
+            Ok(None) => self.safe_snapshot_path("guard-v1", "dat"),
+            Ok(Some(dir)) => Self::new(dir.clone()).safe_snapshot_path("guard-v1", "dat"),
+            Err(reason) => Err(MutationError::SnapshotFailed(reason.clone())),
+        }
     }
 
     pub fn backups_dir(&self) -> &Path {
@@ -508,6 +538,35 @@ fn decode_record(content: &str) -> Result<SnapshotRecord, MutationError> {
 }
 
 impl SnapshotStore for FileSnapshotStore {
+    fn guard_book(&self) -> Result<GuardBook, MutationError> {
+        let path = self.book_path()?;
+        let fail = |e: std::io::Error| MutationError::SnapshotFailed(e.to_string());
+        if !path.try_exists().map_err(fail)? {
+            return Ok(GuardBook::default());
+        }
+        if path.metadata().map_err(fail)?.len() > 4 * 1024 * 1024 {
+            return Err(MutationError::SnapshotFailed("Guard file too large".into()));
+        }
+        let raw = std::fs::read(&path).map_err(fail)?;
+        #[cfg(windows)]
+        let raw = protect_bytes(&mut raw.to_vec(), false)?;
+        serde_json::from_slice(&raw)
+            .map_err(|e| MutationError::SnapshotFailed(format!("Guard: {e}")))
+    }
+
+    fn save_guards(&mut self, book: &GuardBook) -> Result<(), MutationError> {
+        let path = self.book_path()?;
+        let fail = |e: std::io::Error| MutationError::SnapshotFailed(e.to_string());
+        std::fs::create_dir_all(&self.backups_dir).map_err(fail)?;
+        let bytes =
+            serde_json::to_vec(book).map_err(|e| MutationError::SnapshotFailed(e.to_string()))?;
+        #[cfg(windows)]
+        let bytes = protect_bytes(&mut bytes.to_vec(), true)?;
+        if bytes.len() > 4 * 1024 * 1024 {
+            return Err(MutationError::SnapshotFailed("Guard file too large".into()));
+        }
+        atomic_write(&path, &bytes, true).map_err(fail)
+    }
     fn save(&mut self, record: &mut SnapshotRecord) -> Result<(), MutationError> {
         validate_snapshot_id(&record.id)?;
         reject_links(&self.backups_dir)
@@ -591,6 +650,7 @@ impl SnapshotStore for FileSnapshotStore {
 /// In-memory snapshot store for fast deterministic unit tests.
 #[derive(Debug, Default, Clone)]
 pub struct MemorySnapshotStore {
+    pub guard: GuardBook,
     pub records: Vec<SnapshotRecord>,
     pub reg_scripts: Vec<(String, String)>,
     pub fail_on_save: bool,
@@ -603,6 +663,13 @@ impl MemorySnapshotStore {
 }
 
 impl SnapshotStore for MemorySnapshotStore {
+    fn guard_book(&self) -> Result<GuardBook, MutationError> {
+        Ok(self.guard.clone())
+    }
+    fn save_guards(&mut self, book: &GuardBook) -> Result<(), MutationError> {
+        self.guard = book.clone();
+        Ok(())
+    }
     fn save(&mut self, record: &mut SnapshotRecord) -> Result<(), MutationError> {
         if self.fail_on_save {
             return Err(MutationError::SnapshotFailed(

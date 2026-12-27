@@ -170,6 +170,9 @@ pub fn filter_entries<'a>(
                 || e.source_app.to_ascii_lowercase().contains(&q)
                 || (source != e.source_app && source.to_ascii_lowercase().contains(&q))
                 || e.registry_path.to_ascii_lowercase().contains(&q)
+                || e.item_type_filter
+                    .as_deref()
+                    .is_some_and(|f| f.to_ascii_lowercase().contains(&q))
                 || e.raw_name.to_ascii_lowercase().contains(&q)
                 || e.clsid
                     .as_deref()
@@ -178,7 +181,12 @@ pub fn filter_entries<'a>(
         .collect();
 
     match sort_mode {
-        SortMode::Default => {}
+        // Per-extension system verbs (e.g. Print) are numerous on a standard
+        // installation. Preserve scan order within each group.
+        SortMode::Default => list.sort_by_key(|e| {
+            e.protection == ProtectionLevel::SystemCritical
+                && e.id.starts_with("classic_shell:file:assoc:")
+        }),
         SortMode::NameAsc => {
             list.sort_by(|a, b| {
                 let na = effective_display_name(a, probed_titles, zh).to_ascii_lowercase();
@@ -321,11 +329,18 @@ pub fn kind_label(kind: MenuKind, is_dead: bool, zh: bool) -> &'static str {
     }
 }
 
-pub fn status_label(status: ItemStatus, protection: ProtectionLevel, zh: bool) -> &'static str {
-    if protection == ProtectionLevel::SystemCritical {
+pub fn status_label(entry: &MenuEntry, zh: bool) -> &'static str {
+    if entry.protection == ProtectionLevel::SystemCritical {
         return if zh { "系统锁定" } else { "Protected" };
     }
-    match (status, zh) {
+    if entry.shared_block_read_only() {
+        return if zh {
+            "共享屏蔽"
+        } else {
+            "Blocked (shared)"
+        };
+    }
+    match (entry.status, zh) {
         (ItemStatus::Enabled, true) => "已启用",
         (ItemStatus::Enabled, false) => "Enabled",
         (ItemStatus::DisabledByLegacyFlag, true) => "已无损禁用",
@@ -419,6 +434,44 @@ mod tests {
             target_exists: Some(!dead),
             is_dead_entry: dead,
         }
+    }
+
+    #[test]
+    fn association_filters_are_searchable_and_locked_verbs_do_not_crowd_the_grid() {
+        let mut locked = mock_entry("Print", MenuScope::AllFiles, false);
+        locked.id = "classic_shell:file:assoc:image:print".into();
+        locked.protection = ProtectionLevel::SystemCritical;
+        let mut entry = mock_entry("Photo", MenuScope::AllFiles, false);
+        entry.item_type_filter = Some(r"*, SystemFileAssociations\.png".into());
+        let entries = [locked, entry];
+        for query in ["", ".PNG"] {
+            let rows = filter_entries(
+                &entries,
+                &BTreeMap::new(),
+                NavCategory::All,
+                QuickFilter::All,
+                query,
+                SortMode::Default,
+                true,
+            );
+            assert_eq!(rows[0].raw_name, "Photo");
+            assert_eq!(rows.len(), if query.is_empty() { 2 } else { 1 });
+        }
+    }
+
+    #[test]
+    fn shared_block_is_disabled_and_read_only_in_both_languages() {
+        let mut item = mock_entry("DriveMenu", MenuScope::Directory, false);
+        item.kind = MenuKind::ClassicCom;
+        item.status = ItemStatus::DisabledByBlockedClsid;
+        assert!(QuickFilter::Disabled.matches(&item));
+        assert!(!item.can_toggle());
+        assert_eq!(status_label(&item, true), "共享屏蔽");
+        assert_eq!(status_label(&item, false), "Blocked (shared)");
+        item.clsid = Some("{00000001-0222-3333-4444-000000000001}".into());
+        assert!(item.can_toggle());
+        assert_eq!(status_label(&item, true), "已无损屏蔽");
+        assert_eq!(status_label(&item, false), "Blocked (CLSID)");
     }
 
     #[test]

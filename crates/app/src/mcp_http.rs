@@ -1,4 +1,4 @@
-use frcm_core::{handle_mcp_request_with_scripts_dir, FileSnapshotStore, MCP_SERVER_NAME};
+use frcm_core::{handle_mcp_request_with_scripts_dir, MCP_SERVER_NAME};
 use frcm_win_backend::{
     notify_shell_assoc_changed, WinRegistryStore, WinSendToStore, WinSystemEnv,
 };
@@ -343,7 +343,7 @@ fn handle_connection<F>(
         }
         let mut reg = WinRegistryStore::new();
         let env = WinSystemEnv::new();
-        let mut snaps = FileSnapshotStore::new(backups_dir.to_path_buf());
+        let mut snaps = frcm_win_backend::login::store(backups_dir.to_path_buf());
         let mut sendto = WinSendToStore::new();
         handle_mcp_request_with_scripts_dir(
             &payload,

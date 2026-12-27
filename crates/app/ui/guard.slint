@@ -1,0 +1,111 @@
+import { Theme } from "theme.slint";
+import { I18n } from "i18n.slint";
+import { ToggleSwitch, ActionButton } from "components.slint";
+
+export struct GuardRow {
+    id: string, title: string, detail: string, attention: bool, automatic: bool,
+}
+
+component Heading inherits Text {
+    font-size: 14px;
+    font-weight: 650;
+    color: Theme.text-primary;
+    vertical-alignment: center;
+}
+component Note inherits Text {
+    color: Theme.text-secondary;
+    font-size: 12px;
+    wrap: word-wrap;
+}
+component Card inherits Rectangle {
+    border-radius: 10px;
+    background: Theme.bg-card;
+    border-width: 1px;
+    border-color: Theme.border;
+    VerticalLayout { padding: 15px; spacing: 10px; @children }
+}
+export component GuardPanel inherits VerticalLayout {
+    in property <bool> tray;
+    in property <bool> login;
+    in property <bool> busy;
+    in property <string> status;
+    in property <[GuardRow]> rules;
+    in property <[string]> events;
+    in property <[string]> observations;
+    in property <bool> cache-view;
+    private property <string> armed;
+    callback request(string,string);
+    spacing: 14px;
+    Card {
+        HorizontalLayout {
+            spacing: 8px;
+            Heading { text: I18n.zh ? "菜单防复活" : "Menu guard"; horizontal-stretch: 1; }
+            ActionButton { label: I18n.zh ? "立即检查" : "Check now"; primary: true; disabled: root.busy; clicked => { root.request("check",""); } }
+        }
+        Note { text: I18n.zh ? "启动时检查已保护项目。在菜单详情里选择自动禁用或仅提醒。身份不明的新项目只提醒。" : "Protected entries are checked at startup. Choose automatic blocking or alerts in menu details. Uncertain matches only trigger alerts."; }
+        Rectangle { height: 1px; background: Theme.border-subtle; }
+        HorizontalLayout {
+            spacing: 14px;
+            VerticalLayout {
+                horizontal-stretch: 1; spacing: 3px;
+                Heading { text: I18n.zh ? "托盘守护" : "Tray guard"; font-size: 13px; }
+                Note { text: I18n.zh ? "关闭窗口后继续监听。单击托盘图标打开主窗口，右键可设置或退出。" : "Monitoring continues after closing. Click the tray icon to open the window. Right-click for settings or exit."; }
+            }
+            ToggleSwitch { checked: root.tray; disabled: root.busy || root.login; toggled => { root.request("tray",""); } }
+        }
+        HorizontalLayout {
+            spacing: 14px;
+            VerticalLayout {
+                horizontal-stretch: 1; spacing: 3px;
+                Heading { text: I18n.zh ? "登录后启动" : "Start at sign-in"; font-size: 13px; }
+                Note { text: I18n.zh ? "通过当前账户的计划任务启动管理员守护，登录时无需再次确认 UAC。开启后会在 Program Files 保存受保护副本。移动或升级前请先关闭。" : "A scheduled task starts an administrator copy from Program Files at sign-in without another UAC prompt. Turn it off before moving or updating."; }
+            }
+            ToggleSwitch { checked: root.login; disabled: root.busy || (!root.tray && !root.login); toggled => { root.request("login",""); } }
+        }
+        Note { text: root.busy ? (I18n.zh ? "正在处理…" : "Working…") : root.status; color: Theme.accent; }
+    }
+    Card {
+        Heading { text: (I18n.zh ? "保护规则   " : "Protected menus   ") + root.rules.length; }
+        if root.rules.length == 0 : Note { text: I18n.zh ? "尚未设置规则。普通禁用不会自动加入守护。" : "No rules yet. Ordinary toggles do not add rules."; }
+        for rule in root.rules : VerticalLayout {
+            spacing: 6px;
+            Rectangle { height: 1px; background: Theme.border-subtle; }
+            HorizontalLayout {
+                spacing: 8px;
+                Text { text: rule.title; font-size: 13px; color: rule.attention ? Theme.danger : Theme.text-primary; vertical-alignment: center; overflow: elide; horizontal-stretch: 1; }
+                ActionButton { label: rule.automatic ? (I18n.zh ? "改为提醒" : "Notify only") : (I18n.zh ? "改为自动" : "Auto-block"); disabled: root.busy; clicked => { root.request(rule.automatic ? "notify" : "auto",rule.id); } }
+                ActionButton { label: I18n.zh ? "解除" : "Remove"; disabled: root.busy; clicked => { root.request("remove",rule.id); } }
+            }
+            Note { text: rule.detail; wrap: char-wrap; }
+        }
+    }
+    Card {
+        Heading { text: I18n.zh ? "菜单生效检查" : "Check menu visibility"; }
+        Note { text: I18n.zh ? "点击桌面采样后，3 秒内在桌面文件上按 Shift + 右键并保持菜单打开。结果只代表这次经典菜单。Arke 记录只是上次布局，首次打开可能暂时置灰。" : "Start capture, then Shift + right-click a desktop file within 3 seconds and leave the menu open. The sample covers that classic popup only. Arke remembers old rows and can temporarily grey them out."; }
+        HorizontalLayout {
+            spacing: 8px;
+            ActionButton { label: I18n.zh ? "桌面采样 · 3 秒" : "Desktop · 3 s"; disabled: root.busy; clicked => { root.armed = ""; root.request("explorer",""); } }
+            ActionButton { label: I18n.zh ? "Arke 文件夹" : "Arke folders"; disabled: root.busy; clicked => { root.armed = ""; root.request("arke_folder",""); } }
+            ActionButton { label: I18n.zh ? "Arke 全部" : "Arke cache"; disabled: root.busy; clicked => { root.armed = ""; root.request("arke_all",""); } }
+        }
+        if root.cache-view : Note { text: I18n.zh ? "退出 Arke 后可忘记同名缓存行。先自动备份，保留设置。仍可用的命令会重新出现。" : "Quit Arke before forgetting matching cached rows across all types. A backup is created first. Live commands may return."; }
+        for caption in root.observations : HorizontalLayout {
+            spacing: 6px;
+            Text { text: caption; font-size: 12px; color: Theme.text-primary; vertical-alignment: center; horizontal-stretch: 1; overflow: elide; }
+            if root.cache-view : ActionButton {
+                disabled: root.busy;
+                danger: root.armed == caption;
+                label: root.armed == caption ? (I18n.zh ? "确认忘记所有同名行" : "Confirm all matching rows") : (I18n.zh ? "忘记" : "Forget");
+                clicked => {
+                    if root.armed == caption { root.armed = ""; root.request("forget",caption); }
+                    else { root.armed = caption; }
+                }
+            }
+        }
+    }
+    Card {
+        Heading { text: I18n.zh ? "最近记录" : "Recent activity"; }
+        if root.events.length == 0 : Note { text: I18n.zh ? "暂无记录" : "No events"; }
+        for event in root.events : Note { text: event; wrap: char-wrap; }
+    }
+}

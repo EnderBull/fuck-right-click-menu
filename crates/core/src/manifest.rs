@@ -254,6 +254,9 @@ mod tests {
           </Applications>
         </Package>
         "#;
-        assert_eq!(parse_appx_logo_path(xml).as_deref(), Some(r"Assets\AppList.png"));
+        assert_eq!(
+            parse_appx_logo_path(xml).as_deref(),
+            Some(r"Assets\AppList.png")
+        );
     }
 }

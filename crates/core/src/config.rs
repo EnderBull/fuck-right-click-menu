@@ -136,6 +136,10 @@ pub struct AppConfig {
     #[serde(default)]
     pub sort: SortMode,
     #[serde(default)]
+    pub guard_tray: bool,
+    #[serde(default)]
+    pub gpu_rendering: bool,
+    #[serde(default)]
     pub mcp_enabled: bool,
     #[serde(default = "default_mcp_port")]
     pub mcp_port: u16,
@@ -150,6 +154,8 @@ impl Default for AppConfig {
             density: DensityMode::default(),
             language: LanguagePreference::default(),
             sort: SortMode::default(),
+            guard_tray: false,
+            gpu_rendering: false,
             mcp_enabled: false,
             mcp_port: DEFAULT_MCP_PORT,
             mcp_auth_token: String::new(),
@@ -203,6 +209,8 @@ mod tests {
             density: DensityMode::Compact,
             language: LanguagePreference::EnUs,
             sort: SortMode::EnabledFirst,
+            guard_tray: true,
+            gpu_rendering: true,
             mcp_enabled: true,
             mcp_port: 27183,
             mcp_auth_token: "test_token_0123456789abcdef0123456789abcdef".to_string(),

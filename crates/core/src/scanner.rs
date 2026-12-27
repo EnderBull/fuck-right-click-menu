@@ -18,12 +18,42 @@ pub const WINDOWS_SYSTEM_SOURCE: &str = "Windows 系统";
 
 const CLASSIC_SCOPES: &[(MenuScope, &str)] = &[
     (MenuScope::AllFiles, "*"),
+    (MenuScope::AllFiles, "AllFilesystemObjects"),
     (MenuScope::Directory, "Directory"),
     (MenuScope::DirectoryBackground, r"Directory\Background"),
     (MenuScope::Folder, "Folder"),
     (MenuScope::Drive, "Drive"),
     (MenuScope::DesktopBackground, "DesktopBackground"),
 ];
+
+pub(crate) const LIBRARY_PATH: &str = r"Folder\shellex\ContextMenuHandlers\Library Location";
+pub(crate) const LIBRARY_CLSID: &str = "{3DAD6C5D-2167-4CAE-9914-F99E41C12CFA}";
+
+pub(crate) fn association(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "image" | "audio" | "video" | "document" | "text" | "compressed" | "system"
+    ) || (name.starts_with('.')
+        && (2..=33).contains(&name.len())
+        && name[1..]
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-'))
+}
+
+fn scope_id(scope: MenuScope, base: &str) -> String {
+    if scope == MenuScope::AllFiles && base != "*" {
+        format!("file:assoc:{}", base.to_ascii_lowercase())
+    } else {
+        scope.as_str().to_owned()
+    }
+}
+
+// Keep evidence before deduplication. Different handler names can share a
+// class, and a corroborating registration may be scanned after its alias.
+struct ClassicBlocks<'a> {
+    blocked: &'a BTreeSet<String>,
+    registrations: BTreeMap<(String, String), Vec<String>>,
+}
 
 pub struct ContextMenuScanner<'a, R: RegistryView, E: SystemEnvView> {
     reg: &'a R,
@@ -41,12 +71,32 @@ impl<'a, R: RegistryView, E: SystemEnvView> ContextMenuScanner<'a, R, E> {
 
         let mut entries = Vec::new();
         let mut seen_ids = BTreeSet::new();
+        let mut classic = ClassicBlocks {
+            blocked: &blocked_clsids,
+            registrations: BTreeMap::new(),
+        };
 
         for (scope, base) in CLASSIC_SCOPES {
             self.scan_classic_shell(*scope, base, &mut entries, &mut seen_ids);
-            self.scan_classic_shellex(*scope, base, &blocked_clsids, &mut entries, &mut seen_ids);
+            self.scan_classic_shellex(*scope, base, &mut classic, &mut entries, &mut seen_ids);
         }
 
+        let mut types = self
+            .reg
+            .subkeys(RegistryHive::Hkcr, "SystemFileAssociations");
+        types.sort_by_key(|s| s.to_ascii_lowercase());
+        for name in types.iter().filter(|s| association(s)) {
+            let base = format!(r"SystemFileAssociations\{name}");
+            self.scan_classic_shell(MenuScope::AllFiles, &base, &mut entries, &mut seen_ids);
+            self.scan_classic_shellex(
+                MenuScope::AllFiles,
+                &base,
+                &mut classic,
+                &mut entries,
+                &mut seen_ids,
+            );
+        }
+        self.mark_shared_blocks(&classic, &mut entries);
         self.scan_win11_modern(&blocked_clsids, &mut entries, &mut seen_ids);
         self.scan_shell_new(&mut entries, &mut seen_ids);
         self.scan_send_to(&mut entries, &mut seen_ids);
@@ -105,7 +155,7 @@ impl<'a, R: RegistryView, E: SystemEnvView> ContextMenuScanner<'a, R, E> {
             let item_path = format!(r"{shell_root}\{subkey}");
             let id = format!(
                 "classic_shell:{}:{}",
-                scope.as_str(),
+                scope_id(scope, base),
                 subkey.to_ascii_lowercase()
             );
             if !seen_ids.insert(id.clone()) {
@@ -226,7 +276,7 @@ impl<'a, R: RegistryView, E: SystemEnvView> ContextMenuScanner<'a, R, E> {
         &self,
         scope: MenuScope,
         base: &str,
-        blocked_clsids: &BTreeSet<String>,
+        classic: &mut ClassicBlocks<'_>,
         entries: &mut Vec<MenuEntry>,
         seen_ids: &mut BTreeSet<String>,
     ) {
@@ -241,9 +291,64 @@ impl<'a, R: RegistryView, E: SystemEnvView> ContextMenuScanner<'a, R, E> {
                 .and_then(normalize_clsid)
                 .or_else(|| normalize_clsid(&subkey));
 
+            // Recover only an exact machine registration when a user value has a stray
+            // trailing dash. Never turn arbitrary malformed strings into block targets.
+            let mut shadow = false;
+            let clsid = clsid.or_else(|| {
+                let raw = default_val.as_deref()?;
+                let key = format!(r"Software\Classes\{item_path}");
+                let actual =
+                    normalize_clsid(&self.reg.value_string(RegistryHive::Hklm, &key, "")?)?;
+                if raw.is_empty()
+                    && item_path.eq_ignore_ascii_case(LIBRARY_PATH)
+                    && actual == LIBRARY_CLSID
+                    && self
+                        .reg
+                        .value_string(RegistryHive::Hkcu, &key, "")
+                        .as_deref()
+                        == Some("")
+                {
+                    shadow = true;
+                    return Some(actual);
+                }
+                (raw.eq_ignore_ascii_case(&actual.replace('}', "-}"))
+                    && self.reg.key_exists(
+                        RegistryHive::Hkcr,
+                        &format!(r"CLSID\{actual}\InprocServer32"),
+                    ))
+                .then_some(actual)
+            });
+            let blocked_class = clsid.as_ref().filter(|c| classic.blocked.contains(*c));
+            let is_blocked = shadow || blocked_class.is_some();
+            if let Some(class) = blocked_class {
+                classic
+                    .registrations
+                    .entry((subkey.to_ascii_lowercase(), class.clone()))
+                    .or_default()
+                    .push(format!(r"Software\Classes\{item_path}"));
+            }
             let dedup_key = clsid.as_deref().unwrap_or(&subkey).to_ascii_lowercase();
-            let id = format!("classic_com:{}:{dedup_key}", scope.as_str());
+            // A COM block acts on the class, regardless of file type. Preserve
+            // old file IDs, aggregate its filters and avoid duplicate toggles.
+            let id = format!(
+                "classic_com:{}:{dedup_key}",
+                if clsid.is_some() {
+                    scope.as_str().into()
+                } else {
+                    scope_id(scope, base)
+                }
+            );
             if !seen_ids.insert(id.clone()) {
+                if let Some(filter) = entries
+                    .iter_mut()
+                    .find(|e| e.id == id)
+                    .and_then(|e| e.item_type_filter.as_mut())
+                {
+                    if !filter.split(", ").any(|f| f.eq_ignore_ascii_case(base)) {
+                        filter.push_str(", ");
+                        filter.push_str(base);
+                    }
+                }
                 continue;
             }
 
@@ -268,8 +373,6 @@ impl<'a, R: RegistryView, E: SystemEnvView> ContextMenuScanner<'a, R, E> {
             });
             let target_exists = target_path.as_deref().map(|p| self.env.path_exists(p));
             let is_dead_entry = matches!(target_exists, Some(false));
-
-            let is_blocked = clsid.as_deref().is_some_and(|c| blocked_clsids.contains(c));
 
             let status = if is_blocked {
                 ItemStatus::DisabledByBlockedClsid
@@ -317,6 +420,72 @@ impl<'a, R: RegistryView, E: SystemEnvView> ContextMenuScanner<'a, R, E> {
                 target_exists,
                 is_dead_entry,
             });
+        }
+    }
+
+    // This inference is display-only. Keep the old ID, no CLSID and no
+    // executable target so guards, probes and mutations cannot act on a guess.
+    fn mark_shared_blocks(&self, classic: &ClassicBlocks<'_>, entries: &mut [MenuEntry]) {
+        if classic.registrations.is_empty() {
+            return;
+        }
+        for entry in entries.iter_mut().filter(|e| {
+            e.kind == MenuKind::ClassicCom
+                && e.clsid.is_none()
+                && e.protection != ProtectionLevel::SystemCritical
+        }) {
+            let Some(path) = entry.registry_path.strip_prefix(r"HKCR\") else {
+                continue;
+            };
+            let Some(raw) = self.reg.value_string(RegistryHive::Hkcr, path, "") else {
+                continue;
+            };
+            let Some(class) = raw
+                .strip_prefix('{')
+                .and_then(|s| s.strip_suffix("-}"))
+                .filter(|s| s.len() == 36)
+                .and_then(normalize_clsid)
+            else {
+                continue;
+            };
+            let Some(peers) = classic
+                .registrations
+                .get(&(entry.raw_name.to_ascii_lowercase(), class.clone()))
+            else {
+                continue;
+            };
+            // A normalized lookalike among the value names is insufficient.
+            if ![RegistryHive::Hkcu, RegistryHive::Hklm]
+                .iter()
+                .any(|&hive| self.reg.value_exists(hive, BLOCKED_EXTENSIONS_PATH, &class))
+            {
+                continue;
+            }
+            // Both views must agree on the malformed value. A separate machine
+            // registration must contain exactly the corresponding valid GUID.
+            let machine = format!(r"Software\Classes\{path}");
+            if !self
+                .reg
+                .value_string(RegistryHive::Hklm, &machine, "")
+                .is_some_and(|s| s.eq_ignore_ascii_case(&raw))
+                || !peers.iter().any(|key| {
+                    self.reg
+                        .value_string(RegistryHive::Hklm, key, "")
+                        .is_some_and(|s| s.eq_ignore_ascii_case(&class))
+                })
+            {
+                continue;
+            }
+            let server = format!(r"CLSID\{class}\InprocServer32");
+            if self
+                .reg
+                .value_string(RegistryHive::Hkcr, &server, "")
+                .and_then(|s| self.resolve_command_target(&s))
+                .is_some_and(|p| self.env.path_exists(&p))
+            {
+                entry.status = ItemStatus::DisabledByBlockedClsid;
+                entry.protection_reason = Some(crate::protection::SHARED_BLOCK_REASON.into());
+            }
         }
     }
 

@@ -86,6 +86,24 @@ pub fn probe_com_titles_in_current_process(
 }
 
 #[cfg(windows)]
+pub fn sample(kind: &str) -> Result<Vec<String>, String> {
+    if crate::is_process_elevated() {
+        return Err("Use non-elevated CLI".into());
+    }
+    let windows = crate::system_windows_dir().map_err(|e| e.to_string())?;
+    let p = match kind {
+        "folder" => windows.join("System32"),
+        "file" => windows.join("win.ini"),
+        "image" => windows.join(r"Web\Wallpaper\Windows\img0.jpg"),
+        _ => return Err("Unknown sample".into()),
+    };
+    if !p.exists() {
+        return Err("Missing sample".into());
+    }
+    win_impl::sample(&p)
+}
+
+#[cfg(windows)]
 mod win_impl {
     use super::*;
     use std::path::{Path, PathBuf};
@@ -433,6 +451,67 @@ mod win_impl {
         }
     }
 
+    #[repr(C)]
+    struct ShellItemVtbl {
+        base: IUnknownVtbl,
+        bind_to_handler: unsafe extern "system" fn(
+            *mut c_void,
+            *mut c_void,
+            *const GUID,
+            *const GUID,
+            *mut *mut c_void,
+        ) -> HRESULT,
+    }
+    pub(super) fn sample(path: &Path) -> Result<Vec<String>, String> {
+        use windows_sys::Win32::UI::Shell::BHID_SFUIObject;
+        let wide = to_wide(&path.to_string_lossy());
+        use std::ptr::null_mut;
+        let (mut item, mut menu) = (null_mut(), null_mut());
+        // SAFETY: in a dedicated STA child. Only use an interface after successful
+        // binding. No InvokeCommand. The menu and both references die before COM.
+        unsafe {
+            if CoInitializeEx(null_mut(), COINIT_APARTMENTTHREADED as u32) < 0 {
+                return Err("STA".into());
+            }
+            let popup = CreatePopupMenu();
+            let result = if !popup.is_null()
+                && SHCreateItemFromParsingName(
+                    wide.as_ptr(),
+                    null_mut(),
+                    &IID_ISHELL_ITEM,
+                    &mut item,
+                ) >= 0
+                && !item.is_null()
+                && ((**(item as *const *const ShellItemVtbl)).bind_to_handler)(
+                    item,
+                    null_mut(),
+                    &BHID_SFUIObject,
+                    &IID_ICONTEXT_MENU,
+                    &mut menu,
+                ) >= 0
+                && !menu.is_null()
+                && ((**(menu as *const *const IContextMenuVtbl)).query_context_menu)(
+                    menu, popup, 0, 1, 0x6fff, 0,
+                ) >= 0
+            {
+                std::thread::sleep(std::time::Duration::from_millis(500));
+                Ok(crate::menu_check::captions(popup))
+            } else {
+                Err("Cannot enumerate classic menu".into())
+            };
+            if !popup.is_null() {
+                DestroyMenu(popup);
+            }
+            if !menu.is_null() {
+                release_com(menu)
+            }
+            if !item.is_null() {
+                release_com(item)
+            }
+            CoUninitialize();
+            result
+        }
+    }
     pub fn probe_all(targets: &[ComTitleProbeTarget]) -> BTreeMap<String, ComProbeResult> {
         let mut results = BTreeMap::new();
         if crate::is_process_elevated() {

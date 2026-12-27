@@ -11,6 +11,14 @@ use std::path::PathBuf;
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().map(String::as_str) == Some("--internal-menu-sample") {
+        if let Some(kind) = args.get(1) {
+            if let Ok(labels) = frcm_win_backend::com_probe::sample(kind) {
+                println!("{}", serde_json::to_string(&labels).unwrap_or_default());
+            }
+        }
+        return;
+    }
     if args.is_empty() || args[0].starts_with('-') {
         run_scan(&args);
         return;
@@ -76,7 +84,7 @@ fn open_snapshot_store() -> (FileSnapshotStore, PathBuf, bool) {
     let local_appdata = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
     let resolved = resolve_portable_data_dir(&exe_dir, local_appdata.as_deref());
     let backups_dir = resolved.data_dir.join("backups");
-    let store = FileSnapshotStore::new(backups_dir.clone());
+    let store = frcm_win_backend::login::store(backups_dir.clone());
     (store, backups_dir, resolved.is_portable)
 }
 
@@ -481,6 +489,19 @@ fn run_probe_titles() {
     }
 }
 
+// PowerShell 5.1 can emit a UTF-8 BOM before the first JSON-RPC line.
+fn mcp_line(line: &str) -> &str {
+    // Windows PowerShell 5.1 can emit a BOM for both the pipe and its encoding.
+    line.trim_start_matches('\u{feff}').trim()
+}
+
+#[test]
+fn powershell_line_preamble_does_not_swallow_a_request() {
+    assert_eq!(mcp_line("\u{feff} {\"id\":1}\r\n"), r#"{"id":1}"#);
+    assert_eq!(mcp_line("\u{feff}\u{feff}{}\r\n"), "{}");
+    assert_eq!(mcp_line(" \n"), "");
+}
+
 fn run_mcp_stdio() {
     let stdin = std::io::stdin();
     let mut stdout = std::io::stdout();
@@ -503,7 +524,7 @@ fn run_mcp_stdio() {
         if n == 0 || n > 1_048_576 {
             break;
         }
-        let trimmed = line.trim();
+        let trimmed = mcp_line(&line);
         if trimmed.is_empty() {
             continue;
         }

@@ -1,5 +1,8 @@
 pub mod com_probe;
 pub mod icon_extract;
+pub mod login;
+pub mod menu_check;
+pub mod resident;
 pub mod sendto_win;
 pub mod work_area;
 
@@ -828,6 +831,12 @@ impl WinSystemEnv {
 }
 
 impl SystemEnvView for WinSystemEnv {
+    fn menu_labels(&self, sample: &str) -> Result<Vec<String>, String> {
+        menu_check::labels(sample)
+    }
+    fn forget_arke_label(&self, label: &str) -> Result<String, String> {
+        menu_check::forget(label)
+    }
     fn resolve_indirect_string(&self, input: &str) -> Option<String> {
         #[cfg(windows)]
         {

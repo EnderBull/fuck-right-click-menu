@@ -1,5 +1,6 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
+mod guard_ui;
 mod mcp_http;
 mod ui_state;
 
@@ -44,6 +45,7 @@ const PROBE_ARG: &str = "--internal-probe-titles";
 const GITHUB_REPO_URL: &str = "https://github.com/EnderBull/fuck-right-click-menu";
 
 struct Controller {
+    guard: guard_ui::State,
     data_dir: PathBuf,
     backups_dir: PathBuf,
     scripts_dir: PathBuf,
@@ -66,6 +68,7 @@ struct Controller {
     selected_id: String,
     retired: Vec<std::thread::JoinHandle<()>>,
     mcp_server: Option<McpHttpServer>,
+    mcp_paused: bool,
     mcp_error: String,
     loaded_preset: Option<(String, PresetBundle)>,
     toast_timer: slint::Timer,
@@ -75,20 +78,26 @@ struct Controller {
 }
 
 impl Controller {
-    fn new() -> Self {
+    fn new(installed_profile: Option<PathBuf>) -> Self {
         let exe_dir = std::env::current_exe()
             .ok()
             .and_then(|p| p.parent().map(PathBuf::from))
             .unwrap_or_else(|| PathBuf::from("."));
         let local_appdata = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
-        let resolved = resolve_portable_data_dir(&exe_dir, local_appdata.as_deref());
-        let data_dir = resolved.data_dir;
+        let installed = installed_profile.is_some();
+        let data_dir = installed_profile.unwrap_or_else(|| {
+            resolve_portable_data_dir(&exe_dir, local_appdata.as_deref()).data_dir
+        });
         let backups_dir = data_dir.join("backups");
         let scripts_dir = data_dir.join("scripts");
         let mutation_lock = Arc::new(Mutex::new(()));
 
         let mut config = AppConfig::load_or_default(&data_dir);
-        if config.ensure_mcp_token(generate_secure_token_hex)
+        // Scheduled startup must not open an elevated HTTP endpoint using
+        // the token or enabled flag from a portable configuration file.
+        // Keep the persisted preference and token intact for manual launches.
+        if !installed
+            && config.ensure_mcp_token(generate_secure_token_hex)
             && (config.mcp_auth_token.is_empty() || config.save(&data_dir).is_err())
         {
             config.mcp_enabled = false;
@@ -111,6 +120,7 @@ impl Controller {
             scripts_dir,
             mutation_lock,
             config,
+            guard: Default::default(),
             pending: false,
             generation: 0,
             refresh_tx: None,
@@ -128,6 +138,7 @@ impl Controller {
             selected_id: String::new(),
             retired: Vec::new(),
             mcp_server: None,
+            mcp_paused: installed,
             mcp_error: String::new(),
             loaded_preset: None,
             toast_timer: slint::Timer::default(),
@@ -191,20 +202,14 @@ impl Controller {
     fn to_item_data(&self, entry: &MenuEntry) -> MenuItemData {
         let (r, g, b) = badge_rgb(entry);
         let shown_name = effective_display_name(entry, &self.probed_titles, self.zh);
-        let can_toggle = matches!(
-            entry.kind,
-            MenuKind::ClassicShell
-                | MenuKind::ClassicCom
-                | MenuKind::Win11ModernCom
-                | MenuKind::ShellNew
-                | MenuKind::SendTo
-        );
+        let can_toggle = entry.can_toggle();
         let can_edit = entry.kind == MenuKind::ClassicShell
             && entry.protection != ProtectionLevel::SystemCritical;
-        let can_delete = matches!(
-            entry.kind,
-            MenuKind::ClassicShell | MenuKind::ClassicCom | MenuKind::SendTo
-        );
+        let can_delete = !entry.shared_block_read_only()
+            && matches!(
+                entry.kind,
+                MenuKind::ClassicShell | MenuKind::ClassicCom | MenuKind::SendTo
+            );
         let command_or_target = entry
             .command
             .clone()
@@ -216,11 +221,50 @@ impl Controller {
             id: SharedString::from(entry.id.as_str()),
             display_name: SharedString::from(shown_name.as_str()),
             source_app: SharedString::from(source_label(entry, self.zh)),
-            scope_label: SharedString::from(scope_label(entry.scope, self.zh)),
+            scope_label: SharedString::from(
+                match entry
+                    .item_type_filter
+                    .as_deref()
+                    .and_then(|s| s.split(", ").next())
+                {
+                    Some("AllFilesystemObjects") => {
+                        if self.zh {
+                            "文件和文件夹"
+                        } else {
+                            "Files & folders"
+                        }
+                    }
+                    Some(base) if base.starts_with("SystemFileAssociations\\") => {
+                        base.rsplit('\\').next().unwrap_or(base)
+                    }
+                    _ => scope_label(entry.scope, self.zh),
+                },
+            ),
             kind_label: SharedString::from(kind_label(entry.kind, entry.is_dead_entry, self.zh)),
-            status_label: SharedString::from(status_label(entry.status, entry.protection, self.zh)),
+            status_label: SharedString::from(status_label(entry, self.zh)),
             enabled: entry.status.is_enabled(),
             is_dead: entry.is_dead_entry,
+            can_guard: entry.protection != ProtectionLevel::SystemCritical
+                && !entry.is_dead_entry
+                && matches!(
+                    entry.kind,
+                    MenuKind::ClassicCom | MenuKind::Win11ModernCom | MenuKind::ClassicShell
+                )
+                && (entry.command.is_some() || entry.clsid.is_some()),
+            guard_mode: self
+                .guard
+                .book
+                .rules
+                .iter()
+                .find(|r| r.id == entry.id)
+                .map_or(0, |r| {
+                    if r.policy == frcm_core::guard::Policy::Auto {
+                        2
+                    } else {
+                        1
+                    }
+                }),
+            library_menu: entry.id == "classic_com:folder:{3dad6c5d-2167-4cae-9914-f99e41c12cfa}",
             is_protected: entry.protection == ProtectionLevel::SystemCritical,
             protection_reason: SharedString::from(
                 frcm_core::protection::localized_protection_reason(
@@ -311,6 +355,9 @@ impl Controller {
                 "Reverted"
             }),
             enabled: active,
+            can_guard: false,
+            guard_mode: 0,
+            library_menu: false,
             is_dead: false,
             is_protected: false,
             protection_reason: SharedString::default(),
@@ -482,6 +529,7 @@ impl Controller {
         ui.set_density_mode(self.config.density.as_index());
         ui.set_sort_mode(self.config.sort.as_index());
         ui.set_theme_pref(self.config.theme.as_index());
+        ui.set_gpu_rendering(self.config.gpu_rendering);
         ui.set_lang_pref(self.config.language.as_index());
         ui.set_data_dir_display(SharedString::from(self.data_dir.to_string_lossy().as_ref()));
         ui.set_active_section_title(SharedString::from(self.nav.title(self.zh)));
@@ -493,12 +541,21 @@ impl Controller {
         let snippet = format!(
             "{{\n  \"mcpServers\": {{\n    \"{MCP_SERVER_NAME}\": {{\n      \"url\": \"{endpoint}\",\n      \"headers\": {{\n        \"Authorization\": \"Bearer {token}\"\n      }}\n    }}\n  }}\n}}"
         );
-        ui.set_mcp_enabled(self.config.mcp_enabled);
+        ui.set_mcp_enabled(self.config.mcp_enabled && !self.mcp_paused);
         ui.set_mcp_running(self.mcp_server.is_some());
         ui.set_mcp_port_text(SharedString::from(port.to_string()));
         ui.set_mcp_endpoint_url(SharedString::from(endpoint));
         ui.set_mcp_config_snippet(SharedString::from(snippet));
-        ui.set_mcp_status_error(SharedString::from(self.mcp_error.as_str()));
+        let status = if self.mcp_paused && self.config.mcp_enabled {
+            if self.zh {
+                "登录守护未自动开启 MCP。需要时请手动开启。"
+            } else {
+                "MCP paused for sign-in. Start it manually if needed."
+            }
+        } else {
+            self.mcp_error.as_str()
+        };
+        ui.set_mcp_status_error(SharedString::from(status));
 
         let entries = &self.report.entries;
         ui.set_count_all(entries.len() as i32);
@@ -751,6 +808,7 @@ impl Controller {
     }
 
     fn sync_ui(&self, ui: &AppWindow) {
+        self.sync_guard(ui);
         self.sync_meta_counts(ui);
 
         let ui_items = self.build_current_items();
@@ -813,7 +871,7 @@ impl Controller {
         notices: Arc<Mutex<VecDeque<McpMutationNotice>>>,
         ui_weak: slint::Weak<AppWindow>,
     ) {
-        if !self.config.mcp_enabled {
+        if self.mcp_paused || !self.config.mcp_enabled {
             if let Some(mut srv) = self.mcp_server.take() {
                 self.retired.extend(srv.retire());
             }
@@ -875,6 +933,8 @@ fn stale() -> frcm_core::MutationError {
     }
 }
 enum WorkerJob {
+    Shutdown,
+    Guard(String, String, bool),
     Change(ChangeKind, ApplyChange),
     Refresh(u64),
     ToggleEntry {
@@ -887,8 +947,9 @@ enum WorkerJob {
 }
 
 enum WorkerResult {
+    Guard(String, Result<guard_ui::Notice, String>),
     Changed(ChangeKind, Result<MutationOutcome, String>),
-    Refreshed(u64, ScanReport, Vec<SnapshotRecord>),
+    Refreshed(u64, ScanReport, Vec<SnapshotRecord>, guard_ui::Info),
     ToggleDone {
         display_name: String,
         result: Result<MutationOutcome, String>,
@@ -916,11 +977,19 @@ fn spawn_mutation_worker(
     let handle = std::thread::spawn(move || {
         while let Ok(job) = rx.recv() {
             let outcome = match job {
+                WorkerJob::Shutdown => break,
+                WorkerJob::Guard(cmd, arg, zh) => {
+                    let result = match mutation_lock.lock() {
+                        Ok(_lock) => guard_ui::execute(&backups_dir, &cmd, &arg, zh),
+                        Err(_) => Err("Worker lock poisoned".into()),
+                    };
+                    WorkerResult::Guard(cmd, result)
+                }
                 WorkerJob::Change(kind, apply) => {
                     let res = {
                         let _guard = mutation_lock.lock().expect("mutation lock poisoned");
                         let mut store = WinRegistryStore::new();
-                        let mut snaps = FileSnapshotStore::new(backups_dir.clone());
+                        let mut snaps = frcm_win_backend::login::store(backups_dir.clone());
                         let mut sendto = WinSendToStore::new();
                         let mut engine = MutationEngine::new(&mut store, &mut snaps)
                             .with_sendto(&mut sendto)
@@ -937,10 +1006,10 @@ fn spawn_mutation_worker(
                     let report =
                         ContextMenuScanner::new(&WinRegistryView::new(), &WinSystemEnv::new())
                             .scan_all();
-                    let list = FileSnapshotStore::new(backups_dir.clone())
+                    let list = frcm_win_backend::login::store(backups_dir.clone())
                         .list()
                         .unwrap_or_default();
-                    WorkerResult::Refreshed(generation, report, list)
+                    WorkerResult::Refreshed(generation, report, list, guard_ui::info(&backups_dir))
                 }
                 WorkerJob::ToggleEntry {
                     entry,
@@ -949,7 +1018,7 @@ fn spawn_mutation_worker(
                     let res = {
                         let _guard = mutation_lock.lock().unwrap_or_else(|p| p.into_inner());
                         let mut store = WinRegistryStore::new();
-                        let mut snaps = FileSnapshotStore::new(backups_dir.clone());
+                        let mut snaps = frcm_win_backend::login::store(backups_dir.clone());
                         let mut sendto = WinSendToStore::new();
                         let mut engine = MutationEngine::new(&mut store, &mut snaps)
                             .with_sendto(&mut sendto)
@@ -968,7 +1037,7 @@ fn spawn_mutation_worker(
                     match res {
                         Ok(out) => {
                             notify_shell_assoc_changed();
-                            let list = FileSnapshotStore::new(backups_dir.clone())
+                            let list = frcm_win_backend::login::store(backups_dir.clone())
                                 .list()
                                 .unwrap_or_default();
                             WorkerResult::ToggleDone {
@@ -995,13 +1064,22 @@ fn spawn_mutation_worker(
                     let res = {
                         let _guard = mutation_lock.lock().unwrap_or_else(|p| p.into_inner());
                         let mut store = WinRegistryStore::new();
-                        let mut snaps = FileSnapshotStore::new(backups_dir.clone());
+                        let mut snaps = frcm_win_backend::login::store(backups_dir.clone());
                         let mut sendto = WinSendToStore::new();
-                        MutationEngine::new(&mut store, &mut snaps)
+                        let allow_legacy = matches!(
+                            frcm_win_backend::login::status(&backups_dir),
+                            Ok(frcm_win_backend::login::LoginState::Off
+                                | frcm_win_backend::login::LoginState::Legacy)
+                        );
+                        let mut engine = MutationEngine::new(&mut store, &mut snaps)
                             .with_sendto(&mut sendto)
-                            .with_scripts_dir(scripts_dir.clone())
-                            .rollback_snapshot(&snapshot_id)
-                            .map_err(|e| e.to_string())
+                            .with_scripts_dir(scripts_dir.clone());
+                        if allow_legacy {
+                            engine.rollback_from_gui(&snapshot_id)
+                        } else {
+                            engine.rollback_snapshot(&snapshot_id)
+                        }
+                        .map_err(|e| e.to_string())
                     };
                     if res.is_ok() {
                         notify_shell_assoc_changed();
@@ -1009,7 +1087,7 @@ fn spawn_mutation_worker(
                     let reg = WinRegistryView::new();
                     let env = WinSystemEnv::new();
                     let report = ContextMenuScanner::new(&reg, &env).scan_all();
-                    let list = FileSnapshotStore::new(backups_dir.clone())
+                    let list = frcm_win_backend::login::store(backups_dir.clone())
                         .list()
                         .unwrap_or_default();
                     WorkerResult::RollbackDone {
@@ -1228,10 +1306,35 @@ fn main() {
         return;
     }
 
-    let Ok(_lease) = frcm_win_backend::writer_lease() else {
-        eprintln!("Another writer is active or profile unavailable");
-        return;
+    let _lease = match frcm_win_backend::writer_lease() {
+        Ok(lease) => lease,
+        Err(e) => {
+            if e.kind() == std::io::ErrorKind::WouldBlock && std::env::args_os().len() == 1 {
+                frcm_win_backend::resident::reopen_existing();
+            }
+            eprintln!("Another writer is active or profile unavailable: {e}");
+            return;
+        }
     };
+    let profile = match frcm_win_backend::login::startup_profile() {
+        Ok(dir) => dir,
+        Err(e) => {
+            eprintln!("Sign-in guard: {e}");
+            return;
+        }
+    };
+    let controller = Controller::new(profile);
+    // Select before creating any Slint window. The software backend uses a
+    // different anti-aliased glyph rasterizer; preserve all layout metrics.
+    if std::env::var_os("SLINT_BACKEND").is_none() && !controller.config.gpu_rendering {
+        if let Err(e) = slint::BackendSelector::new()
+            .backend_name("winit".into())
+            .renderer_name("software".into())
+            .select()
+        {
+            eprintln!("Software renderer unavailable: {e}");
+        }
+    }
     let ui = AppWindow::new().expect("Failed to initialize Slint UI window");
     sync_work_area(&ui);
     ui.global::<Theme>()
@@ -1246,11 +1349,11 @@ fn main() {
     let mcp_notices: Arc<Mutex<VecDeque<McpMutationNotice>>> =
         Arc::new(Mutex::new(VecDeque::new()));
 
-    let ctrl = Rc::new(RefCell::new(Controller::new()));
+    let ctrl = Rc::new(RefCell::new(controller));
     {
         let mut c = ctrl.borrow_mut();
         // Auto-start local HTTP MCP server if previously enabled by user
-        if c.config.mcp_enabled {
+        if c.config.mcp_enabled && !c.mcp_paused {
             c.apply_mcp_server_state(Arc::clone(&mcp_notices), ui.as_weak());
         }
         // Bind persistent models ONCE so future updates animate smoothly in place
@@ -1407,11 +1510,13 @@ fn main() {
                             }
                         }
                     }
-                    WorkerResult::Refreshed(generation, report, list) => {
+                    WorkerResult::Guard(cmd, res) => c.guard_result(&ui, cmd, res),
+                    WorkerResult::Refreshed(generation, report, list, info) => {
                         if generation != c.generation {
                             continue;
                         }
                         ui.set_cleanup_armed(false);
+                        c.guard_info(&ui, info);
                         c.report = report;
                         c.snapshots_cache = list;
                         c.sync_ui(&ui);
@@ -1471,6 +1576,7 @@ fn main() {
                         c.snapshots_cache = snapshots;
                         match result {
                             Ok(rec) => {
+                                c.rescan();
                                 c.sync_meta_counts(&ui);
                                 if c.nav == NavCategory::History {
                                     let updated = c.to_history_item_data(&rec);
@@ -1497,6 +1603,7 @@ fn main() {
     }
 
     ctrl.borrow_mut().refresh_tx = Some(worker_tx.clone());
+    let start_hidden = guard_ui::bind(&ctrl, &ui);
     ctrl.borrow_mut().rescan();
 
     // Navigation & Filter & Search & Density & Sort
@@ -1652,16 +1759,7 @@ fn main() {
             else {
                 return;
             };
-            if entry.protection == ProtectionLevel::SystemCritical
-                || !matches!(
-                    entry.kind,
-                    MenuKind::ClassicShell
-                        | MenuKind::ClassicCom
-                        | MenuKind::Win11ModernCom
-                        | MenuKind::ShellNew
-                        | MenuKind::SendTo
-                )
-            {
+            if !entry.can_toggle() {
                 return;
             }
 
@@ -1920,6 +2018,31 @@ fn main() {
     // Theme, Language, Data Dir, MCP & About callbacks in Settings Panel
     {
         let ctrl = Rc::clone(&ctrl);
+        let weak = ui.as_weak();
+        ui.on_gpu_rendering_changed(move |gpu| {
+            let Some(ui) = weak.upgrade() else { return };
+            let mut c = ctrl.borrow_mut();
+            if c.config.gpu_rendering == gpu {
+                return;
+            }
+            let mut updated = c.config.clone();
+            updated.gpu_rendering = gpu;
+            if let Err(e) = updated.save(&c.data_dir) {
+                c.show_toast(&ui, e.to_string(), true, false);
+                return;
+            }
+            c.config = updated;
+            ui.set_gpu_rendering(gpu);
+            let msg = if c.zh {
+                "完全退出程序并重新打开后生效"
+            } else {
+                "Exit the app completely and reopen it to apply"
+            };
+            c.show_toast(&ui, msg.into(), false, false);
+        });
+    }
+    {
+        let ctrl = Rc::clone(&ctrl);
         let ui_weak = ui.as_weak();
         ui.on_theme_pref_changed(move |idx| {
             let mut c = ctrl.borrow_mut();
@@ -1974,7 +2097,21 @@ fn main() {
         ui.on_mcp_toggle_clicked(move || {
             let mut c = ctrl.borrow_mut();
             let mut updated = c.config.clone();
-            updated.mcp_enabled = !updated.mcp_enabled;
+            updated.mcp_enabled = c.mcp_paused || !updated.mcp_enabled;
+            if updated.mcp_enabled {
+                updated.ensure_mcp_token(generate_secure_token_hex);
+                if updated.mcp_auth_token.len() != 64 {
+                    if let Some(ui) = ui_weak.upgrade() {
+                        c.show_toast(
+                            &ui,
+                            "令牌生成失败 / Token generation failed".into(),
+                            true,
+                            false,
+                        )
+                    }
+                    return;
+                }
+            }
             if updated.save(&c.data_dir).is_err() {
                 if let Some(ui) = ui_weak.upgrade() {
                     c.show_toast(
@@ -1987,6 +2124,7 @@ fn main() {
                 return;
             }
             c.config = updated;
+            c.mcp_paused = false;
             c.apply_mcp_server_state(Arc::clone(&notices), ui_weak.clone());
             if let Some(ui) = ui_weak.upgrade() {
                 c.sync_meta_counts(&ui);
@@ -2234,6 +2372,9 @@ fn main() {
         ui.on_window_close_clicked(move || {
             if let Some(ui) = ui_weak.upgrade() {
                 let _ = ui.hide();
+                if !ui.get_guard_tray() {
+                    let _ = slint::quit_event_loop();
+                }
             }
         });
     }
@@ -2723,10 +2864,14 @@ fn main() {
         });
     }
 
-    ui.run().expect("Slint event loop failed");
+    if !start_hidden {
+        ui.show().expect("Show window");
+    }
+    slint::run_event_loop_until_quit().expect("Slint event loop failed");
 
     // Graceful shutdown (P1 #8): stop MCP immediately and drain any in-flight FIFO worker writes
     let mut state = ctrl.borrow_mut();
+    state.guard.tray.take();
     if let Some(mut srv) = state.mcp_server.take() {
         state.retired.extend(srv.retire());
     }
@@ -2735,6 +2880,10 @@ fn main() {
     }
     state.refresh_tx.take();
     drop(state);
+    // Slint can keep a visible window and its callback senders alive after
+    // the event loop exits. An explicit FIFO sentinel drains already queued
+    // jobs without waiting on those additional Sender handles.
+    let _ = worker_tx.send(WorkerJob::Shutdown);
     drop(worker_tx);
     drop(ui);
     worker_handle.join().expect("Worker failed");

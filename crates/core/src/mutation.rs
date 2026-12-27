@@ -14,7 +14,7 @@ use thiserror::Error;
 
 const SHELL_NEW_DISABLED_SUFFIX: &str = ".frcm_disabled";
 
-const BLOCKED_EXTENSIONS_PATH: &str =
+pub(crate) const BLOCKED_EXTENSIONS_PATH: &str =
     r"Software\Microsoft\Windows\CurrentVersion\Shell Extensions\Blocked";
 const WIN11_CLASSIC_CLSID_ROOT: &str =
     r"Software\Classes\CLSID\{86ca1aa0-34aa-4e8b-a509-50c905bae2a2}";
@@ -85,6 +85,13 @@ pub struct MutationOutcome {
     pub requires_explorer_restart: bool,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RestoreOrigin {
+    MenuOnly,
+    Interactive,
+    Compensation,
+}
+
 /// Safe mutation coordinator enforcing:
 /// 1. System-critical protection & root-key guards
 /// 2. Snapshot-before-write guarantee (if snapshot fails, zero writes happen)
@@ -114,6 +121,47 @@ impl<'a, R: RegistryStore, S: SnapshotStore> MutationEngine<'a, R, S> {
     pub fn with_scripts_dir(mut self, scripts_dir: PathBuf) -> Self {
         self.scripts_dir = Some(scripts_dir);
         self
+    }
+
+    /// Remove the previous development build's Run value. New installations
+    /// do not create a registry startup entry.
+    pub fn clear_legacy_login(&mut self) -> Result<MutationOutcome, MutationError> {
+        use crate::guard::{login_command, login_enabled, RUN, RUN_NAME};
+        let h = RegistryHive::Hkcu;
+        let cmd = RegistryValue::Sz(login_command()?);
+        if !login_enabled(self.reg)? {
+            return Err(unsafe_target());
+        }
+        let prev = Some(cmd);
+        let op = RevertOp::RestoreValue {
+            hive: h,
+            path: RUN.into(),
+            name: RUN_NAME.into(),
+            previous: prev.clone(),
+            key_existed_before: self.reg.checked_exists(h, RUN)?,
+        };
+        let (before, after) = ("On", "Off");
+        let action = String::from("已移除旧登录项 / Removed legacy sign-in entry");
+        let snap = self.persist_snapshot(
+            &action,
+            "登录守护 / Login guard",
+            before,
+            after,
+            vec!["guard:login".into()],
+            vec![op],
+        )?;
+        if self.reg.checked_value(h, RUN, RUN_NAME)? != prev {
+            return Err(unsafe_target());
+        }
+        self.transaction(&snap, |e| {
+            e.reg.delete_value(h, RUN, RUN_NAME)?;
+            e.complete(MutationOutcome {
+                snapshot_id: snap.clone(),
+                action,
+                affected_count: 1,
+                requires_explorer_restart: false,
+            })
+        })
     }
 
     pub fn disable_entry(&mut self, entry: &MenuEntry) -> Result<MutationOutcome, MutationError> {
@@ -327,7 +375,73 @@ impl<'a, R: RegistryStore, S: SnapshotStore> MutationEngine<'a, R, S> {
         }
     }
 
+    /// The built-in Library Location handler can ignore Blocked. Only a new
+    /// user shadow over this exact, known system leaf is allowed.
+    pub fn hide_library(&mut self, entry: &MenuEntry) -> Result<MutationOutcome, MutationError> {
+        use crate::scanner::{LIBRARY_CLSID, LIBRARY_PATH};
+        ensure_not_critical(entry)?;
+        let path = format!(r"Software\Classes\{LIBRARY_PATH}");
+        let hive = RegistryHive::Hkcu;
+        if entry.kind != MenuKind::ClassicCom
+            || entry.clsid.as_deref() != Some(LIBRARY_CLSID)
+            || !entry
+                .registry_path
+                .eq_ignore_ascii_case(&format!(r"HKCR\{LIBRARY_PATH}"))
+            || self.reg.checked_exists(hive, &path)?
+            || self
+                .reg
+                .checked_value(RegistryHive::Hklm, &path, "")?
+                .and_then(|v| v.as_string_lossy())
+                .and_then(|v| normalize_clsid(&v))
+                .as_deref()
+                != Some(LIBRARY_CLSID)
+        {
+            return Err(unsafe_target());
+        }
+        let action = "兼容隐藏库菜单 / Hide Library Location".to_owned();
+        let snap = self.persist_snapshot(
+            &action,
+            &entry.display_name,
+            "System registration",
+            "User override",
+            vec![entry.id.clone()],
+            vec![RevertOp::RestoreKeyTree {
+                hive,
+                path: path.clone(),
+                previous: None,
+            }],
+        )?;
+        self.transaction(&snap, |engine| {
+            engine
+                .reg
+                .set_value(hive, &path, "", &RegistryValue::Sz(String::new()))?;
+            engine.complete(MutationOutcome {
+                snapshot_id: snap.clone(),
+                action,
+                affected_count: 1,
+                requires_explorer_restart: true,
+            })
+        })
+    }
+
     pub fn enable_entry(&mut self, entry: &MenuEntry) -> Result<MutationOutcome, MutationError> {
+        ensure_not_critical(entry)?;
+        let shared = matches!(entry.kind, MenuKind::ClassicCom | MenuKind::Win11ModernCom)
+            .then_some(entry.clsid.as_deref())
+            .flatten();
+        let before = self.snapshots.guard_book()?;
+        crate::guard::disarm(self.snapshots, std::slice::from_ref(&entry.id), shared, &[])?;
+        let result = self.enable_without_guard(entry);
+        if result.is_err() && self.snapshots.guard_book()? != before {
+            self.snapshots.save_guards(&before)?;
+        }
+        result
+    }
+
+    fn enable_without_guard(
+        &mut self,
+        entry: &MenuEntry,
+    ) -> Result<MutationOutcome, MutationError> {
         ensure_not_critical(entry)?;
         match entry.kind {
             MenuKind::ClassicShell => {
@@ -402,7 +516,26 @@ impl<'a, R: RegistryStore, S: SnapshotStore> MutationEngine<'a, R, S> {
                     }
                 }
 
-                if targets.is_empty() {
+                let mut shadow = None;
+                if clsid == crate::scanner::LIBRARY_CLSID {
+                    let hive = RegistryHive::Hkcu;
+                    let path = format!(r"Software\Classes\{}", crate::scanner::LIBRARY_PATH);
+                    if let Some(tree) = self.reg.snapshot_key_tree(hive, &path)? {
+                        let op = RevertOp::RestoreKeyTree {
+                            hive,
+                            path: path.clone(),
+                            previous: Some(tree.clone()),
+                        };
+                        if tree.values.len()!=1 || !tree.subkeys.is_empty() || tree.values.get("")!=Some(&RegistryValue::Sz(String::new()))
+                            || !self.snapshots.list()?.iter().any(|r|!r.rolled_back && r.expected.as_deref()==Some(std::slice::from_ref(&op))
+                                && matches!(r.operations.as_slice(),[RevertOp::RestoreKeyTree{hive:RegistryHive::Hkcu,path:p,previous:None}] if p==&path)){
+                            return Err(unsafe_target())
+                        }
+                        ops.push(op);
+                        shadow = Some(path);
+                    }
+                }
+                if targets.is_empty() && shadow.is_none() {
                     return Err(unsafe_target());
                 }
                 let action = format!("恢复启用扩展: {} ({clsid})", entry.display_name);
@@ -417,6 +550,9 @@ impl<'a, R: RegistryStore, S: SnapshotStore> MutationEngine<'a, R, S> {
                     ops,
                 )?;
                 self.transaction(&snap_id, |engine| {
+                    if let Some(ref p) = shadow {
+                        engine.reg.delete_key_tree(RegistryHive::Hkcu, p)?;
+                    }
                     for hive in targets {
                         engine
                             .reg
@@ -1199,7 +1335,7 @@ impl<'a, R: RegistryStore, S: SnapshotStore> MutationEngine<'a, R, S> {
                         position: spec.position,
                     },
                 ) {
-                    engine.restore(&snap_id, true)?;
+                    engine.restore(&snap_id, RestoreOrigin::Compensation)?;
                     return Err(err);
                 }
             }
@@ -1755,7 +1891,16 @@ impl<'a, R: RegistryStore, S: SnapshotStore> MutationEngine<'a, R, S> {
         &mut self,
         snapshot_id: &str,
     ) -> Result<SnapshotRecord, MutationError> {
-        self.restore(snapshot_id, false)
+        self.restore(snapshot_id, RestoreOrigin::MenuOnly)
+    }
+
+    /// Explicit interactive undo may also restore this executable's sign-in setting.
+    /// CLI and MCP must use rollback_snapshot, including their "latest" shortcut.
+    pub fn rollback_from_gui(
+        &mut self,
+        snapshot_id: &str,
+    ) -> Result<SnapshotRecord, MutationError> {
+        self.restore(snapshot_id, RestoreOrigin::Interactive)
     }
     // All mutation paths enter here only after both backup files have been saved.
     fn transaction(
@@ -1765,7 +1910,7 @@ impl<'a, R: RegistryStore, S: SnapshotStore> MutationEngine<'a, R, S> {
     ) -> Result<MutationOutcome, MutationError> {
         match apply(self) {
             Ok(out) => Ok(out),
-            Err(error) => match self.restore(id, true) {
+            Err(error) => match self.restore(id, RestoreOrigin::Compensation) {
                 Ok(_) => Err(MutationError::RegistryError(format!(
                     "操作失败，已自动回滚 / Rolled back: {error}"
                 ))),
@@ -1850,8 +1995,9 @@ impl<'a, R: RegistryStore, S: SnapshotStore> MutationEngine<'a, R, S> {
     fn restore(
         &mut self,
         snapshot_id: &str,
-        compensate: bool,
+        origin: RestoreOrigin,
     ) -> Result<SnapshotRecord, MutationError> {
+        let compensate = origin == RestoreOrigin::Compensation;
         let record = self.snapshots.load(snapshot_id)?;
         if record.rolled_back {
             return Err(MutationError::UnsupportedAction {
@@ -1864,6 +2010,15 @@ impl<'a, R: RegistryStore, S: SnapshotStore> MutationEngine<'a, R, S> {
             validate_registry_op(op, self.reg.merged_fallback())?;
             match op {
                 RevertOp::RestoreValue { path, .. } => {
+                    if origin == RestoreOrigin::MenuOnly
+                        && path.eq_ignore_ascii_case(crate::guard::RUN)
+                    {
+                        return Err(MutationError::UnsupportedAction {
+                            reason:
+                                "请在图形界面回滚登录启动 / Restore sign-in settings in the GUI"
+                                    .into(),
+                        });
+                    }
                     if !path
                         .trim_matches('\\')
                         .eq_ignore_ascii_case(BLOCKED_EXTENSIONS_PATH)
@@ -1936,6 +2091,9 @@ impl<'a, R: RegistryStore, S: SnapshotStore> MutationEngine<'a, R, S> {
             current,
         )?;
         self.snapshots.mark_rolled_back(&backup)?;
+        if !compensate {
+            crate::guard::disarm(self.snapshots, &record.entry_ids, None, &record.operations)?;
+        }
         for op in record.operations.iter().rev() {
             match op {
                 RevertOp::RestoreValue {
@@ -1950,9 +2108,10 @@ impl<'a, R: RegistryStore, S: SnapshotStore> MutationEngine<'a, R, S> {
                     }
                     None => {
                         self.reg.delete_value(*hive, path, name)?;
-                        let is_shared = path
-                            .trim_matches('\\')
-                            .eq_ignore_ascii_case(BLOCKED_EXTENSIONS_PATH);
+                        let is_shared = path.eq_ignore_ascii_case(crate::guard::RUN)
+                            || path
+                                .trim_matches('\\')
+                                .eq_ignore_ascii_case(BLOCKED_EXTENSIONS_PATH);
                         if !key_existed_before
                             && !is_shared
                             && self.reg.value_names(*hive, path).is_empty()
@@ -2031,7 +2190,7 @@ impl<'a, R: RegistryStore, S: SnapshotStore> MutationEngine<'a, R, S> {
         let check = self.capture(&record.operations)?;
         for (actual, original) in check.iter().zip(&record.operations) {
             if actual != original
-                && !matches!((actual,original),(RevertOp::RestoreValue{path,previous:None,..},RevertOp::RestoreValue{previous:None,..}) if path.eq_ignore_ascii_case(BLOCKED_EXTENSIONS_PATH))
+                && !matches!((actual,original),(RevertOp::RestoreValue{path,previous:None,..},RevertOp::RestoreValue{previous:None,..}) if path.eq_ignore_ascii_case(BLOCKED_EXTENSIONS_PATH)||path.eq_ignore_ascii_case(crate::guard::RUN))
             {
                 return Err(unsafe_target());
             }
@@ -2182,6 +2341,22 @@ fn validate_registry_op(op: &RevertOp, mock: bool) -> Result<(), MutationError> 
     {
         return Err(unsafe_target());
     }
+    if p.eq_ignore_ascii_case(crate::guard::RUN) {
+        return match op {
+            RevertOp::RestoreValue {
+                hive: RegistryHive::Hkcu,
+                name,
+                previous,
+                ..
+            } if name == crate::guard::RUN_NAME
+                && (previous.is_none()
+                    || *previous == Some(RegistryValue::Sz(crate::guard::login_command()?))) =>
+            {
+                Ok(())
+            }
+            _ => Err(unsafe_target()),
+        };
+    }
     if p.eq_ignore_ascii_case(BLOCKED_EXTENSIONS_PATH) {
         let id = value.and_then(normalize_clsid).ok_or_else(unsafe_target)?;
         return if h == RegistryHive::Hkcu && !critical(MenuKind::ClassicCom, "", Some(&id)) {
@@ -2229,11 +2404,14 @@ fn validate_registry_op(op: &RevertOp, mock: bool) -> Result<(), MutationError> 
         }
         _ => return Err(unsafe_target()),
     };
-    if matches!(
-        scope,
-        ["*" | "directory" | "folder" | "drive" | "desktopbackground"]
-            | ["directory", "background"]
-    ) {
+    if matches!(scope, ["allfilesystemobjects"])
+        || matches!(scope, ["systemfileassociations", name] if crate::scanner::association(name))
+        || matches!(
+            scope,
+            ["*" | "directory" | "folder" | "drive" | "desktopbackground"]
+                | ["directory", "background"]
+        )
+    {
         Ok(())
     } else {
         Err(unsafe_target())
@@ -2399,6 +2577,11 @@ fn ensure_not_critical(entry: &MenuEntry) -> Result<(), MutationError> {
                 .unwrap_or_else(|| "Windows 系统核心功能".to_string()),
         });
     }
+    if entry.shared_block_read_only() {
+        return Err(MutationError::UnsupportedAction {
+            reason: "共享屏蔽项只读 / Shared block is read-only".into(),
+        });
+    }
     Ok(())
 }
 
@@ -2447,6 +2630,24 @@ pub fn is_protected_root_path(path: &str) -> bool {
     let stripped = lower
         .strip_prefix(r"software\classes\")
         .unwrap_or(lower.as_str());
+    let parts: Vec<_> = stripped.split('\\').collect();
+    if matches!(
+        parts.as_slice(),
+        ["systemfileassociations"]
+            | ["systemfileassociations", _]
+            | ["allfilesystemobjects"]
+            | ["systemfileassociations", _, "shell" | "shellex"]
+            | ["allfilesystemobjects", "shell" | "shellex"]
+            | [
+                "systemfileassociations",
+                _,
+                "shellex",
+                "contextmenuhandlers"
+            ]
+            | ["allfilesystemobjects", "shellex", "contextmenuhandlers"]
+    ) {
+        return true;
+    }
     PROTECTED_ROOT_SUFFIXES
         .iter()
         .any(|root| *root == lower || *root == stripped)
