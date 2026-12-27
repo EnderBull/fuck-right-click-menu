@@ -88,6 +88,13 @@ pub trait RegistryStore: RegistryView {
 /// Strictly read-only system environment view for string localization,
 /// environment variable expansion, manifest reading, and target verification.
 pub trait SystemEnvView {
+    /// Only enumerated samples, never an arbitrary filesystem path.
+    fn menu_labels(&self, _sample: &str) -> Result<Vec<String>, String> {
+        Err("Sample unavailable".into())
+    }
+    fn forget_arke_label(&self, _label: &str) -> Result<String, String> {
+        Err("Cache unavailable".into())
+    }
     fn resolve_indirect_string(&self, input: &str) -> Option<String>;
     fn expand_env_vars(&self, input: &str) -> String;
     fn path_exists(&self, path: &str) -> bool;

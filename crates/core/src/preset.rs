@@ -79,7 +79,10 @@ pub fn export_preset(report: &ScanReport, app_version: &str) -> PresetBundle {
     let mut seen_disabled = BTreeSet::new();
     let mut disabled_rules = Vec::new();
     for e in &report.entries {
-        if e.status.is_enabled() || e.protection == ProtectionLevel::SystemCritical {
+        if e.status.is_enabled()
+            || e.protection == ProtectionLevel::SystemCritical
+            || e.shared_block_read_only()
+        {
             continue;
         }
         if !seen_disabled.insert(e.id.clone()) {
@@ -302,10 +305,17 @@ fn find_matching_entry<'a>(
     {
         return Some(found);
     }
+    // A verb such as "edit" can be registered independently for many types.
+    // Never let an older wildcard preset target a type-specific registration.
+    let association = |id: &str| id.starts_with("classic_shell:file:assoc:");
+    if association(&rule.id) {
+        return None;
+    }
     // 2. Normalized CLSID + scope match (portable across machines with different key casing)
     if let Some(target_clsid) = rule.clsid.as_deref().and_then(normalize_clsid) {
         if let Some(found) = entries.iter().find(|e| {
-            e.scope == rule.scope
+            !association(&e.id)
+                && e.scope == rule.scope
                 && e.kind == rule.kind
                 && e.clsid
                     .as_deref()
@@ -317,7 +327,8 @@ fn find_matching_entry<'a>(
     }
     // 3. Kind + scope + raw_name fallback (covers SendTo & ShellNew & classic shell)
     entries.iter().find(|e| {
-        e.kind == rule.kind
+        !association(&e.id)
+            && e.kind == rule.kind
             && e.scope == rule.scope
             && e.raw_name.eq_ignore_ascii_case(&rule.raw_name)
     })

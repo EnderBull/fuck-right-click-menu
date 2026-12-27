@@ -212,6 +212,23 @@ pub struct MenuEntry {
     pub is_dead_entry: bool,
 }
 
+impl MenuEntry {
+    /// A blocked sibling explains this registration, but it has no writable class.
+    pub fn shared_block_read_only(&self) -> bool {
+        self.kind == MenuKind::ClassicCom
+            && self.clsid.is_none()
+            && self.status == ItemStatus::DisabledByBlockedClsid
+    }
+
+    pub fn can_toggle(&self) -> bool {
+        self.protection != ProtectionLevel::SystemCritical
+            && match self.kind {
+                MenuKind::ClassicCom | MenuKind::Win11ModernCom => self.clsid.is_some(),
+                MenuKind::ClassicShell | MenuKind::ShellNew | MenuKind::SendTo => true,
+            }
+    }
+}
+
 #[derive(Default, Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScanSummary {
     pub total: usize,

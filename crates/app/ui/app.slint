@@ -3,7 +3,8 @@ import { Theme } from "theme.slint";
 import { I18n } from "i18n.slint";
 import { ToggleSwitch, CloseIconButton, WindowCaptionButton, NavItem, FilterPill, ActionButton, DensitySwitcher, SortDropdownButton, SortDropdownMenu } from "components.slint";
 
-export { Theme, I18n }
+import { GuardPanel, GuardRow } from "guard.slint";
+export { Theme, I18n, GuardRow }
 
 export struct MenuItemData {
     id: string,
@@ -14,6 +15,9 @@ export struct MenuItemData {
     status-label: string,
     enabled: bool,
     is-dead: bool,
+    can-guard: bool,
+    guard-mode: int,
+    library-menu: bool,
     is-protected: bool,
     protection-reason: string,
     registry-path: string,
@@ -490,6 +494,15 @@ export component AppWindow inherits Window {
     background: Theme.bg-window;
     default-font-family: "Microsoft YaHei UI";
 
+    in-out property <bool> guard-tray;
+    in-out property <bool> guard-login;
+    in-out property <bool> guard-busy;
+    in-out property <string> guard-status;
+    in-out property <[GuardRow]> guard-rules;
+    in-out property <[string]> guard-events;
+    in-out property <[string]> observed-rows;
+    in-out property <bool> cache-view;
+    callback guard-action(string,string);
     // Window chrome state
     in-out property <bool> is-maximized: false;
     changed height => { root.window-size-changed(); }
@@ -565,6 +578,7 @@ export component AppWindow inherits Window {
 
     // Settings & MCP & About state
     in-out property <int> settings-tab: 0;       // 0=General, 1=MCP, 2=About
+    in-out property <bool> gpu-rendering;
     in-out property <int> theme-pref: 0;         // 0=System, 1=Light, 2=Dark
     in-out property <int> lang-pref: 0;          // 0=Auto, 1=ZhCn, 2=EnUs
     in-out property <string> data-dir-display: "";
@@ -574,7 +588,7 @@ export component AppWindow inherits Window {
     in-out property <string> mcp-endpoint-url: "http://127.0.0.1:27182/mcp";
     in-out property <string> mcp-config-snippet: "";
     in-out property <string> mcp-status-error: "";
-    in-out property <string> app-version: "v0.1.0";
+    in-out property <string> app-version: "v0.2.0";
     in-out property <string> github-repo-url: "https://github.com/EnderBull/fuck-right-click-menu";
 
     // Responsive grid columns tracker
@@ -628,6 +642,7 @@ changed toast-visible => {restart-armed=false;}
     callback editor-browse-sendto-clicked();
     callback editor-submit-clicked();
     // Settings, MCP & About callbacks
+    callback gpu-rendering-changed(bool);
     callback theme-pref-changed(int);
     callback lang-pref-changed(int);
     callback open-data-dir-clicked();
@@ -1362,7 +1377,8 @@ changed toast-visible => {restart-armed=false;}
                                         for st_label[sidx] in [
                                             I18n.settings-tab-general,
                                             I18n.settings-tab-mcp,
-                                            I18n.settings-tab-about
+                                            I18n.settings-tab-about,
+                                            I18n.zh ? "防复活" : "Guard"
                                         ] : Rectangle {
                                             border-radius: 6px;
                                             background: settings-tab == sidx ? Theme.bg-card : (st-touch.has-hover ? Theme.bg-card-hover : transparent);
@@ -1370,8 +1386,8 @@ changed toast-visible => {restart-armed=false;}
                                             border-color: Theme.border;
                                             animate background { duration: Theme.dur-fast; easing: ease-out; }
                                             HorizontalLayout {
-                                                padding-left: 14px;
-                                                padding-right: 14px;
+                                                padding-left: 8px;
+                                                padding-right: 8px;
                                                 Text {
                                                     text: st_label;
                                                     font-size: 12px;
@@ -1409,6 +1425,17 @@ changed toast-visible => {restart-armed=false;}
                             width: max(360px, parent.width - 40px);
                             spacing: 14px;
 
+                            if settings-tab == 3 : GuardPanel {
+                                tray: root.guard-tray;
+                                login: root.guard-login;
+                                busy: root.guard-busy;
+                                status: root.guard-status;
+                                rules: root.guard-rules;
+                                events: root.guard-events;
+                                observations: root.observed-rows;
+                                cache-view: root.cache-view;
+                                request(k,v) => { root.guard-action(k,v); }
+                            }
                             // === TAB 0: General (Theme, Language, Data Folder) ===
                             if settings-tab == 0 : VerticalLayout {
                                 spacing: 14px;
@@ -1545,6 +1572,45 @@ changed toast-visible => {restart-armed=false;}
                                                     }
                                                 }
                                             }
+                                        }
+                                    }
+                                }
+
+                                Rectangle {
+                                    border-radius: 10px;
+                                    border-width: 1px;
+                                    border-color: Theme.border;
+                                    background: Theme.bg-card;
+                                    HorizontalLayout {
+                                        padding: 16px;
+                                        spacing: 12px;
+                                        VerticalLayout {
+                                            horizontal-stretch: 1;
+                                            spacing: 4px;
+                                            Text {
+                                                text: I18n.zh ? "字体与界面渲染" : "Text and interface rendering";
+                                                font-size: 13.5px;
+                                                font-weight: 600;
+                                                color: Theme.text-primary;
+                                            }
+                                            Text {
+                                                text: I18n.zh ? "平滑模式使用软件渲染，GPU 模式沿用原效果。完全退出并重开后生效。" : "Smooth uses software rendering. GPU keeps the previous look. Exit the app completely and reopen to apply.";
+                                                font-size: 11.5px;
+                                                color: Theme.text-secondary;
+                                                wrap: word-wrap;
+                                            }
+                                        }
+                                        ActionButton {
+                                            label: I18n.zh ? "平滑" : "Smooth";
+                                            primary: !root.gpu-rendering;
+                                            fit-content: true;
+                                            clicked => {root.gpu-rendering-changed(false);}
+                                        }
+                                        ActionButton {
+                                            label: "GPU";
+                                            primary: root.gpu-rendering;
+                                            fit-content: true;
+                                            clicked => {root.gpu-rendering-changed(true);}
                                         }
                                     }
                                 }
@@ -2488,10 +2554,14 @@ changed toast-visible => {restart-armed=false;}
                         background: Theme.border;
                     }
 
-                    // Absorb clicks inside drawer
+                    // Keep actions reachable with long paths or a short display.
                     TouchArea {}
-
-                    VerticalLayout {
+                    Flickable {
+                        content-width: self.width;
+                        content-height: max(self.height, drawer-content.preferred-height);
+                        drawer-content := VerticalLayout {
+                        width: parent.width;
+                        height: max(parent.height, self.preferred-height);
                         padding: 16px;
                         spacing: 14px;
                         alignment: space-between;
@@ -2585,19 +2655,29 @@ changed toast-visible => {restart-armed=false;}
                                     }
                                 }
 
+                                if selected-item.can-guard : VerticalLayout {
+                                    spacing: 6px;
+                                    Text { text: I18n.zh ? "防复活 · 恢复菜单会解除规则" : "Guard · enabling removes protection"; color: Theme.text-secondary; font-size: 12px; wrap: word-wrap; }
+                                    HorizontalLayout {
+                                        spacing: 6px;
+                                        ActionButton { label: I18n.zh ? "自动禁用" : "Auto-block"; primary: selected-item.guard-mode == 2; disabled: root.guard-busy || selected-item.enabled; clicked => {root.guard-action("auto",selected-item.id);} }
+                                        ActionButton { label: I18n.zh ? "仅提醒" : "Notify"; primary: selected-item.guard-mode == 1; disabled: root.guard-busy || selected-item.enabled; clicked => {root.guard-action("notify",selected-item.id);} }
+                                        if selected-item.guard-mode != 0 : ActionButton { label: I18n.zh ? "解除" : "Remove"; disabled: root.guard-busy; clicked => {root.guard-action("remove",selected-item.id);} }
+                                    }
+                                    if selected-item.enabled : Text { text: I18n.zh ? "请先关闭上方菜单开关，再选择保护方式。" : "Disable the menu first, then select a policy."; font-size: 11px; color: Theme.text-muted; wrap: word-wrap; }
+                                }
+                                if selected-item.library-menu : ActionButton {
+                                    label: I18n.zh ? "仍显示？兼容隐藏「包含到库中」" : "Still visible? Hide Library Location";
+                                    disabled: root.guard-busy;
+                                    clicked => { root.guard-action("library",selected-item.id); }
+                                }
                                 if selected-item.is-history : HorizontalLayout {
                                     alignment: space-between;
                                     Text { text: I18n.detail-time; font-size: 12px; color: Theme.text-muted; }
                                     Text { text: selected-item.timestamp-text; font-size: 11.5px; color: Theme.text-primary; }
                                 }
 
-                                if !selected-item.is-history && selected-item.can-edit && !selected-item.is-protected : ActionButton {
-                                label: I18n.btn-edit-item;
-                                primary: true;
-                                clicked => { root.open-edit-editor-clicked(selected-item.id); }
-                            }
-
-                            if !selected-item.is-history : HorizontalLayout {
+                                if !selected-item.is-history : HorizontalLayout {
                                     alignment: space-between;
                                     Text { text: I18n.detail-scope; font-size: 12px; color: Theme.text-muted; }
                                     Text { text: selected-item.scope-label; font-size: 12px; color: Theme.text-primary; }
@@ -2834,6 +2914,7 @@ changed toast-visible => {restart-armed=false;}
                                     }
                                 }
                             }
+                        }
                         }
                     }
                 }

@@ -24,7 +24,8 @@ fn sanitize_reg_key_path(s: &str) -> String {
 
 fn is_shared_system_key(path: &str) -> bool {
     let norm = path.trim_matches('\\').to_ascii_lowercase();
-    norm.ends_with(r"shell extensions\blocked")
+    norm.eq_ignore_ascii_case(crate::guard::RUN)
+        || norm.ends_with(r"shell extensions\blocked")
         || norm == "software\\classes"
         || norm == "software\\classes\\clsid"
 }

@@ -8,7 +8,7 @@
     writes `SHA256SUMS.txt`. Zero hardcoded machine paths.
 .EXAMPLE
     .\scripts\package-portable.ps1
-    .\scripts\package-portable.ps1 -Version "0.1.0" -Offline
+    .\scripts\package-portable.ps1 -Version "0.2.0-dev" -Offline
     .\scripts\package-portable.ps1 -IncludeCli
 #>
 param(
@@ -34,7 +34,7 @@ try {
         if ($cargoToml -match '(?m)^version\s*=\s*"([^"]+)"') {
             $Version = $Matches[1]
         } else {
-            $Version = "0.1.0"
+            $Version = "0.2.0"
         }
     }
 

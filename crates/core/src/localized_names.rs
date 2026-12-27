@@ -16,9 +16,8 @@ pub fn known_localized_title(entry: &MenuEntry, zh: bool) -> Option<&'static str
 
     match entry.kind {
         MenuKind::ClassicShell => match_known_shell_verb(&raw_lower, zh),
-        MenuKind::ClassicCom => {
-            match_known_com_name(&raw_lower, zh).or_else(|| match_known_com_name(&display_lower, zh))
-        }
+        MenuKind::ClassicCom => match_known_com_name(&raw_lower, zh)
+            .or_else(|| match_known_com_name(&display_lower, zh)),
         MenuKind::Win11ModernCom => match_known_win11_verb(&raw_lower, zh),
         MenuKind::ShellNew | MenuKind::SendTo => match_known_sendto_name(&display_lower, zh),
     }
@@ -47,8 +46,9 @@ fn match_known_clsid(clsid: &str, zh: bool) -> Option<&'static str> {
         "{2854F705-3548-414C-A113-93E27C808C85}" => ("增强型存储加密", "Enhanced Storage"),
         "{FBEB8A05-BEEE-4442-804E-409D6C4515E9}" => ("光盘刻录", "CD Burning"),
         "{0BF754AA-C967-445C-AB3D-D8FDA9BAE7EF}" => ("下一个桌面背景", "Next desktop background"),
-        "{3D1975AF-48C6-4F8E-A182-BE0E08FA86A9}"
-        | "{A70C977A-BF00-412C-90B7-034C51DA2439}" => ("NVIDIA 控制面板", "NVIDIA Control Panel"),
+        "{3D1975AF-48C6-4F8E-A182-BE0E08FA86A9}" | "{A70C977A-BF00-412C-90B7-034C51DA2439}" => {
+            ("NVIDIA 控制面板", "NVIDIA Control Panel")
+        }
         "{23170F69-40C1-278A-1000-000100020000}" => ("7-Zip", "7-Zip"),
         "{CB3D0F55-BC2C-4C1A-85ED-23ED75B5106B}" => ("OneDrive 同步与共享", "OneDrive"),
         // Microsoft OneDrive Windows 11 modern FileSyncShell64 dynamic command slots
@@ -79,28 +79,22 @@ fn match_known_clsid(clsid: &str, zh: bool) -> Option<&'static str> {
         ),
         // Common third-party Win11 & classic COM extensions
         "{CC19E147-7757-483C-B27F-3D81BCEB38F1}" => ("发送给 QQ 好友", "Send via QQ"),
-        "{499C8928-90D7-411D-8DBD-E35B92529123}" => (
-            "百度网盘（上传 / 同步）",
-            "Baidu Netdisk (Upload / Sync)",
-        ),
+        "{499C8928-90D7-411D-8DBD-E35B92529123}" => {
+            ("百度网盘（上传 / 同步）", "Baidu Netdisk (Upload / Sync)")
+        }
         "{559F1A79-1264-4219-9F15-F919BBBB2CA4}" => (
             "Adobe Creative Cloud 同步与协作",
             "Adobe Creative Cloud Sync",
         ),
-        "{8AB635F8-9A67-4698-AB99-784AD929F3B4}" => (
-            "使用 Clipchamp 编辑",
-            "Edit with Clipchamp",
-        ),
+        "{8AB635F8-9A67-4698-AB99-784AD929F3B4}" => ("使用 Clipchamp 编辑", "Edit with Clipchamp"),
         "{5C6A637C-9780-4D0F-A379-4732EDCCE7C3}" => ("使用网易云音乐播放", "Play with CloudMusic"),
         "{85212CFD-77ED-4ADD-8E24-A0A39E3DBFC3}" => ("搜狗输入法右键扩展", "Sogou Input Extension"),
-        "{7BCE96FA-77AF-4288-9E16-2388A50EC807}" => (
-            "搜狗输入法快捷扩展 2",
-            "Sogou Input Extension 2",
-        ),
-        "{2A118EB5-5797-4F5E-8B3D-F4ECBA3C98E4}" => (
-            "Adobe Creative Cloud 同步",
-            "Adobe Creative Cloud",
-        ),
+        "{7BCE96FA-77AF-4288-9E16-2388A50EC807}" => {
+            ("搜狗输入法快捷扩展 2", "Sogou Input Extension 2")
+        }
+        "{2A118EB5-5797-4F5E-8B3D-F4ECBA3C98E4}" => {
+            ("Adobe Creative Cloud 同步", "Adobe Creative Cloud")
+        }
         "{A6595CD1-BF77-430A-A452-18696685F7C7}" => ("Adobe Acrobat 菜单", "Adobe Acrobat"),
         _ => return None,
     };
@@ -186,13 +180,18 @@ fn match_known_win11_verb(verb_id: &str, zh: bool) -> Option<&'static str> {
         "openterminalhere" => ("在终端中打开", "Open in Terminal"),
         "openwithcode" => ("通过 Code 打开", "Open with Code"),
         "powerrenamecommand" => ("使用 PowerRename 批量重命名", "Rename with PowerRename"),
-        "imageresizercommand" => ("使用 Image Resizer 调整图片大小", "Resize with Image Resizer"),
+        "imageresizercommand" => (
+            "使用 Image Resizer 调整图片大小",
+            "Resize with Image Resizer",
+        ),
         "filelocksmithcommand" => ("使用 File Locksmith 解锁", "Unlock with File Locksmith"),
         "createadobepdf" => ("转换为 Adobe PDF", "Convert to Adobe PDF"),
         "editcommand" => ("使用 Adobe Acrobat 编辑", "Edit with Adobe Acrobat"),
         "askm365copilot" => ("询问 Copilot", "Ask Copilot"),
         "editwith" => ("使用 Clipchamp 编辑", "Edit with Clipchamp"),
-        "bandiviewshellmenu" | "bandiviewshellextension" => ("使用 BandiView 查看", "View with BandiView"),
+        "bandiviewshellmenu" | "bandiviewshellextension" => {
+            ("使用 BandiView 查看", "View with BandiView")
+        }
         "playwithvivid" => ("使用 Vivid Player 播放", "Play with Vivid Player"),
         "openprojectincodex" => ("在 Codex 中打开项目", "Open project in Codex"),
         "mainmenuwiththundershell" => ("使用迅雷下载 / 上传", "Thunder Menu"),
@@ -205,7 +204,9 @@ fn match_known_win11_verb(verb_id: &str, zh: bool) -> Option<&'static str> {
 
 fn match_known_sendto_name(name: &str, zh: bool) -> Option<&'static str> {
     let pair = match name {
-        "compressed (zipped) folder.zfsendtotarget" => ("压缩(zipped)文件夹", "Compressed (zipped) folder"),
+        "compressed (zipped) folder.zfsendtotarget" => {
+            ("压缩(zipped)文件夹", "Compressed (zipped) folder")
+        }
         "desktop (create shortcut).desklink" => ("桌面快捷方式", "Desktop (create shortcut)"),
         "mail recipient.mapimail" => ("邮件接收者", "Mail recipient"),
         _ => return None,

@@ -16,6 +16,30 @@
 
 **Fuck Right-Click Menu** 致力于解决 Windows 右键菜单日益臃肿、卸载软件残留难以清理、Windows 11 新旧两套右键菜单割裂的问题。软件坚持**纯原生 Rust + Slint 编译、单文件绿色免安装、绝不注入资源管理器、先备份再修改**的设计理念，提供简洁美观、带适度过渡动画、且支持 AI Agent（MCP 协议）协同的完整右键菜单管理体验。
 
+**[下载 v0.2.0 Windows x64 绿色版](https://github.com/EnderBull/fuck-right-click-menu/releases/download/v0.2.0/FuckRightClickMenu-v0.2.0-win64-portable.zip)** · [更新说明](https://github.com/EnderBull/fuck-right-click-menu/releases/tag/v0.2.0)
+
+**从旧版升级**　如果已开启「登录后启动」，请先在旧版关闭它，等规则写回原目录，再退出托盘。保留原 `data` 目录，在原位置替换程序，打开新版核对规则后按需重新启用托盘和登录启动。
+
+### 菜单防复活
+
+如果某个软件更新后又把禁用的命令加了回来，可以让菜单守护自动重新禁用，也可以只接收提醒。
+
+1. 找到想长期隐藏的菜单，例如网盘的上传命令。先禁用，再在详情中选择 **自动禁用** 或 **仅提醒**。普通禁用、旧快照和导入预设都不会自动建规则。按扩展标识禁用时，同一扩展提供的多个入口可能一起隐藏。
+2. 打开 **设置与关于 → 防复活** 查看规则、最近记录，或立即检查。默认仅在图形界面启动时检查，关闭程序后不监听。开启托盘后关闭窗口会继续监听。单击托盘图标恢复主窗口，右键可选择「打开主窗口」「设置」「立即检查」或「退出」。「设置」直接进入防复活页。「退出」结束本次守护，保留下次登录启动的选择。
+3. 自动模式只对身份仍匹配的项目操作，每次先备份，单条规则两次自动尝试间隔至少 5 分钟。发现相关新命令、来源或命令变化时请人工核对。软件更新是否恢复菜单取决于具体版本。主动启用或回滚对应禁用会解除保护，单独解除保护会保留菜单现状。
+4. 配置与实际显示分开检查。桌面采样只读取当时打开的经典菜单。在 Arke 看见灰色行时，先重新打开一次菜单。确需清除时先从托盘退出 Arke，选择同名缓存行并二次确认。清理跨类型生效，原始缓存备份在 Arke 目录的 `menu-rows.before-frcm-*.json`。恢复时先退出 Arke，保留当前文件，再用备份副本替换 `menu-rows.json`。不会改变 Arke 的菜单设置。
+
+**登录启动与授权**。手动打开便携版仍需确认 Windows 管理员授权（UAC）。在该管理员窗口内开启托盘和登录启动，程序会注册当前账户的可见计划任务，并将守护副本与规则写入 `Program Files` 下的受保护目录。正常登录后由 Windows 任务计划程序启动到托盘，无需再次确认。只支持当前登录的管理员账户，不保存密码，不更改系统 UAC 设置。组织策略可能限制任务注册或运行。
+
+- 仅在可信的本地固定磁盘目录开启。任务与专用目录使用 `FuckRightClickMenu.Guard-<账户 SID>`，SID 是 Windows 账户的唯一标识。程序仍使用原数据目录保存配置和菜单快照。登录启动的会话会暂停 MCP 自动监听，需使用时从界面手动开启。
+- **更新、移动或删除便携版前**，先关闭登录启动，等当前实例完全退出。任务立即移除，规则写回原数据目录的 `backups/guard-v1.dat`。运行中的守护副本由一次性 PowerShell 清理进程在退出后移除。重新打开便携版可以再次开启。旧开发版用户若看到旧登录项提示，先关闭再开启以完成迁移。
+- 若 dev.2 登录守护的托盘没有响应，先将新版解压到单独目录，双击新版唤起旧窗口。必要时从任务栏切回旧窗口。在旧窗口关闭「登录后启动」，再关闭「托盘守护」并退出。保留原便携目录的 `data`，用新版替换原 EXE 后再打开并重新开启这两个选项。
+- 守护记录由 Windows 当前账户保护，可能包含本机路径，不随预设导出。开启期间以专用目录中的规则为准。不要把配置或快照放在不可信的共享目录。
+
+**字体与界面渲染**。在「设置与关于 → 外观与语言」可选择默认的平滑模式或原有 GPU 模式。两者使用相同字体、字号与配色，文字边缘的抗锯齿呈现不同。平滑模式使用软件渲染，大屏或高缩放下滚动可能更耗 CPU。完全退出（包括托盘）后重开生效。
+
+**共享屏蔽** 表示这个位置的扩展编号异常，但能从其他位置的同名注册、实际组件和 Windows 屏蔽记录确认它共用一个开关。例如，网盘的文件夹项可能跟随文件项一起屏蔽。请在编号有效的同名项上管理。只读项计入已禁用，不单独开关、删除、建守护规则或导出为预设规则。扫描不会修复注册表。MCP 查询中此类行的 `shared_block_read_only` 为 `true`，`clsid` 保持为空。
+
 ### 核心特性
 
 - **经典 + Windows 11 新版双层全覆盖**：
@@ -32,19 +56,19 @@
   - “用记事本打开”需要系统记事本。若找不到系统目录中的 notepad.exe，单独安装或包含该新增模板的整批导入都会在写入前停止。旧版已安装的终端模板需卸载后重新安装，才能更新落盘脚本。
   - 窗口启动时会根据所在显示器的可用区域调整大小和位置，避开任务栏。窗口较矮时，可在左侧导航和编辑器内滚动查看底部操作。
   - “在此处打开终端”优先使用 Windows Terminal 的默认配置。路径含左或右方括号时，模板会在 Windows Terminal 中明确启动 Windows PowerShell 并按字面路径定位。未安装 Windows Terminal 时回退到 Windows PowerShell。启动脚本最多等待 wt.exe 交接 2.5 秒。超时不会重复启动，也不会结束终端。
-  - 支持将当前禁用规则、Win11 风格、已装模板与自定义项导出为轻量 JSON 方案；导入时先展示逐项**差异预览**，确认后保存一份批量快照再应用，失败会尝试恢复并报告结果。
+  - 可将禁用项、Win11 风格、已装模板与自定义项导出为 JSON 方案，防复活规则单独保存在本机。导入时先展示逐项**差异预览**，确认后保存批量快照再应用，失败会尝试恢复并报告结果。
 - **内置 MCP 协议（AI Agent 协同）**：
   - 在「设置与关于 → MCP 协议」中可一键启停仅监听本机回环（`127.0.0.1:27182/mcp`）的 **Streamable HTTP MCP Server**（默认关闭），同时配套 CLI `frcm mcp` 提供标准 `stdio` 模式。
-  - 开放 14 项安全工具，供 Antigravity、Cursor、Claude、Codex 等 AI Agent 通过自然语言代为查询、定制、装模板或回滚右键菜单；所有 AI 写入强制生成快照、锁定系统核心项并实时刷新 GUI。
+  - v0.2.0 提供 21 项工具，新增规则管理、菜单观测、兼容隐藏和 Arke 缓存处理。注册表和发送到修改仍走快照。只有图形界面可以设置登录启动。
 - **纯净绿色便携 & 无边框 Fluent 美学**：
-  - 纯原生单文件 `.exe`（零 WebView2、零浏览器子进程、零开机自启），运行数据默认保存在同目录 `data/` 下，不可写时使用本地应用数据目录。
+  - 纯原生单文件 `.exe`，不依赖 WebView2，默认不驻留、不自启。运行数据默认保存在同目录 `data/` 下，不可写时使用本地应用数据目录。
   - Windows 11 无边框原生圆角窗口、深浅色自动跟随系统、顶部居中全局搜索、单行筛选与 4 档排序下拉菜单、三档显示密度一键切换（**2–3 列角落开关小卡片 / 舒展单列卡片 / 高密度紧凑列表**）、后台扫描与过渡动画（尊重系统「减弱动态效果」），内置简体中文 / English 双语即时切换。
   - 系统来源标签和详情中的内置保护说明随界面语言切换。英文界面可搜索 `Windows System` 或原始标签 `Windows 系统`。软件名称和自定义菜单名保留原文。
 
 ### 快速使用
 
-1. 前往 Releases 下载绿色单文件 `FuckRightClickMenu.exe` 或便携压缩包 `FuckRightClickMenu-v*-win64-portable.zip`。
-2. 放在仅可信用户可写的文件夹直接双击运行（启动时请求一次 Windows 管理员权限 UAC，以便完整管控 `HKLM` 与 `HKCU`）。
+1. 下载 [FuckRightClickMenu-v0.2.0-win64-portable.zip](https://github.com/EnderBull/fuck-right-click-menu/releases/download/v0.2.0/FuckRightClickMenu-v0.2.0-win64-portable.zip)。绿色版无需安装，包内提供图形界面程序，不含独立命令行工具。
+2. 完整解压到仅可信用户可写的文件夹，双击 `FuckRightClickMenu.exe`，按 Windows 提示确认管理员权限。
 3. 配置、快照和模板脚本优先放在程序旁的 data 目录，不可写时回退到 %LOCALAPPDATA%\FuckRightClickMenu。程序通过 %LOCALAPPDATA% 下的写锁文件避免多个实例同时写入。GUI 运行时请通过 HTTP 使用 MCP，独立 stdio 服务和 CLI 写命令需先关闭 GUI。
 
 ### 安全与恢复
@@ -100,6 +124,30 @@ cargo clippy --workspace --all-targets -- -D warnings
 
 **Fuck Right-Click Menu** is a lightweight, portable Windows 10/11 context menu manager built with **Rust** and **Slint**. It gives you full, safe, and reversible control over both classic Windows context menus and Windows 11 modern context menu extensions—without injecting DLL hooks into `explorer.exe`.
 
+**[Download v0.2.0 for Windows x64](https://github.com/EnderBull/fuck-right-click-menu/releases/download/v0.2.0/FuckRightClickMenu-v0.2.0-win64-portable.zip)** · [Release notes](https://github.com/EnderBull/fuck-right-click-menu/releases/tag/v0.2.0)
+
+**Upgrading an existing installation**  If sign-in startup is on, turn it off in the old version and wait for rules to be copied back. Exit the tray app. Keep the original `data` folder and replace the executable in place. Check your rules before re-enabling the tray and sign-in options.
+
+### Menu guard
+
+Disable a menu and select **Auto-block** or **Notify** in its details. Ordinary toggles and imported presets create no rules. A shared extension may affect several menus. Open **Settings → Guard** to check now, review events or remove a rule.
+
+The GUI checks selected entries at startup. With optional tray monitoring enabled, closing the window keeps the guard running. Click the tray icon once to restore the main window. Right-click for **Open main window**, **Settings** (opens Guard), **Check now** or **Exit**. Exiting ends this session and leaves your sign-in preference unchanged.
+
+Automatic attempts require a matching identity, a fresh backup and a five-minute interval per rule. Review unfamiliar replacements manually. Enabling a menu or undoing its disable releases protection. Removing the rule alone leaves the menu unchanged.
+
+**Sign-in startup** is optional. Approve the normal UAC prompt when opening the portable GUI as the signed-in administrator. Enabling startup registers a visible, account-specific scheduled task. Windows normally launches the elevated tray copy without a new prompt at sign-in. No passwords are stored. System policy can prevent this. The task and its protected folder under Program Files use the name `FuckRightClickMenu.Guard-<account SID>`. Active rules live in this folder. Use a trusted fixed drive. Settings and snapshots stay in the original data directory. The scheduled session pauses automatic MCP listening. Enable it manually when needed.
+
+**Before updating, moving or removing the app**, turn off sign-in startup and exit completely. This removes the task and copies rules back. When the installed copy is in use, a one-time PowerShell cleanup process removes it after exit. To migrate a previous development build's login entry, switch it off first, then re-enable it from the portable app.
+
+If the dev.2 sign-in guard's tray icon is unresponsive, extract the new build separately and run it to reopen the existing window. Select it on the taskbar if necessary. Turn off sign-in startup, then turn off the tray and close the window. Keep the original portable `data` folder. Replace the old portable EXE, launch the updated app there and re-enable both options.
+
+**Text and interface rendering** in Settings offers Smooth (default software rendering) and the original GPU mode. The font, size and colors are unchanged. Software rendering may use more CPU at high resolutions. Exit the tray and reopen the app to apply.
+
+The account-protected `backups/guard-v1.dat` may include local paths. Keep it private. Classic desktop capture only reports the sampled popup. Arke may show stale grey rows. Reopen the menu first. To forget an exact label across types, exit Arke and confirm twice. To restore the cache while Arke is closed, preserve the current file and copy the adjacent `menu-rows.before-frcm-*.json` backup to `menu-rows.json`.
+
+**Blocked (shared)** means a malformed extension ID matches a blocked handler registered under the same name elsewhere. The scanner checks the component and the Windows block list. Manage the block on the item with a valid ID. The read-only row counts as disabled and cannot be toggled, deleted, guarded or exported as a separate preset rule. Scanning leaves the registry intact. MCP returns `shared_block_read_only: true` and a null `clsid` for this row.
+
 ### Highlights
 
 - **Full Classic + Windows 11 Modern Coverage**:
@@ -116,13 +164,17 @@ cargo clippy --workspace --all-targets -- -D warnings
   - Open with Notepad requires notepad.exe in the Windows system directory. If it is missing, installation and any preset that would add this template stop before making changes. To update terminal scripts installed by an earlier version, uninstall and reinstall those templates.
   - The initial window fits the monitor work area above or beside the taskbar. Scroll the sidebar and editor to reach their lower actions on short displays.
   - Open Terminal Here uses your default Windows Terminal profile. Paths containing either square bracket open Windows PowerShell inside Terminal to preserve the literal directory. Without Windows Terminal, the template starts Windows PowerShell directly. The helper waits up to 2.5 seconds for the wt.exe handoff. A timeout neither launches a second shell nor terminates the first.
-  - Export your rules, templates, custom menus, and Win11 style to portable JSON; import with a side-effect-free **diff preview** and save a batch snapshot before applying changes. Failures trigger a recovery attempt.
+  - Export disabled items, templates, custom menus and the Windows 11 menu style to JSON. Guard rules stay local. Preview changes before importing. The app saves a batch snapshot and attempts recovery on failure.
 - **Built-in MCP Server (AI Agent Ready)**:
-  - Opt-in loopback-only (`127.0.0.1:27182/mcp`) **Streamable HTTP MCP Server** inside the Settings panel (plus `frcm mcp` over `stdio`), exposing 14 guarded tools so AI Agents can inspect, create, edit, apply templates, or roll back menus safely while updating the GUI live.
+  - Opt-in loopback-only (`127.0.0.1:27182/mcp`) **Streamable HTTP MCP Server** inside Settings, plus `frcm mcp` over `stdio`. Version 0.2.0 offers 21 tools, including rule management and menu inspection. Sign-in startup is controlled in the GUI.
 - **Single-File Portable & Frameless Fluent UI**:
   - Pure native Rust + Slint executable with zero WebView2 runtime or background service; portable data defaults to `./data/`.
   - Frameless Win11 rounded window, automatic light/dark sync, centered search, single-row filter + sort dropdown, three density views (**2–3 col Grid Cards / Spacious Cards / Compact Table**), smooth animations (respecting Windows reduced-motion), and instant Simplified Chinese / English switching.
   - The system source label and built-in protection messages follow the interface language. In English, search for either `Windows System` or the original label `Windows 系统`. App names and custom menu titles keep their original wording.
+
+### Quick start
+
+Download [FuckRightClickMenu-v0.2.0-win64-portable.zip](https://github.com/EnderBull/fuck-right-click-menu/releases/download/v0.2.0/FuckRightClickMenu-v0.2.0-win64-portable.zip). Extract the full archive to a trusted folder and run `FuckRightClickMenu.exe`. Windows will request administrator privileges. This portable package includes the GUI only. The CLI is available from source.
 
 ### Safety and recovery
 

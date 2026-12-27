@@ -8,6 +8,8 @@ const INBOX_EXTENSION: &str = "Windows 预装应用提供的现代右键扩展";
 const CORE_COMMAND: &str = "系统核心命令";
 const SYSTEM_PATH: &str = "目标位于 Windows 系统目录，属于系统内置组件";
 pub(crate) const SHELL_NEW_REASON: &str = "常见系统默认新建文件类型";
+pub(crate) const SHARED_BLOCK_REASON: &str =
+    "此处的扩展编号不完整。请在编号有效的同名菜单项中管理共享屏蔽。";
 
 /// Translate only built-in explanations. Reports keep their original strings.
 pub fn localized_protection_reason(reason: &str, zh: bool) -> &str {
@@ -23,6 +25,7 @@ pub fn localized_protection_reason(reason: &str, zh: bool) -> &str {
         CORE_COMMAND => "Essential Windows command.",
         SYSTEM_PATH => "Built-in component in a Windows system directory.",
         SHELL_NEW_REASON => "Standard file type in the Windows New menu.",
+        SHARED_BLOCK_REASON => "Invalid extension ID here. Manage the shared block on the same-named item with a valid ID.",
         _ => reason,
     }
 }
@@ -40,6 +43,8 @@ const CRITICAL_SHELL_VERBS: &[&str] = &[
     "delete",
     "rename",
     "properties",
+    "modernproperties",
+    "windows.modernproperties",
     "runas",
     "runasuser",
     "print",
@@ -78,6 +83,8 @@ const SYSTEM_OPTIONAL_VERBS: &[&str] = &[
 ];
 
 const SYSTEM_OPTIONAL_CLSIDS: &[&str] = &[
+    crate::scanner::LIBRARY_CLSID,
+    "{FFE2A43C-56B9-4BF5-9A79-CC6D4285608A}", // Image rotation
     "{F81E9010-6EA4-11CE-A7FF-00AA003CA9F6}", // Give access to / Sharing
     "{596AB062-B4D2-4215-9F74-E9109B0A8153}", // Restore previous versions
     "{7AD84985-87B4-4A16-BE58-8B72A5B390F7}", // Cast to Device
@@ -213,6 +220,7 @@ mod tests {
             CORE_COMMAND,
             SYSTEM_PATH,
             SHELL_NEW_REASON,
+            SHARED_BLOCK_REASON,
         ] {
             assert_eq!(localized_protection_reason(reason, true), reason);
             let english = localized_protection_reason(reason, false);

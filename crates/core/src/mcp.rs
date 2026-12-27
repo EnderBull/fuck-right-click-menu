@@ -157,6 +157,27 @@ where
 pub fn mcp_tool_definitions() -> Value {
     json!([
         {
+            "name":"list_guard_rules","description":"List this profile's guard rules, pending review and recent events.",
+            "inputSchema":{"type":"object","properties":{}}
+        },{
+            "name":"set_guard_rule","description":"Protect an already disabled, noncritical classic or modern entry. Auto re-disables exact matches only.",
+            "inputSchema":{"type":"object","properties":{"id":{"type":"string"},"policy":{"type":"string","enum":["auto","notify"]}},"required":["id","policy"]}
+        },{
+            "name":"remove_guard_rule","description":"Stop guarding. Does not enable the menu.",
+            "inputSchema":{"type":"object","properties":{"id":{"type":"string"}},"required":["id"]}
+        },{
+            "name":"check_guard_rules","description":"Check the live scan and apply existing auto rules with snapshots. Never enroll new entries.",
+            "inputSchema":{"type":"object","properties":{}}
+        },{
+            "name":"hide_library_menu","description":"Use the reversible current-user Library Location override on the exact supported system handler.",
+            "inputSchema":{"type":"object","properties":{"id":{"type":"string"},"confirm":{"type":"boolean"}},"required":["id","confirm"]}
+        },{
+            "name":"inspect_menu","description":"Read visible classic Explorer popup labels, the Arke cache or a fixed sample in a non-elevated CLI. A missing caption is not proof of global disablement.",
+            "inputSchema":{"type":"object","properties":{"sample":{"type":"string","enum":["explorer","folder","file","image","arke_folder","arke_all"]},"label":{"type":"string"}},"required":["sample"]}
+        },{
+            "name":"forget_arke_label","description":"With Arke closed, back up its menu-rows cache and forget an exact caption across item types. Does not change menu settings.",
+            "inputSchema":{"type":"object","properties":{"label":{"type":"string"},"confirm":{"type":"boolean"}},"required":["label","confirm"]}
+        },{
             "name": "list_context_menus",
             "description": "Scan and list Windows context menu entries (classic shell, COM handlers, Windows 11 modern extensions, ShellNew, and SendTo). Supports filtering by scope, query keyword, disabled/dead/third-party flags.",
             "inputSchema": {
@@ -360,6 +381,83 @@ where
         return (tool_err("Invalid tool parameters"), None, false);
     }
     match name {
+        "list_guard_rules" | "set_guard_rule" | "remove_guard_rule" | "check_guard_rules"
+        | "hide_library_menu" | "inspect_menu" | "forget_arke_label" => {
+            let id = args["id"].as_str().unwrap_or_default();
+            let label = args["label"].as_str().unwrap_or_default().trim();
+            let run = || -> Result<(Value, bool, bool), String> {
+                use crate::guard;
+                let err = |e: crate::MutationError| e.to_string();
+                match name {
+                    "list_guard_rules" => {
+                        Ok((json!(snapshots.guard_book().map_err(err)?), false, false))
+                    }
+                    "remove_guard_rule" => {
+                        let removed = guard::remove(snapshots, id).map_err(err)?;
+                        Ok((json!({"removed":removed}), removed, false))
+                    }
+                    "inspect_menu" => {
+                        let sample = args["sample"].as_str().unwrap_or_default();
+                        let labels = env.menu_labels(sample)?;
+                        let found = (!label.is_empty())
+                            .then(|| labels.iter().any(|s| s.eq_ignore_ascii_case(label)));
+                        Ok((
+                            json!({"sample":sample,"cache_only":sample.starts_with("arke_"),"labels":labels,"label_present":found}),
+                            false,
+                            false,
+                        ))
+                    }
+                    "forget_arke_label" => {
+                        if label.is_empty()
+                            || label.chars().count() > 200
+                            || args["confirm"] != true
+                        {
+                            return Err("Confirm exact label".into());
+                        }
+                        Ok((json!({"backup":env.forget_arke_label(label)?}), true, false))
+                    }
+                    _ => {
+                        let report = ContextMenuScanner::new(reg, env).scan_all();
+                        match name {
+                            "set_guard_rule" => {
+                                let policy = serde_json::from_value(args["policy"].clone())
+                                    .map_err(|e| e.to_string())?;
+                                guard::set(reg, snapshots, &report, id, policy).map_err(err)?;
+                                Ok((json!({"id":id,"policy":policy}), true, false))
+                            }
+                            "check_guard_rules" => {
+                                let check = guard::check(reg, snapshots, &report, guard::now())
+                                    .map_err(err)?;
+                                Ok((json!(check), true, check.disabled > 0))
+                            }
+                            _ => {
+                                if args["confirm"] != true {
+                                    return Err("Confirmation required".into());
+                                }
+                                let e = report
+                                    .entries
+                                    .iter()
+                                    .find(|e| e.id == id)
+                                    .ok_or("Entry missing")?;
+                                let out = MutationEngine::new(reg, snapshots)
+                                    .hide_library(e)
+                                    .map_err(err)?;
+                                Ok((json!({"snapshot_id":out.snapshot_id}), true, true))
+                            }
+                        }
+                    }
+                }
+            };
+            let mut run = run;
+            match run() {
+                Ok((data, changed, restart)) => (
+                    tool_ok_json(&data),
+                    changed.then(|| name.to_owned()),
+                    restart,
+                ),
+                Err(e) => (tool_err(&e), None, false),
+            }
+        }
         "list_context_menus" => {
             let report = ContextMenuScanner::new(reg, env).scan_all();
             let scope_filter = match args.get("scope").and_then(Value::as_str).map(str::trim) {
@@ -442,6 +540,10 @@ where
                     "protection": e.protection.as_str(),
                     "is_dead": e.is_dead_entry,
                     "registry_path": e.registry_path,
+                    "clsid": e.clsid,
+                    "applies_to": e.item_type_filter,
+                    "shared_block_read_only": e.shared_block_read_only(),
+                    "visibility": "not_observed",
                     "command": e.command,
                     "icon_location": e.icon_location,
                     "extended_shift_only": e.extended_shift_only,
@@ -1015,7 +1117,7 @@ mod tests {
             .as_array()
             .cloned()
             .unwrap();
-        assert_eq!(list.len(), 14);
+        assert_eq!(list.len(), 21);
 
         // 3. Create custom menu via MCP
         let create = handle_mcp_request(
