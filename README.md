@@ -16,13 +16,11 @@
 
 **Fuck Right-Click Menu** 致力于解决 Windows 右键菜单日益臃肿、卸载软件残留难以清理、Windows 11 新旧两套右键菜单割裂的问题。软件坚持**纯原生 Rust + Slint 编译、单文件绿色免安装、绝不注入资源管理器、先备份再修改**的设计理念，提供简洁美观、带适度过渡动画、且支持 AI Agent（MCP 协议）协同的完整右键菜单管理体验。
 
-**[下载 v0.2.0 Windows x64 绿色版](https://github.com/EnderBull/fuck-right-click-menu/releases/download/v0.2.0/FuckRightClickMenu-v0.2.0-win64-portable.zip)** · [更新说明](https://github.com/EnderBull/fuck-right-click-menu/releases/tag/v0.2.0)
+**[下载 v0.3.0 Windows x64 绿色版](https://github.com/EnderBull/fuck-right-click-menu/releases/download/v0.3.0/FuckRightClickMenu-v0.3.0-win64-portable.zip)** · [更新说明](https://github.com/EnderBull/fuck-right-click-menu/releases/tag/v0.3.0)
 
-**从旧版升级**　如果已开启「登录后启动」，请先在旧版关闭它，等规则写回原目录，再退出托盘。保留原 `data` 目录，在原位置替换程序，打开新版核对规则后按需重新启用托盘和登录启动。
+**从旧版升级**　如果已开启「登录后启动」，请先在旧版关闭它，等规则写回原目录，再退出托盘。完整备份 `data` 目录，保留原数据并在原位置替换程序，打开新版核对规则后按需重新启用托盘和登录启动。
 
-### v0.3.0 开发版
-
-上方链接提供 v0.2.0 正式版。以下功能目前仅在开发分支提供。
+### v0.3.0 更新亮点
 
 - **按软件管理**。按产品、应用包与本地路径线索归类。选择一项可查看文件产品信息、嵌入签名人线索或打开所在目录。签名人名称未做信任验证。归属只供筛选，操作对象仍由实际注册项决定。
 - **先预览，再批量执行**。可逆开关覆盖常规静态命令和有明确编号的共享扩展。先看受影响入口和跳过项，再确认禁用、启用、禁用并守护或调整规则。启用会解除关联保护。新建菜单、发送到和特殊系统项继续单独管理。预览过期要重做。
@@ -56,7 +54,7 @@
 
 - 仅在可信的本地固定磁盘目录开启。任务与专用目录使用 `FuckRightClickMenu.Guard-<账户 SID>`，SID 是 Windows 账户的唯一标识。程序仍使用原数据目录保存配置和菜单快照。登录启动的会话会暂停 MCP 自动监听，需使用时从界面手动开启。
 - **更新、移动或删除便携版前**，先关闭登录启动，等当前实例完全退出。任务立即移除，规则写回原数据目录的 `backups/guard-v1.dat`。运行中的守护副本由一次性 PowerShell 清理进程在退出后移除。重新打开便携版可以再次开启。旧开发版用户若看到旧登录项提示，先关闭再开启以完成迁移。
-- 若 dev.2 登录守护的托盘没有响应，先将新版解压到单独目录，双击新版唤起旧窗口。必要时从任务栏切回旧窗口。在旧窗口关闭「登录后启动」，再关闭「托盘守护」并退出。保留原便携目录的 `data`，用新版替换原 EXE 后再打开并重新开启这两个选项。
+- 若 v0.2.0-dev.2 登录守护的托盘没有响应，先将新版解压到单独目录，双击新版唤起旧窗口。必要时从任务栏切回旧窗口。在旧窗口关闭「登录后启动」，再关闭「托盘守护」并退出。保留原便携目录的 `data`，用新版替换原 EXE 后再打开并重新开启这两个选项。
 - 守护记录由 Windows 当前账户保护，可能包含本机路径，不随预设导出。开启期间以专用目录中的规则为准。不要把配置或快照放在不可信的共享目录。
 
 **字体与界面渲染**。在「设置与关于 → 外观与语言」可选择默认的平滑模式或原有 GPU 模式。两者使用相同字体、字号与配色，文字边缘的抗锯齿呈现不同。平滑模式使用软件渲染，大屏或高缩放下滚动可能更耗 CPU。完全退出（包括托盘）后重开生效。
@@ -82,7 +80,7 @@
   - 可将禁用项、Win11 风格、已装模板与自定义项导出为 JSON 方案，防复活规则单独保存在本机。导入时先展示逐项**差异预览**，确认后保存批量快照再应用，失败会尝试恢复并报告结果。
 - **内置 MCP 协议（AI Agent 协同）**：
   - 在「设置与关于 → MCP 协议」中可一键启停仅监听本机回环（`127.0.0.1:27182/mcp`）的 **Streamable HTTP MCP Server**（默认关闭），同时配套 CLI `frcm mcp` 提供标准 `stdio` 模式。
-  - v0.2.0 提供 21 项工具，新增规则管理、菜单观测、兼容隐藏和 Arke 缓存处理。注册表和发送到修改仍走快照。只有图形界面可以设置登录启动。
+  - 默认只读。按授权级别，HTTP 最多提供 31 项工具，stdio 最多提供 30 项工具。注册表和发送到修改仍走快照。只有图形界面可以设置登录启动。
 - **纯净绿色便携 & 无边框 Fluent 美学**：
   - 纯原生单文件 `.exe`，不依赖 WebView2，默认不驻留、不自启。运行数据默认保存在同目录 `data/` 下，不可写时使用本地应用数据目录。
   - Windows 11 无边框原生圆角窗口、深浅色自动跟随系统、顶部居中全局搜索、单行筛选与 4 档排序下拉菜单、三档显示密度一键切换（**2–3 列角落开关小卡片 / 舒展单列卡片 / 高密度紧凑列表**）、后台扫描与过渡动画（尊重系统「减弱动态效果」），内置简体中文 / English 双语即时切换。
@@ -90,7 +88,7 @@
 
 ### 快速使用
 
-1. 下载 [FuckRightClickMenu-v0.2.0-win64-portable.zip](https://github.com/EnderBull/fuck-right-click-menu/releases/download/v0.2.0/FuckRightClickMenu-v0.2.0-win64-portable.zip)。绿色版无需安装，包内提供图形界面程序，不含独立命令行工具。
+1. 下载 [FuckRightClickMenu-v0.3.0-win64-portable.zip](https://github.com/EnderBull/fuck-right-click-menu/releases/download/v0.3.0/FuckRightClickMenu-v0.3.0-win64-portable.zip)。绿色版无需安装，包内提供图形界面程序，不含独立命令行工具。
 2. 完整解压到仅可信用户可写的文件夹，双击 `FuckRightClickMenu.exe`，按 Windows 提示确认管理员权限。
 3. 配置、快照和模板脚本优先放在程序旁的 data 目录，不可写时回退到 %LOCALAPPDATA%\FuckRightClickMenu。程序通过 %LOCALAPPDATA% 下的写锁文件避免多个实例同时写入。GUI 运行时请通过 HTTP 使用 MCP，独立 stdio 服务和 CLI 写命令需先关闭 GUI。
 
@@ -147,15 +145,15 @@ cargo clippy --workspace --all-targets -- -D warnings
 
 **Fuck Right-Click Menu** is a lightweight, portable Windows 10/11 context menu manager built with **Rust** and **Slint**. It gives you full, safe, and reversible control over both classic Windows context menus and Windows 11 modern context menu extensions—without injecting DLL hooks into `explorer.exe`.
 
-**[Download v0.2.0 for Windows x64](https://github.com/EnderBull/fuck-right-click-menu/releases/download/v0.2.0/FuckRightClickMenu-v0.2.0-win64-portable.zip)** · [Release notes](https://github.com/EnderBull/fuck-right-click-menu/releases/tag/v0.2.0)
+**[Download v0.3.0 for Windows x64](https://github.com/EnderBull/fuck-right-click-menu/releases/download/v0.3.0/FuckRightClickMenu-v0.3.0-win64-portable.zip)** · [Release notes](https://github.com/EnderBull/fuck-right-click-menu/releases/tag/v0.3.0)
 
-**Upgrading an existing installation**  If sign-in startup is on, turn it off in the old version and wait for rules to be copied back. Exit the tray app. Keep the original `data` folder and replace the executable in place. Check your rules before re-enabling the tray and sign-in options.
+**Upgrading an existing installation**  If sign-in startup is on, turn it off in the old version and wait for rules to be copied back. Exit the tray app. Back up the entire `data` folder, keep it in place and replace the executable. Check your rules before re-enabling the tray and sign-in options.
 
-### v0.3.0 development build
+### What's new in v0.3.0
 
-The download above is the v0.2.0 stable release. This branch adds software grouping, shared-switch previews, reversible batch changes, accepted and previous scan comparisons, watch-only software alerts, timed or session passes, event summaries and separate diagnostic views. Product and embedded signer names are unverified hints. Only exact registrations are eligible for guard writes. Classic popup observations and Arke cache records do not establish modern menu visibility.
+This release adds software grouping, shared-switch previews, reversible batch changes, accepted and previous scan comparisons, watch-only software alerts, timed or session passes, event summaries and separate diagnostic views. Product and embedded signer names are unverified hints. Only exact registrations are eligible for guard writes. Classic popup observations and Arke cache records do not establish modern menu visibility.
 
-Turn off sign-in in the old version, exit the tray, back up the full data directory and upgrade in place. Review rules before enabling sign-in again. A different registered guard version makes rule writes unavailable. Restore the original data copy if downgrading. Quick undo skips guard-related backups. The last 12 batches that changed rules support joint rollback if the relevant rules still match. The last 1,000 events feed 7- and 30-day reports. Timed passes expire while running or on next launch. Session passes end on exit or at the next startup after a crash.
+If the registered sign-in guard is from a different version, the app blocks changes to rules. Restore the original data copy if downgrading. Quick undo skips guard-related backups. The last 12 batches that changed rules support joint rollback if the relevant rules still match. The last 1,000 events feed 7- and 30-day reports. Timed passes expire while running or on next launch. Session passes end on exit or at the next startup after a crash.
 
 MCP starts read-only. Stop the server before selecting Standard or Advanced for this session. CLI equivalents are `frcm mcp`, `frcm mcp --standard` and `frcm mcp --advanced`. Advanced actions require explicit confirmation. The same applies to toggling shared controls and enabling a protected item. Use `get_guard_health` for a read-only check. Use the returned revision and next offset for pagination. Reuse the exact IDs, action and preview token with confirmation when applying a batch.
 
@@ -181,7 +179,7 @@ Automatic attempts require a matching identity, a fresh backup and a five-minute
 
 **Before updating, moving or removing the app**, turn off sign-in startup and exit completely. This removes the task and copies rules back. When the installed copy is in use, a one-time PowerShell cleanup process removes it after exit. To migrate a previous development build's login entry, switch it off first, then re-enable it from the portable app.
 
-If the dev.2 sign-in guard's tray icon is unresponsive, extract the new build separately and run it to reopen the existing window. Select it on the taskbar if necessary. Turn off sign-in startup, then turn off the tray and close the window. Keep the original portable `data` folder. Replace the old portable EXE, launch the updated app there and re-enable both options.
+If the v0.2.0-dev.2 sign-in guard's tray icon is unresponsive, extract the new build separately and run it to reopen the existing window. Select it on the taskbar if necessary. Turn off sign-in startup, then turn off the tray and close the window. Keep the original portable `data` folder. Replace the old portable EXE, launch the updated app there and re-enable both options.
 
 **Text and interface rendering** in Settings offers Smooth (default software rendering) and the original GPU mode. The font, size and colors are unchanged. Software rendering may use more CPU at high resolutions. Exit the tray and reopen the app to apply.
 
@@ -207,7 +205,7 @@ The account-protected `backups/guard-v1.dat` may include local paths. Keep it pr
   - Open Terminal Here uses your default Windows Terminal profile. Paths containing either square bracket open Windows PowerShell inside Terminal to preserve the literal directory. Without Windows Terminal, the template starts Windows PowerShell directly. The helper waits up to 2.5 seconds for the wt.exe handoff. A timeout neither launches a second shell nor terminates the first.
   - Export disabled items, templates, custom menus and the Windows 11 menu style to JSON. Guard rules stay local. Preview changes before importing. The app saves a batch snapshot and attempts recovery on failure.
 - **Built-in MCP Server (AI Agent Ready)**:
-  - Opt-in loopback-only (`127.0.0.1:27182/mcp`) **Streamable HTTP MCP Server** inside Settings, plus `frcm mcp` over `stdio`. Version 0.2.0 offers 21 tools, including rule management and menu inspection. Sign-in startup is controlled in the GUI.
+  - Opt-in loopback-only (`127.0.0.1:27182/mcp`) **Streamable HTTP MCP Server** inside Settings, plus `frcm mcp` over `stdio`. Both transports default to read-only. Advanced access exposes 31 HTTP tools or 30 stdio tools. Sign-in startup is controlled in the GUI.
 - **Single-File Portable & Frameless Fluent UI**:
   - Pure native Rust + Slint executable with zero WebView2 runtime or background service; portable data defaults to `./data/`.
   - Frameless Win11 rounded window, automatic light/dark sync, centered search, single-row filter + sort dropdown, three density views (**2–3 col Grid Cards / Spacious Cards / Compact Table**), smooth animations (respecting Windows reduced-motion), and instant Simplified Chinese / English switching.
@@ -215,7 +213,7 @@ The account-protected `backups/guard-v1.dat` may include local paths. Keep it pr
 
 ### Quick start
 
-Download [FuckRightClickMenu-v0.2.0-win64-portable.zip](https://github.com/EnderBull/fuck-right-click-menu/releases/download/v0.2.0/FuckRightClickMenu-v0.2.0-win64-portable.zip). Extract the full archive to a trusted folder and run `FuckRightClickMenu.exe`. Windows will request administrator privileges. This portable package includes the GUI only. The CLI is available from source.
+Download [FuckRightClickMenu-v0.3.0-win64-portable.zip](https://github.com/EnderBull/fuck-right-click-menu/releases/download/v0.3.0/FuckRightClickMenu-v0.3.0-win64-portable.zip). Extract the full archive to a trusted folder and run `FuckRightClickMenu.exe`. Windows will request administrator privileges. This portable package includes the GUI only. The CLI is available from source.
 
 ### Safety and recovery
 
